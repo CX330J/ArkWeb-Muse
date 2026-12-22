@@ -187,7 +187,8 @@ import {
 } from '../proxy/core/ProxySettings';
 import {
   createDefaultAutomationConfig,
-  evaluateNetworkPolicy
+  evaluateNetworkPolicy,
+  isUnknownWifiSsid
 } from '../proxy/core/NetworkAutoRuleEngine';
 import {
   BatchRefreshSummary,
@@ -1433,6 +1434,7 @@ export class AppCoordinator {
 
   /** Published GitHub update state (also carried in AppUiSnapshot). */
   private updateState: AppUpdateState = buildDefaultAppUpdateState(DEFAULT_APP_VERSION);
+  private installedVersionLookupStarted: boolean = false;
   /** Tag the user dismissed; suppresses the badge, never the check itself. */
   private updateDismissedTag: string = '';
   /** Epoch ms of the last successful check (persisted across sessions). */
@@ -1628,9 +1630,10 @@ export class AppCoordinator {
       // harness), so the state is always valid.
       this.updateDismissedTag = prefs.getString(UPDATE_DISMISSED_TAG, '');
       this.updateLastCheckedAt = prefs.getNumber(UPDATE_LAST_CHECKED_AT, 0);
-      this.updateState = buildDefaultAppUpdateState(await this.readInstalledVersionName());
+      this.updateState = buildDefaultAppUpdateState(DEFAULT_APP_VERSION);
       this.updateState.dismissedTag = this.updateDismissedTag;
       this.updateState.lastCheckedAt = this.updateLastCheckedAt;
+      this.scheduleInstalledVersionLookup();
       // Iter 39: one engine-global Blankless cache budget for this process.
       // Guarded wrapper: unsupported (801) engines return -1 and simply keep
       // normal loading; numeric-only log.
@@ -1674,11 +1677,6 @@ export class AppCoordinator {
 
       this.settings = settings;
       this.chainConfig = settings.getCached().chainAdvanced;
-      this.filterConfig = this.loadFilterConfig();
-      this.filterDraft = this.cloneFilterConfig(this.filterConfig);
-      // Iter 51: the persisted autoSilentScreen toggle drives the live manager
-      // from the first boot; the alive floor is clamped 1..60 on load.
-      this.syncSilentScreenPolicy(this.filterConfig);
 
       // Identity + one-shot storage replay are final now: build the scripts
       // and bump the mount key BEFORE the first publish, so <Web> always
@@ -1908,6 +1906,8 @@ export class AppCoordinator {
    * Iter 16D Phase A, branch 2: settings, proxy manager wiring and subscription
    * registry. A configured route starts the 68 MB `libmihomo_core.so` load
    * concurrently with profile restoration; unconfigured installs skip it.
+   * Persisted DIRECT on confirmed Wi-Fi waits for registry migration, then
+   * leaves the local subscription cache read and core load in the background.
    *
    * Iter 35C: once this branch's own prerequisites are ready, the startup
    * proxy boot is fired HERE (non-blocking) so the ~0.7 s `buildActiveConfig`
@@ -1933,6 +1933,16 @@ export class AppCoordinator {
     let coreReady: Promise<void> = coreLoadStarted
       ? this.beginStartupCoreLoad() : Promise.resolve();
     this.subs = this.proxyManager.getSubscriptions();
+    if (await this.shouldUseDirectWifiStartupFastLane(settings)) {
+      const subs: Subscriptions | null = this.subs;
+      if (subs !== null) {
+        await subs.init();
+        if (this.disposed) { return; }
+      }
+      await this.startProxyEarlyIfReady(settings);
+      this.loadStartupSubscriptionCacheInBackground(settings);
+      return;
+    }
     if (this.subs !== null) {
       await this.subs.init();
       if (this.disposed) { return; }
@@ -1961,6 +1971,51 @@ export class AppCoordinator {
     await this.startProxyEarlyIfReady(settings);
   }
 
+  private async shouldUseDirectWifiStartupFastLane(settings: ProxySettingsStore): Promise<boolean> {
+    if (this.lastExitMode !== LastProxyMode.DIRECT) {
+      return false;
+    }
+    const current: UiNetworkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+    if (!current.online || current.transport !== 'wifi' || isUnknownWifiSsid(current.ssid)) {
+      return false;
+    }
+    this.automationConfig = await this.proxyManager.getAutomationConfig();
+    if (this.disposed) {
+      return false;
+    }
+    this.networkEnv = current;
+    this.automationState = mapAutomationConfig(this.automationConfig,
+      this.proxyManager.getLastAutomationDecision());
+    this.evaluateProxyRequirement(settings.getCached(), current);
+    return !this.proxyRequired && this.targetMode === ProxyMode.DIRECT;
+  }
+
+  private loadStartupSubscriptionCacheInBackground(settings: ProxySettingsStore): void {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) {
+      return;
+    }
+    this.loadStartupSubscriptionCache(settings, subs).catch((err: Object): void => {
+      CoreServices.logger.warn(TAG, 'background subscription cache load failed: ' + this.errText(err));
+    });
+  }
+
+  private async loadStartupSubscriptionCache(settings: ProxySettingsStore,
+    subs: Subscriptions): Promise<void> {
+    if (settings.getCached().chainAdvanced.enabled) {
+      await subs.getEnabledPooledData();
+    } else {
+      await subs.getActiveData();
+    }
+    if (this.disposed) {
+      return;
+    }
+    this.refreshProxyData();
+    if (this.initialized) {
+      this.publish();
+    }
+  }
+
   private refreshWebAfterProxySwitch(): void {
     if (!this.refreshAfterSwitch || this.disposed || this.switching ||
       this.currentUrl.length === 0 || this.controller === null || !this.proxyGateReady ||
@@ -1977,8 +2032,9 @@ export class AppCoordinator {
   /**
    * Iter 35C: overlap the startup proxy boot with the rest of cold start.
    *
-   * Runs after this branch's prerequisites settled (settings loaded, manager
-   * wired, pool primed, core loaded). Publishes the real settings projection
+   * Runs after settings and manager wiring settle. Protected boot callers also
+   * wait for the subscription pool and core; confirmed DIRECT Wi-Fi does not.
+   * Publishes the real settings projection
    * and the fail-closed requirement BEFORE firing, so any snapshot the
    * manager emits from now on is projected against the true policy. The boot
    * itself is fire-and-forget; `shouldStartProxyEarlyDuringInit()` keeps the
@@ -2020,6 +2076,25 @@ export class AppCoordinator {
     // audit-1 P2-23: startup acquisition is NOT a user action — it must
     // never record manualOverrideNetworkKey and poison automation.
     this.enqueueStartupEnable();
+  }
+
+  private scheduleInstalledVersionLookup(): void {
+    if (this.installedVersionLookupStarted) {
+      return;
+    }
+    this.installedVersionLookupStarted = true;
+    Promise.resolve(this.readInstalledVersionName()).then((versionName: string): void => {
+      if (this.disposed || this.updateState.status !== UpdateCheckStatus.IDLE ||
+        versionName === this.updateState.currentVersion) {
+        return;
+      }
+      this.updateState.currentVersion = versionName;
+      if (this.initialized) {
+        this.publish();
+      }
+    }).catch((): void => {
+      CoreServices.logger.warn(TAG, 'installed version lookup failed');
+    });
   }
 
   /**
