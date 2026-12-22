@@ -742,14 +742,15 @@ export default function profilesFingerprintTest() {
       expect(parsePurgeReport('').origin).assertEqual('');
     });
 
-    it('purgeOriginCoverage_acceptsMuseAndOpaqueRejectsThirdParty', 0, () => {
-      // Muse origins and opaque/blank pages are expected (valid closed-gate
-      // account switch from about:blank).
+    it('purgeOriginCoverage_acceptsOnlyMuseOrigins', 0, () => {
       expect(isPurgeOriginCovered('https://muse.ai')).assertTrue();
       expect(isPurgeOriginCovered('https://app.muse.ai')).assertTrue();
-      expect(isPurgeOriginCovered('null')).assertTrue();
-      expect(isPurgeOriginCovered('about:blank')).assertTrue();
-      expect(isPurgeOriginCovered('')).assertTrue();
+      // P1-1: opaque/blank pages and a torn-down renderer use a different
+      // storage partition, so a purge there proves nothing (fail closed).
+      expect(isPurgeOriginCovered('null')).assertFalse();
+      expect(isPurgeOriginCovered('about:blank')).assertFalse();
+      expect(isPurgeOriginCovered('')).assertFalse();
+      expect(isPurgeOriginCovered('https://muse.ai/')).assertFalse();
       // A real third-party origin means the page purge may have missed the
       // account's IndexedDB/CacheStorage.
       expect(isPurgeOriginCovered('https://evil.example')).assertFalse();

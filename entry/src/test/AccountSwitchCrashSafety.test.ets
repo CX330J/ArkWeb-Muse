@@ -194,6 +194,13 @@ class MockOps implements WebSandboxOps {
     }
     return this.residualCookie;
   }
+
+  listStorageOrigins(): Promise<Array<string>> {
+    return Promise.resolve(['https://muse.ai']);
+  }
+
+  deleteStorageOrigin(origin: string): void {
+  }
 }
 
 function cookieRecord(index: number): CookieRecord {
@@ -494,15 +501,16 @@ export default function accountSwitchCrashSafetyTest() {
         expect(payload.storage.localStorage.length).assertEqual(0);
       });
 
-      it('sanitizeWebSandbox_survivesThrowingRunJs', 0, async () => {
+      it('sanitizeWebSandbox_failsClosedOnThrowingRunJs', 0, async () => {
         const ops: MockOps = new MockOps();
         const isolator: SessionIsolator = new SessionIsolator(new StubRepo(), new SilentLogger(), ops);
         const throwingRunJs: (script: string) => Promise<string> =
           (script: string): Promise<string> => Promise.reject(new Error('controller detached'));
         const clean: boolean = await isolator.sanitizeWebSandbox((): boolean => true, throwingRunJs);
-        // The page-context purge failed, but the native wipe still ran.
-        expect(clean).assertTrue();
-        expect(ops.clearCalls).assertEqual(1);
+        // P1-1: an unconfirmed IndexedDB/CacheStorage purge refuses the switch
+        // without an uncaught throw, and BEFORE any destructive native call.
+        expect(clean).assertFalse();
+        expect(ops.clearCalls).assertEqual(0);
       });
 
       it('sanitizeWebSandbox_survivesThrowingCacheWipe', 0, async () => {
@@ -537,9 +545,13 @@ export default function accountSwitchCrashSafetyTest() {
         const slowRunJs: (script: string) => Promise<string> =
           (script: string): Promise<string> => {
             if (script.indexOf('indexedDB.databases') >= 0) {
-              return gate.then((): string => '{"caches":0,"dbs":0}');
+              return gate.then((): string => '"started"');
             }
-            return Promise.resolve('"done"');
+            if (script.indexOf('__musePurge_') >= 0) {
+              return Promise.resolve('"done"');
+            }
+            // P1-1 origin probe: the outgoing page is a live Muse document.
+            return Promise.resolve('"https://muse.ai"');
           };
         const first: Promise<boolean> = isolator.sanitizeWebSandbox((): boolean => true, slowRunJs);
         const second: boolean = await isolator.sanitizeWebSandbox((): boolean => true);
