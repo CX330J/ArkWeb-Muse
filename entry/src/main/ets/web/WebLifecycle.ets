@@ -44,13 +44,33 @@ export const MAX_OTHER_RELOADS: number = 10;
 const BACKOFF_LADDER_MS: Array<number> = [300, 600, 1200, 2400, 4000];
 
 /**
+ * How long the renderer must stay alive after a successful page end before
+ * the reload budget refills. A heavy conversation can finish its document
+ * load and only then be OOM-killed while it hydrates or streams; resetting
+ * the counters on the page end itself let that cycle reload forever.
+ */
+export const RENDER_RECOVERY_STABLE_WINDOW_MS: number = 60000;
+
+/**
+ * From this OOM exit on (inside one unstable episode) the automatic reload
+ * goes to the home page instead of the route that keeps running the
+ * renderer out of memory.
+ */
+export const OOM_HOME_FALLBACK_EXITS: number = 2;
+
+/**
  * Tracks renderer exit counts and decides when/whether the web host may
- * reload the page. Defers reloads while the component is invisible and
- * resets all counters on a successful page end.
+ * reload the page. Defers reloads while the component is invisible. The
+ * counters refill only when the renderer survived
+ * `RENDER_RECOVERY_STABLE_WINDOW_MS` after a successful page end, so a page
+ * that loads and then dies again keeps spending the same bounded budget.
  */
 export class RenderRecoveryPolicy {
   private crashReloads: number = 0;
   private otherReloads: number = 0;
+  private oomExits: number = 0;
+  /** First successful page end since the last exit; -1 = none yet. */
+  private stableSinceMs: number = -1;
   private pageVisible: boolean = true;
   private pendingReload: boolean = false;
   private lastReason: RenderExitReasonKind = 'other';
@@ -63,16 +83,47 @@ export class RenderRecoveryPolicy {
    * (SIGKILL of the renderer is still a renderer loss), 'oom'/'other'
    * against the softer cap.
    */
-  onRenderExited(reason: RenderExitReasonKind): void {
+  onRenderExited(reason: RenderExitReasonKind, nowMs: number = Date.now()): void {
+    this.refillIfStable(nowMs);
+    this.stableSinceMs = -1;
     this.lastReason = reason;
     if (reason === 'crash' || reason === 'killed') {
       this.crashReloads++;
     } else {
       this.otherReloads++;
     }
+    if (reason === 'oom') {
+      this.oomExits++;
+    }
     if (this.shouldReloadNow()) {
       this.pendingReload = true;
     }
+  }
+
+  /**
+   * Refill the budget only when the renderer stayed up for the whole stable
+   * window after a page end. A backwards clock (negative age) never refills:
+   * the caps keep bounding the loop.
+   */
+  private refillIfStable(nowMs: number): void {
+    if (this.stableSinceMs < 0 || !Number.isFinite(nowMs)) {
+      return;
+    }
+    const aliveMs: number = nowMs - this.stableSinceMs;
+    if (aliveMs >= RENDER_RECOVERY_STABLE_WINDOW_MS) {
+      this.crashReloads = 0;
+      this.otherReloads = 0;
+      this.oomExits = 0;
+    }
+  }
+
+  /**
+   * True when the granted reload should load the home page instead of the
+   * current route: the renderer was OOM-killed at least
+   * `OOM_HOME_FALLBACK_EXITS` times without surviving the stable window.
+   */
+  shouldRecoverToHome(): boolean {
+    return this.oomExits >= OOM_HOME_FALLBACK_EXITS;
   }
 
   /** Map a `RenderExitReason` enum value onto the policy reason kind. */
@@ -145,12 +196,18 @@ export class RenderRecoveryPolicy {
     return true;
   }
 
-  /** Reset all counters and state after a successful page end. */
-  onSuccessfulPageEnd(): void {
-    this.crashReloads = 0;
-    this.otherReloads = 0;
+  /**
+   * A successful page end drops any pending reload and starts the stable
+   * window. It does NOT refill the counters: that happens on the next exit,
+   * and only if the renderer survived `RENDER_RECOVERY_STABLE_WINDOW_MS`
+   * since the first page end after the previous exit.
+   */
+  onSuccessfulPageEnd(nowMs: number = Date.now()): void {
     this.pendingReload = false;
     this.lastReason = 'other';
+    if (this.stableSinceMs < 0 && Number.isFinite(nowMs)) {
+      this.stableSinceMs = nowMs;
+    }
   }
 
   /** Current crash-cap counter (test hook). */
@@ -161,6 +218,11 @@ export class RenderRecoveryPolicy {
   /** Current other-exit counter (test hook). */
   getOtherReloadCount(): number {
     return this.otherReloads;
+  }
+
+  /** OOM exits since the renderer last survived the stable window (test hook). */
+  getOomExitCount(): number {
+    return this.oomExits;
   }
 
   /** Whether the caps are exhausted (no more automatic reloads). */

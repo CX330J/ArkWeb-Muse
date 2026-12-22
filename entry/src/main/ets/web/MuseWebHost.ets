@@ -9,7 +9,8 @@
  * parent through callbacks (owned by other workers).
  *
  * Performance additions (API 26 verified):
- * - `cacheMode(CacheMode.Default)` reuses HTTP disk/memory cache.
+ * - `cacheMode(CacheMode.Default)` reuses HTTP disk/memory cache for
+ *   persistent accounts; the incognito session uses `CacheMode.None`.
  * - `renderMode: RenderMode.SYNC_RENDER` keeps ArkWeb composition aligned
  *   with the native scroll surface without an async frame lag.
  * - `overScrollMode(OverScrollMode.NEVER)` avoids double overscroll with
@@ -2335,14 +2336,25 @@ export struct MuseWebHost {
    * a REAL Muse origin; about:blank (gate kill switch) and the local error
    * page fall back to the gate-open target so recovery never "restores" a
    * blank or error document (P2-APP-12).
+   *
+   * `toHome` (repeated OOM kills, RenderRecoveryPolicy.shouldRecoverToHome)
+   * loads HOME_URL instead of the route that keeps exhausting the renderer's
+   * memory, and forgets that route so a gate reopen or a manual retry does
+   * not walk straight back into it.
    */
-  private performRenderReload(): void {
+  private performRenderReload(toHome: boolean = false): void {
     if (!this.canTouchController() || (this.navigation.failedDocument() && !this.navigation.awaitingRecovery())) {
       return;
     }
-    const url: string = this.currentUrlSafe();
-    const target: string = !this.navigation.failedDocument() && this.isRetryableDocument(url)
-      ? url : this.targetUrlAfterGateOpen();
+    let target: string = HOME_URL;
+    if (toHome) {
+      this.lastRealUrl = HOME_URL;
+      appLogger.warn(TAG, 'render recovery oom fallback=home');
+    } else {
+      const url: string = this.currentUrlSafe();
+      target = !this.navigation.failedDocument() && this.isRetryableDocument(url)
+        ? url : this.targetUrlAfterGateOpen();
+    }
     this.markLoadStarted();
     // safeLoadUrl is itself try/caught: a renderer restart race is non-fatal
     // and the next onRenderExited retries.
@@ -2360,7 +2372,7 @@ export struct MuseWebHost {
         isFilePickerActive() || !this.proxyGateReady || !WebEgressGate.isOpen() ||
         !this.canTouchController()) { return; }
       this.deferredRenderRecovery = false;
-      this.performRenderReload();
+      this.performRenderReload(this.recoveryPolicy.shouldRecoverToHome());
     }, delayMs);
   }
 
@@ -2556,10 +2568,13 @@ export struct MuseWebHost {
           // 2in1-conditional attribute: applied via modifier (phone/tablet only).
           .attributeModifier(META_VIEWPORT)
           // --- rendering / smoothness (verified web.d.ts names) ---
-          // Reuse HTTP disk + memory cache for JS bundles, avatars and images
-          // instead of re-downloading on every navigation/tab switch. Cookie
-          // and localStorage isolation stays per-profile (SessionIsolator).
-          .cacheMode(CacheMode.Default)
+          // Persistent accounts reuse the HTTP disk + memory cache for JS
+          // bundles, avatars and images instead of re-downloading on every
+          // navigation/tab switch. Cookie and localStorage isolation stays
+          // per-profile (SessionIsolator). The incognito session matches
+          // WebOAuthSheet and ArkWeb-Gemini (`CacheMode.None`); its storage
+          // scope comes from `incognitoMode` above, not from this attribute.
+          .cacheMode(this.isIncognito ? CacheMode.None : CacheMode.Default)
           .darkMode(WebDarkMode.Auto)
           .horizontalScrollBarAccess(false)
           .verticalScrollBarAccess(false)

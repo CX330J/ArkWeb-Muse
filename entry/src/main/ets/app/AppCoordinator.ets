@@ -314,6 +314,7 @@ import {
 } from './CoordinatorHelpers';
 
 const TAG: string = 'AppCoordinator';
+const RUN_JS_TIMEOUT_MS: number = 3000;
 /** Short retry ladder for a notification tap racing WebView remount/attach. */
 const NOTIFICATION_ROUTE_RETRY_DELAYS_MS: Array<number> = [16, 64, 128, 256, 512, 1000];
 const PUSH_RECEIVER_PROBE_TIMEOUT_MS: number = 4000;
@@ -3703,9 +3704,13 @@ export class AppCoordinator {
 
   async switchProfile(targetId: string): Promise<void> {
     if (this.profileTransferBusy) { this.toast('正在处理账号备份，请稍后重试'); return; }
+    if (this.switching) {
+      this.toast('正在切换账号，请稍候');
+      return;
+    }
     const repo: ProfileRepository | null = this.repo;
     const isolator: SessionIsolator | null = this.isolator;
-    if (repo === null || isolator === null || this.switching) {
+    if (repo === null || isolator === null) {
       return;
     }
     const target: MuseAccountProfile | null = repo.getProfileById(targetId);
@@ -7411,9 +7416,14 @@ export class AppCoordinator {
     if (controller === null) {
       return Promise.resolve('');
     }
+    const timeoutMs: number = RUN_JS_TIMEOUT_MS;
     return new Promise<string>((resolve: (value: string) => void): void => {
+      const timeoutId: number = setTimeout((): void => {
+        resolve('');
+      }, timeoutMs);
       try {
         controller.runJavaScript(script, (err: BusinessError, result: string): void => {
+          clearTimeout(timeoutId);
           if (err) {
             resolve('');
           } else {
