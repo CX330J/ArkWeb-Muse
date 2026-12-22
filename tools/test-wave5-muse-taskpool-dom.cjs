@@ -100,8 +100,12 @@ const small = { ...payload, storage: { ...payload.storage, localStorage: [] } };
   assert.match(pill, /this\.screenWidthVp - this\.dragWidthVp/);
   assert.match(host, /private lastUserGestureKind: number = -1;/);
   assert.match(host, /private onWebTouch\(event: TouchEvent\): void \{\s*if \(this\.disposed\) \{ return; \}/);
-  assert.match(host, /if \(kind !== TOUCH_KIND_DOWN && kind !== TOUCH_KIND_UP\) \{ return; \}/);
-  assert.match(host, /if \(kind === this\.lastUserGestureKind\) \{ return; \}/);
+  // Only Down and Up stamp the user-gesture clock, and a repeated kind does
+  // not restamp it (Move/Cancel only drive the frame booster since 5d1e68c).
+  assert.match(host, /if \(kind === TOUCH_KIND_DOWN\) \{\s*if \(kind !== this\.lastUserGestureKind\) \{\s*this\.lastUserGestureKind = kind;\s*this\.lastUserGestureMs = Date\.now\(\);/);
+  assert.match(host, /if \(kind === TOUCH_KIND_UP && kind !== this\.lastUserGestureKind\) \{\s*this\.lastUserGestureKind = kind;\s*this\.lastUserGestureMs = Date\.now\(\);/);
+  assert.equal((host.match(/this\.lastUserGestureMs = Date\.now\(\);/g) || []).length, 2,
+    'no other touch kind stamps the user-gesture clock');
   assert.doesNotMatch(host, /\.onScroll\(/);
   assert.match(coordinator, /const CLOUD_PUSH_WARMUP_DELAY_MS: number = 500;/);
   assert.match(coordinator, /\}, CLOUD_PUSH_WARMUP_DELAY_MS\);/);

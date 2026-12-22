@@ -174,7 +174,8 @@ function recoveryFixture() {
     recoveryPolicy: new lifecycle.RenderRecoveryPolicy(), canTouchController: () => true,
     navigation: { onSuccessfulPageEnd() {}, failedDocument: () => false, awaitingRecovery: () => false },
     showContinuityRecovery: noop, performRenderReload() { reloads++; }, loadGateTarget() { reloads++; },
-    stopFrameRateBoost: noop, cancelContinuityCapture: noop, clearInitialRetryTimer: noop,
+    frameBooster: { stops: 0, stop() { this.stops++; } },
+    cancelContinuityCapture: noop, clearInitialRetryTimer: noop,
     resumeInitialRetry: noop, syncWebActivity: noop, syncNotificationForeground: noop,
     scheduleGatePresentationMark: noop
   });
@@ -481,6 +482,7 @@ function recoveryFixture() {
     f.value.resumeDeferredRenderRecovery(); assert.equal(f.timers.size, 0);
     f.value.onWebSurfaceVisibilityChanged(true, 0.5); assert.equal(f.timers.size, 1);
     f.value.nativeForeground = false; f.value.onNativeForegroundChanged();
+    assert.equal(f.value.frameBooster.stops, 1, 'backgrounding releases the frame booster');
     assert.equal(f.timers.size, 0); assert.equal(f.reloads, 0);
     f.value.nativeForeground = true; f.value.onNativeForegroundChanged(); f.fire();
     assert.equal(f.reloads, 1);
@@ -655,19 +657,39 @@ function recoveryFixture() {
     assert.equal(starts, 2); assert.ok(stops >= 1); booster.dispose();
     assert.equal(time.timers.size, 0);
   });
-  await test('Web touch sampling records only down/up timestamps without frame-rate state work', () => {
-    const Fixture = harness(hostSource, ['onWebTouch'], {
-      Date: { now: () => 1000 }, TOUCH_KIND_DOWN: 0, TOUCH_KIND_UP: 1
-    });
-    const host = Object.assign(new Fixture(), { lastUserGestureMs: -1 });
-    host.onWebTouch({ type: 2 });
-    assert.equal(host.lastUserGestureMs, -1, 'move samples do not mutate host fields');
-    host.onWebTouch({ type: 0 });
+  await test('Web touch sampling stamps down/up only and drives a coalesced booster window', () => {
+    // 5d1e68c: Down arms the idle window, Move re-arms it at most once per
+    // coalesce gap, and Up/Cancel extend it into the fling window.
+    const frameSource = read('core/performance/FrameRateHelper');
+    const constant = (text, name) =>
+      Number(new RegExp('export const ' + name + ': number = (\\d+);').exec(text)[1]);
+    const kinds = {};
+    for (const name of ['TOUCH_KIND_DOWN', 'TOUCH_KIND_UP', 'TOUCH_KIND_MOVE', 'TOUCH_KIND_CANCEL',
+      'FRAME_BOOST_FLING_MS', 'FRAME_BOOST_REARM_COALESCE_MS']) kinds[name] = constant(frameSource, name);
+    kinds.FRAME_BOOST_IDLE_MS = constant(hostSource, 'FRAME_BOOST_IDLE_MS');
+    let now = 1000;
+    const Fixture = harness(hostSource, ['onWebTouch'], { Date: { now: () => now }, ...kinds });
+    const boosts = [];
+    const host = Object.assign(new Fixture(), { disposed: false, lastUserGestureKind: -1,
+      lastUserGestureMs: -1, frameBooster: { coalescedBoostFor: (ms, gap) => { boosts.push([ms, gap]); return true; } } });
+    host.onWebTouch({ type: kinds.TOUCH_KIND_MOVE });
+    assert.equal(host.lastUserGestureMs, -1, 'move samples do not stamp the gesture clock');
+    host.onWebTouch({ type: kinds.TOUCH_KIND_DOWN });
     assert.equal(host.lastUserGestureMs, 1000);
-    host.onWebTouch({ type: 1 });
-    assert.equal(host.lastUserGestureMs, 1000);
-    assert.match(method(hostSource, 'onWebTouch'), /if \(kind === TOUCH_KIND_DOWN \|\| kind === TOUCH_KIND_UP\)/);
-    assert.doesNotMatch(method(hostSource, 'onWebTouch'), /frameBooster|setTimeout|publishState/);
+    now = 1500; host.onWebTouch({ type: kinds.TOUCH_KIND_DOWN });
+    assert.equal(host.lastUserGestureMs, 1000, 'a repeated down does not restamp');
+    now = 2000; host.onWebTouch({ type: kinds.TOUCH_KIND_UP });
+    assert.equal(host.lastUserGestureMs, 2000);
+    now = 2500; host.onWebTouch({ type: kinds.TOUCH_KIND_CANCEL });
+    assert.equal(host.lastUserGestureMs, 2000, 'cancel does not stamp the gesture clock');
+    assert.deepEqual(boosts, [
+      [kinds.FRAME_BOOST_IDLE_MS, kinds.FRAME_BOOST_REARM_COALESCE_MS],
+      [kinds.FRAME_BOOST_IDLE_MS, 0], [kinds.FRAME_BOOST_IDLE_MS, 0],
+      [kinds.FRAME_BOOST_FLING_MS, 0], [kinds.FRAME_BOOST_FLING_MS, 0]
+    ]);
+    host.disposed = true; host.onWebTouch({ type: kinds.TOUCH_KIND_DOWN });
+    assert.equal(boosts.length, 5, 'a disposed host never arms the booster');
+    assert.doesNotMatch(method(hostSource, 'onWebTouch'), /setTimeout|publishState/);
   });
   await test('retained handoff cannot select an opaque startup mask and recovery blocks stale input', () => {
     const buildStart = hostSource.indexOf('build() {');

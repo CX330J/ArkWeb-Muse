@@ -158,7 +158,7 @@ function webSession() {
   return Object.assign(new Host(), {
     webIme: null, nativeForeground: true, webImeHeightVp: 0, disposed: false,
     canTouchController: () => true, isTrustedBridgePage: () => true,
-    navigation: { requestedUrl: () => 'https://muse.ai/' }, stopFrameRateBoost() {},
+    navigation: { requestedUrl: () => 'https://muse.ai/' }, frameBooster: { stop() {} },
     blurNotificationEditor() {}, syncNotificationForeground() {},
     height(h) { this.webImeHeightVp = h; this.onWebImeHeightChanged(); }
   });
@@ -185,9 +185,19 @@ other.interceptNotificationKeyboard();
 other.height(250);
 other.height(0);
 assert.equal(timers.size, 0);
-for (const hook of ['.onPageBegin(', '.onRenderExited(', '  aboutToDisappear():']) {
+for (const hook of ['.onPageBegin(', '.onRenderExited(']) {
   const start = host.indexOf(hook);
   assert.ok(start > 0 && host.slice(start, start + 265).includes('this.webIme?.reset();'), hook);
+}
+{
+  // Unmount resets the IME session while the controller is still live, i.e.
+  // before the host flips `disposed` and detaches the controller.
+  const start = host.indexOf('  aboutToDisappear(): void {');
+  assert.ok(start > 0, 'aboutToDisappear');
+  const body = host.slice(start, host.indexOf('\n  }', start));
+  const reset = body.indexOf('this.webIme?.reset();');
+  assert.ok(reset > 0 && reset < body.indexOf('this.disposed = true;') &&
+    reset < body.indexOf('this.controllerAttached = false;'), 'aboutToDisappear resets IME before disposal');
 }
 assert.match(host, /@StorageProp\(IME_HEIGHT_VP\)\s*@Watch\('onWebImeHeightChanged'\)/);
 assert.doesNotMatch(fragment('interceptNotificationKeyboard'), /this\.controller\.|this\.currentUrlSafe\(/);

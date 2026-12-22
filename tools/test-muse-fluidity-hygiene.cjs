@@ -33,8 +33,26 @@ assert.equal(/\.onScroll\s*\(/.test(host), false,
   'scroll frames do not cross the ArkWeb-to-ArkTS bridge');
 assert.match(host, /\.onTouch\(\(event: TouchEvent\): void => \{\s*this\.onWebTouch\(event\);\s*\}\)/,
   'the touch path remains available for native gesture authorization');
-assert.doesNotMatch(host, /DisplaySync120HzBooster|frameBooster|armFrameRateBoost|stopFrameRateBoost/,
-  'WebHost does not wake ArkUI through a drag frame booster');
+// 5d1e68c restored a touch-driven 120 Hz window in WebHost. The booster may
+// only be armed from Web touch samples (never per-frame scroll callbacks), a
+// Move stream is coalesced, and every hide/unmount path releases it.
+const touchMatch = host.match(/^  private onWebTouch\(event: TouchEvent\): void \{[\s\S]*?^  \}$/m);
+assert.ok(touchMatch, 'WebHost keeps a single onWebTouch handler');
+const touchBody = touchMatch[0];
+assert.equal((host.match(/this\.frameBooster\.coalescedBoostFor\(/g) || []).length,
+  (touchBody.match(/this\.frameBooster\.coalescedBoostFor\(/g) || []).length,
+  'WebHost arms the frame booster only from Web touch samples');
+assert.doesNotMatch(host, /this\.frameBooster\.boostFor\(|armFrameRateBoost/,
+  'WebHost never arms an uncoalesced drag frame booster');
+assert.match(touchBody,
+  /kind === TOUCH_KIND_MOVE\) \{\s*this\.frameBooster\.coalescedBoostFor\(FRAME_BOOST_IDLE_MS, FRAME_BOOST_REARM_COALESCE_MS\);/,
+  'a Move stream re-arms the booster at most once per coalesce gap');
+assert.match(host, /private onWebSurfaceVisibilityChanged\([^)]*\): void \{[\s\S]*?if \(currentRatio <= 0\) \{\s*this\.frameBooster\.stop\(\);/,
+  'a hidden Web surface releases the frame booster');
+assert.match(host, /private onNativeForegroundChanged\(\): void \{\s*if \(!this\.nativeForeground\) \{\s*this\.frameBooster\.stop\(\);/,
+  'a backgrounded host releases the frame booster');
+assert.match(host, /aboutToDisappear\(\): void \{\s*this\.frameBooster\.dispose\(\);/,
+  'unmount disposes the frame booster');
 assert.match(host, /\.runJavaScriptOnDocumentStart\(/);
 assert.match(host, /\.runJavaScriptOnDocumentEnd\(/);
 assert.match(host, /private readonly defaultEnhancementScripts: Array<ScriptItem>\s*=\s*buildDefaultEnhancementScripts\(\)/,
