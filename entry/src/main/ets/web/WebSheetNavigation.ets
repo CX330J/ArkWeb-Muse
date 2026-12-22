@@ -1,6 +1,7 @@
 /** One system-back action against the topmost Muse web sheet. */
 export const WEB_SHEET_BACK_JS: string = [
   '(function(){',
+  'try{',
   'var sheets=Array.from(document.body.children).filter(function(node){',
   'return node.matches(\'[data-slot="sheet-content"][data-state="open"]\');',
   '});',
@@ -15,7 +16,9 @@ export const WEB_SHEET_BACK_JS: string = [
   'back.click();',
   '}else{',
   'document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",keyCode:27,which:27,bubbles:true,cancelable:true}));',
+  'return Array.from(document.body.children).indexOf(sheet)<0||!sheet.matches(\'[data-slot="sheet-content"][data-state="open"]\');',
   '}',
   'return true;',
+  '}catch(e){return false;}',
   '})();'
 ].join('\n');

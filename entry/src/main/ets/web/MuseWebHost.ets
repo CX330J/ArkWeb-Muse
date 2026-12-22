@@ -2086,6 +2086,44 @@ export struct MuseWebHost {
     });
   }
 
+  private requestWebSheetBack(): void {
+    const commandTick: number = this.navCommandTick;
+    if (!isMuseOrigin(this.currentUrlSafe())) {
+      this.fallbackWebSheetBack(commandTick);
+      return;
+    }
+    try {
+      this.controller.runJavaScript(WEB_SHEET_BACK_JS).then((result: string): void => {
+        if (result === 'true') { return; }
+        this.fallbackWebSheetBack(commandTick);
+      }).catch((): void => {
+        this.fallbackWebSheetBack(commandTick);
+      });
+    } catch (_) {
+      this.fallbackWebSheetBack(commandTick);
+    }
+  }
+
+  private navigateBack(): void {
+    if (this.controller.accessStep(-1)) {
+      if (isFingerprintSelfTestUrl(this.currentUrlSafe())) {
+        this.markLoadStarted();
+      }
+      this.controller.backward();
+    }
+  }
+
+  private fallbackWebSheetBack(commandTick: number): void {
+    if (this.disposed || commandTick !== this.navCommandTick) { return; }
+    this.onWebSheetChange?.(false);
+    if (!this.canTouchController()) { return; }
+    try {
+      this.navigateBack();
+    } catch (_) {
+      appLogger.warn(TAG, 'web sheet back fallback unavailable');
+    }
+  }
+
   /** Execute the settled navigation command (post-@Prop-sync). */
   private executePendingNavCommand(): void {
     if (!this.canTouchController()) {
@@ -2106,19 +2144,10 @@ export struct MuseWebHost {
           } else { this.controller.refresh(); }
           break;
         case WebNavCommand.BACK:
-          if (this.controller.accessStep(-1)) {
-            if (isFingerprintSelfTestUrl(this.currentUrlSafe())) {
-              this.markLoadStarted();
-            }
-            this.controller.backward();
-          }
+          this.navigateBack();
           break;
         case WebNavCommand.BACK_WEB_SHEET:
-          if (isMuseOrigin(this.currentUrlSafe())) {
-            this.controller.runJavaScript(WEB_SHEET_BACK_JS).catch((): void => {
-              appLogger.warn(TAG, 'web sheet back unavailable');
-            });
-          }
+          this.requestWebSheetBack();
           break;
         case WebNavCommand.FORWARD:
           if (this.controller.accessStep(1)) {
