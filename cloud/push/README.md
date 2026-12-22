@@ -20,7 +20,10 @@ unexpired, `/v1/notify` returns `202 {"accepted": true, "suppressed":
 "foreground" | "local_active"}` without sending Huawei Push or consuming quota;
 MCP returns the same payload with `isError: false`. Timer-driven retries of
 already-queued outbox rows also defer while a lease is active and resume after
-expiry.
+expiry. `initializeStorage` also adds the `notify_outbox.leased_at` crash
+recovery column; a row left in `sending` for more than 60 seconds is re-queued
+(or failed after the retry budget), and unexpected worker dispatch exceptions
+are retried within the same bounded attempt budget.
 
 The MCP surface supports `initialize`, `tools/list`, and `tools/call` for the
 `notify(title, body, threadId?)` tool. Device keys and pairing codes are stored
