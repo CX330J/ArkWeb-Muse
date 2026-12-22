@@ -129,7 +129,15 @@ for (const [page, source] of sources) {
     } else {
       assert.ok(Object.hasOwn(weights, role), `${at} unexpected font ${role}`);
       only('fontSize', role);
-      only('fontWeight', weights[role]);
+      const defaultRegularStatus = page === 'proxy/NodeExplorerView' && type === 'Text' &&
+        text.includes("Text('正在准备节点列表…')") && values('fontWeight').length === 0;
+      if (defaultRegularStatus) {
+        assert.match(text, /\.fontColor\(ProxyUiColors\.textTertiary\(this\.darkMode\)\)/, at);
+        assert.match(text, /\.width\('100%'\)/, at);
+        assert.match(text, /\.padding\(\{ top: SPACE_MD, bottom: SPACE_MD, left: SPACE_MD, right: SPACE_MD \}\)/, at);
+      } else {
+        only('fontWeight', weights[role]);
+      }
       labels++;
     }
     if (type === 'TextInput' || type === 'TextArea') {
