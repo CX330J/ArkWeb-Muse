@@ -714,7 +714,11 @@ export struct WebOAuthSheet {
             }
             // Second-level popups: finish the handler immediately and load the
             // target in this sheet's web so the initiating page is released.
-            event.handler.setWebController(null);
+            try {
+              event.handler.setWebController(null);
+            } catch (err) {
+              appLogger.warn(TAG, 'popup handler release failed: ' + describeCatchError(err));
+            }
             const target: string = event.targetUrl;
             const decision: SchemeDecision = evaluateWebViewLoadIntercept(target);
             if (this.popupNetworkReady() && this.recentUserGesture() &&
