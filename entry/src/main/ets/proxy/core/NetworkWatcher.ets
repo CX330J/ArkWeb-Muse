@@ -52,6 +52,7 @@ import {
 
 /** Callback fired on a confirmed environment change (or forced refresh). */
 export type NetworkEnvironmentListener = (env: NetworkEnvironmentSnapshot) => void;
+export type NetworkTransitionListener = (reason?: string) => void;
 
 /**
  * Debounce window for transitions that END online (incl. bearer switches).
@@ -100,6 +101,7 @@ export class NetworkWatcher {
   private static recheckingWifiId: number = 0;
   private static hasDirectApproval: (() => boolean) | null = null;
   private static wifiSettleTimer: number = -1;
+  private static wifiDisablingListener: NetworkTransitionListener | null = null;
   /** Last environment handed to listeners; used for change detection. */
   private static lastEnv: NetworkEnvironmentSnapshot | null = null;
   /** Serialized monotonic counter so late timers cannot fire stale snapshots. */
@@ -113,6 +115,8 @@ export class NetworkWatcher {
   private static observedId: number = 0;
   private static observedKey: string = '';
   private static observation: number = 0;
+  private static readonly validatedByNetId: Map<number, boolean> = new Map<number, boolean>();
+  private static validatedUpgradeNetId: number = 0;
   private static registration: number = 0;
   private static burstAt: number = 0;
   private static wifiConfirmElapsedMs: number = 0;
@@ -122,10 +126,11 @@ export class NetworkWatcher {
 
   /** Start listening; idempotent, re-invocations only swap the listener. */
   static start(listener: NetworkEnvironmentListener, onTransition?: () => void,
-    hasDirectApproval?: () => boolean): void {
+    hasDirectApproval?: () => boolean, onWifiDisabling?: NetworkTransitionListener): void {
     NetworkWatcher.hasDirectApproval = hasDirectApproval ?? null;
     NetworkWatcher.listener = listener;
     NetworkWatcher.transitionListener = onTransition !== undefined ? onTransition : null;
+    NetworkWatcher.wifiDisablingListener = onWifiDisabling ?? null;
     if (NetworkWatcher.started) {
       return;
     }
@@ -210,11 +215,14 @@ export class NetworkWatcher {
     NetworkWatcher.hasDirectApproval = null;
     NetworkWatcher.recheckingWifiId = 0;
     NetworkWatcher.transitionListener = null;
+    NetworkWatcher.wifiDisablingListener = null;
     NetworkWatcher.transitionPending = false;
     NetworkWatcher.lastNetId = 0;
     NetworkWatcher.observedId = 0;
     NetworkWatcher.settledAnonymousId = 0;
     NetworkWatcher.observedKey = '';
+    NetworkWatcher.validatedByNetId.clear();
+    NetworkWatcher.validatedUpgradeNetId = 0;
     NetworkWatcher.observation++;
     NetworkWatcher.lastEnv = null;
     NetworkWatcher.lastWifiKey = '';
@@ -284,6 +292,11 @@ export class NetworkWatcher {
     } catch (err) {
       return 0;
     }
+  }
+
+  static currentDefaultValidated(): boolean {
+    const id: number = NetworkWatcher.currentNetId();
+    return id > 0 && NetworkWatcher.validatedByNetId.get(id) === true;
   }
 
   /** A -> B -> A can collapse to one notification, but a manual exception
@@ -622,9 +635,14 @@ export class NetworkWatcher {
   private static publish(env: NetworkEnvironmentSnapshot, forced: boolean): void {
     NetworkWatcher.recheckingWifiId = 0;
     const prev: NetworkEnvironmentSnapshot | null = NetworkWatcher.lastEnv;
+    const currentId: number = NetworkWatcher.currentNetId();
+    const validationUpgrade: boolean = env.online && NetworkWatcher.validatedUpgradeNetId === currentId;
+    if (NetworkWatcher.validatedUpgradeNetId > 0 && !validationUpgrade) {
+      NetworkWatcher.validatedUpgradeNetId = 0;
+    }
     if (!forced && !NetworkWatcher.transitionPending && prev !== null &&
       prev.networkKey === env.networkKey && prev.online === env.online &&
-        NetworkWatcher.currentNetId() === NetworkWatcher.lastNetId) {
+        currentId === NetworkWatcher.lastNetId && !validationUpgrade) {
       // Nothing actually changed; keep lastEnv.detectedAt fresh but stay quiet.
       NetworkWatcher.lastEnv = env;
       return;
@@ -634,8 +652,9 @@ export class NetworkWatcher {
       NetworkWatcher.lastWifiKey = env.networkKey;
       NetworkWatcher.settledAnonymousId = 0;
     }
-    NetworkWatcher.lastNetId = NetworkWatcher.currentNetId();
+    NetworkWatcher.lastNetId = currentId;
     NetworkWatcher.transitionPending = false;
+    if (validationUpgrade) { NetworkWatcher.validatedUpgradeNetId = 0; }
     const listener: NetworkEnvironmentListener | null = NetworkWatcher.listener;
     if (listener === null) {
       return;
@@ -682,6 +701,14 @@ export class NetworkWatcher {
     if (caps === undefined || caps === null) {
       return offline;
     }
+    const capabilities: Array<connection.NetCap> | undefined = caps.networkCap;
+    const validated: boolean = capabilities !== undefined &&
+      capabilities.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
+    const previousValidation: boolean | undefined = NetworkWatcher.validatedByNetId.get(handle.netId);
+    if (previousValidation === false && validated) {
+      NetworkWatcher.validatedUpgradeNetId = handle.netId;
+    }
+    NetworkWatcher.validatedByNetId.set(handle.netId, validated);
     const bearers: Array<connection.NetBearType> = caps.bearerTypes;
     if (bearers === undefined || bearers.length === 0) {
       const unknown: BearerProbe = {
@@ -781,6 +808,17 @@ export class NetworkWatcher {
   private static onWifiPower(status: number): void {
     const closing: boolean = status === 3 || status === 0;
     if (closing) {
+      if (status === 3 && !NetworkWatcher.wifiClosing &&
+        NetworkWatcher.lastEnv?.transport === NetworkTransportType.WIFI) {
+        const listener: NetworkTransitionListener | null = NetworkWatcher.wifiDisablingListener;
+        if (listener !== null) {
+          try {
+            listener('wifi_disabling');
+          } catch (err) {
+            appLogger.warn('NetworkWatcher', 'Wi-Fi DISABLING listener failed ' + JSON.stringify(err));
+          }
+        }
+      }
       if (NetworkWatcher.wifiClosing || NetworkWatcher.lastEnv?.transport !== NetworkTransportType.WIFI) { return; }
       NetworkWatcher.wifiClosing = true;
       NetworkWatcher.cancelPending();

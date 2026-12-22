@@ -377,7 +377,7 @@ function cellular() {
       'a successful second proof cannot arm a retry storm');
     manager.stopNetworkWatcher();
   });
-  await test('a failed delayed handoff proof terminates without scheduling another retry', async () => {
+  await test('a failed delayed handoff proof stays fail-closed and awaits validation recovery', async () => {
     const manager = await managerFixture();
     let proofs = 0;
     manager.verifyAndSelectInitialExit = async () => { proofs++; return false; };
@@ -391,8 +391,8 @@ function cellular() {
     await manager.networkEvaluationTail;
     assert.equal(proofs, 2, 'the initial proof and one delayed proof ran');
     assert.equal(manager.state, ProxyRuntimeState.ERROR);
-    assert.equal(manager.snapshot.networkTransitionPending, false,
-      'a failed retry is terminal and clears its pending handoff state');
+    assert.equal(manager.snapshot.networkTransitionPending, true,
+      'a failed retry remains eligible for a later VALIDATED recovery edge');
     assert.equal(WebEgressGate.isOpen(), false, 'terminal retry failure remains fail-closed');
     assert.equal([...timers.values()].some(timer => timer.delay === 500), false,
       'the terminal failure cannot arm another retry');
