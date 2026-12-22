@@ -1442,35 +1442,29 @@ export class Subscriptions {
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
     await this.init();
-    this.requestGenerations.delete(id);
     const next: Array<SubscriptionRecord> = [];
     for (let i = 0; i < this.records.length; i++) {
       if (this.records[i].id !== id) {
         next.push(this.records[i]);
       }
     }
+    const nextActiveId: string = this.activeId === id
+      ? (next.length > 0 ? next[0].id : '')
+      : this.activeId;
+    this.requestGenerations.delete(id);
+    if (!await this.persist(next, nextActiveId, true)) {
+      throw new Error('Subscription removal was not persisted');
+    }
     this.records = next;
+    this.activeId = nextActiveId;
     this.dataCache.delete(id);
     this.pooledNodes = [];
     this.pooledGroups = [];
     this.encryptedUrls.delete(id);
-    // Registry changed: the merged enabled pool must be recomputed.
     this.invalidatePoolCache();
-    if (this.activeId === id) {
-      this.activeId = this.records.length > 0 ? this.records[0].id : '';
-      const prefs: IPreferencesStore | null = this.prefs;
-      if (prefs !== null) {
-        try {
-          await prefs.putString(KEY_ACTIVE_ID, this.activeId);
-        } catch (err) {
-          this.logWarn('remove: activeId persist failed: ' + JSON.stringify(err));
-        }
-      }
-    }
     // Wait behind any in-flight rename for each path. A deleted provider must
     // not reappear if a background serialization finishes after removal.
     await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
-    await this.persist();
     // Rebuild the merged redundant pool without the removed provider.
     await this.getPooledData();
   }
@@ -1877,20 +1871,21 @@ export class Subscriptions {
     return out;
   }
 
-  private async persist(): Promise<void> {
+  private async persist(records: Array<SubscriptionRecord> = this.records,
+    activeId: string = this.activeId, requireDurable: boolean = false): Promise<boolean> {
     // Registry persistence is a source mutation boundary: any merged view
     // built before this write must not be served afterwards.
     this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
-      return;
+      return false;
     }
     try {
       // Registry entries carry the encrypted URL separately so the persisted
       // `url` field can stay a redacted display value.
       const entries: Array<RegistryEntry> = [];
-      for (let i = 0; i < this.records.length; i++) {
-        const record: SubscriptionRecord = this.records[i];
+      for (let i = 0; i < records.length; i++) {
+        const record: SubscriptionRecord = records[i];
         const encrypted: string | undefined = this.encryptedUrls.get(record.id);
         const hasCipher: boolean = encrypted !== undefined && encrypted.length > 0;
         if (!hasCipher && isHttpUrl(record.url) && record.url.indexOf('<redacted>') < 0) {
@@ -1916,12 +1911,25 @@ export class Subscriptions {
       }
       // Registry + active id are one logical snapshot; issue them together so
       // the preferences facade performs a single coalesced flush.
-      await Promise.all([
-        prefs.putString(KEY_REGISTRY, JSON.stringify(entries)),
-        prefs.putString(KEY_ACTIVE_ID, this.activeId)
-      ]);
+      const registryJson: string = JSON.stringify(entries);
+      if (requireDurable) {
+        if (prefs.putStringDurable === undefined) {
+          throw new Error('Durable subscription registry persistence is unavailable');
+        }
+        await Promise.all([
+          prefs.putStringDurable(KEY_REGISTRY, registryJson),
+          prefs.putStringDurable(KEY_ACTIVE_ID, activeId)
+        ]);
+      } else {
+        await Promise.all([
+          prefs.putString(KEY_REGISTRY, registryJson),
+          prefs.putString(KEY_ACTIVE_ID, activeId)
+        ]);
+      }
+      return true;
     } catch (err) {
       this.logWarn('persist failed: ' + JSON.stringify(err));
+      return false;
     }
   }
 
