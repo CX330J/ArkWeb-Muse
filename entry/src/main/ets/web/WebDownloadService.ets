@@ -63,9 +63,13 @@ export const WEB_DOWNLOAD_BRIDGE_JS: string =
   'if(!/^https:\\/\\/(?:muse\\.ai|www\\.muse\\.ai|app\\.muse\\.ai)(?:[/:]|$)/i.test(location.href))return;' +
   'window.__museDownloadInstalled=true;' +
   'function local(u){return /^(blob:|data:)/i.test(u);}' +
-  'function wait(b,id){return new Promise(function(resolve,reject){function poll(){' +
-  'var s=b.status(id);if(s==="ready"||s==="done")return resolve(s);' +
-  'if(s==="failed")return reject(new Error("download stopped"));setTimeout(poll,25);}poll();});}' +
+  'var waiters=Object.create(null);' +
+  'function settle(id,state){var list=waiters[id];if(!list||!(state==="ready"||state==="done"||state==="failed"))return;' +
+  'delete waiters[id];for(var i=0;i<list.length;i++){if(state==="failed")list[i].reject(new Error("download stopped"));else list[i].resolve(state);}}' +
+  'try{Object.defineProperty(window,"__museDownloadState",{value:settle,configurable:false,writable:false});}' +
+  'catch(e){window.__museDownloadState=settle;}' +
+  'function wait(b,id){return new Promise(function(resolve,reject){var list=waiters[id]||(waiters[id]=[]);' +
+  'list.push({resolve:resolve,reject:reject});try{settle(id,b.status(id));}catch(e){if(waiters[id]===list)delete waiters[id];reject(e);}});}' +
   'async function transfer(b,id,u){var content=fetch(u).then(function(r){if(!r.ok)throw new Error("local fetch failed");' +
   'return r.blob();}).catch(function(){return null;});try{await wait(b,id);' +
   'var blob=await content;if(!blob)throw new Error("local fetch failed");' +
@@ -77,15 +81,13 @@ export const WEB_DOWNLOAD_BRIDGE_JS: string =
   'if(!b.finish(id))throw new Error("finish rejected");await wait(b,id);' +
   '}catch(e){b.abort(id);}}' +
   'function download(u,n){var b=window.museDownloadBridge;if(!b)return false;' +
-  'if(local(u)){var id=b.begin(u,n||"");if(id)transfer(b,id,u);return true;}' +
+  'if(local(u)){var id=b.begin(u,n||"");if(!id)return false;transfer(b,id,u);return true;}' +
   'return b.download(u,n||"");}' +
-  'function anchor(a){return a&&a.tagName==="A"&&(a.hasAttribute("download")||local(a.href))&&download(a.href,a.download);}' +
+  'function anchor(a){return a&&a.tagName==="A"&&a.hasAttribute("download")&&download(a.href,a.download);}' +
   'document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a"):null;' +
   'if(anchor(a)){e.preventDefault();e.stopImmediatePropagation();}},true);' +
   'var click=HTMLAnchorElement.prototype.click;HTMLAnchorElement.prototype.click=function(){' +
   'if(!anchor(this))return click.apply(this,arguments);};' +
-  'var open=window.open;window.open=function(u){if(typeof u==="string"&&local(u)&&download(u,""))return null;' +
-  'return open.apply(this,arguments);};' +
   '})();';
 
 class LocalDownloadTask {
@@ -629,6 +631,14 @@ export class WebDownloadCoordinator {
     return this.localTask === task && this.trustedPage() === task.pageUrl;
   }
 
+  private notifyLocalDownloadState(task: LocalDownloadTask): void {
+    if (!this.attached || this.controller === null || this.localTask !== task || this.trustedPage().length === 0) { return; }
+    const script: string = 'if(typeof window.__museDownloadState==="function"){window.__museDownloadState(' +
+      JSON.stringify(task.id) + ',' + JSON.stringify(task.state) + ');}';
+    try { this.controller.runJavaScript(script).catch((): void => {}); }
+    catch (err) { CoreServices.logger.warn(TAG, 'local download state delivery deferred'); }
+  }
+
   private async prepareLocalDownload(task: LocalDownloadTask): Promise<void> {
     if (this.context === null) { return; }
     try {
@@ -651,6 +661,7 @@ export class WebDownloadCoordinator {
         return;
       }
       task.state = 'ready';
+      this.notifyLocalDownloadState(task);
       this.postDownloadName(task.name);
       this.postState(DOWNLOAD_STATE_DOWNLOADING);
       this.feedback('开始下载');
@@ -704,6 +715,7 @@ export class WebDownloadCoordinator {
         this.feedback('下载中 ' + percent.toString() + '%');
       }
       task.state = 'ready';
+      this.notifyLocalDownloadState(task);
     } catch (err) { this.failLocalDownload(task); }
   }
 
@@ -726,6 +738,7 @@ export class WebDownloadCoordinator {
     task.state = 'failed';
     if (task.timer >= 0) { clearTimeout(task.timer); task.timer = -1; }
     if (this.localTask === task) {
+      this.notifyLocalDownloadState(task);
       this.localTask = null;
       this.postState(DOWNLOAD_STATE_FAILED);
     }
@@ -741,6 +754,7 @@ export class WebDownloadCoordinator {
       if (!success || task.state !== 'closing' || !this.localTaskCurrent(task)) { return; }
       if (task.timer >= 0) { clearTimeout(task.timer); task.timer = -1; }
       task.state = 'done';
+      this.notifyLocalDownloadState(task);
       this.savedUri = task.uri;
       this.savedMimeType = task.mimeType;
       this.postProgress(100);
@@ -1073,8 +1087,8 @@ export class WebDownloadCoordinator {
   /** Cancel the in-flight download (dialog 取消下载 button). */
   cancelQuietly(): void {
     const local: LocalDownloadTask | null = this.localTask;
-    this.localTask = null;
     if (local !== null) { this.failLocalDownload(local); }
+    this.localTask = null;
     const item: webview.WebDownloadItem | null = this.currentItem;
     this.deleteTempQuietly();
     this.clearSession();
