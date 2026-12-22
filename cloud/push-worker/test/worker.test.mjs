@@ -777,6 +777,37 @@ test('429 and 5xx provider failures retry until exhausted and only then fail', a
   }
 });
 
+test('provider response body read failures after 2xx headers remain retryable', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  const key = (await pair(fixture)).deviceKey;
+  const baselineFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    providerCalls.push({ input: String(input), init });
+    return {
+      status: 200,
+      text: async () => { throw new TypeError('response stream aborted'); },
+    };
+  };
+  try {
+    const response = await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'stream aborted', body: 'retry' },
+    });
+    assert.equal(response.status, 202);
+    const deliveryId = (await json(response)).deliveryId;
+    const row = fixture.database.database.prepare(
+      'SELECT state, attempts, next_at FROM notify_outbox WHERE id = ?',
+    ).get(deliveryId);
+    assert.deepEqual({ ...row }, { state: 'queued', attempts: 1, next_at: baseTime + 2 });
+    assert.equal(fixture.database.database.prepare(
+      'SELECT result_code FROM notify_log WHERE id = ?',
+    ).get(deliveryId).result_code, 'provider_unavailable');
+  } finally {
+    globalThis.fetch = baselineFetch;
+  }
+});
+
 test('permanent 4xx provider rejections fail immediately without retry queueing', async () => {
   const fixture = createFixture();
   await register(fixture);

@@ -173,7 +173,13 @@ export class HuaweiPush {
     try {
       responseBody = await response.text();
     } catch {
-      responseBody = '';
+      // A dropped connection or timeout while reading the body is transient,
+      // unless the status itself is a permanent 4xx rejection.
+      if (response.status >= 400 && response.status < 500
+          && response.status !== 408 && response.status !== 429) {
+        return { status: response.status, body: '' };
+      }
+      throw new HuaweiPushError('provider_unavailable', true);
     }
     return { status: response.status, body: responseBody };
   }
