@@ -92,6 +92,46 @@ export const CHAIN_PREFIX: string = LEGACY_LANDING_ROLE;
 const YAML_NIL_VALUE_RE: RegExp = /^[A-Za-z-]+:\s*(~|null|Null|NULL)\s*$/;
 
 /**
+ * YAML literal/folded block-scalar header: `|` or `>`, an optional
+ * indentation (1-9) and chomping (`+`/`-`) indicator in either order, and an
+ * optional trailing comment. Node properties (`!!binary`, `&anchor`) may
+ * precede it.
+ */
+const YAML_BLOCK_SCALAR_HEADER_RE: RegExp =
+  /^(?:[!&][^ \t]*[ \t]+)*[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$/;
+
+/** First `key: value` separator (a colon followed by a space or tab). */
+const YAML_KEY_SEPARATOR_RE: RegExp = /:[ \t]/;
+
+/**
+ * Parent column of the block scalar opened by this line, or -1. For
+ * `key: |` that is the key column, which for a sequence entry `- key: |`
+ * starts after the dash; for a bare `- |` entry it is the dash column. Blank
+ * lines and lines indented deeper than the column belong to the payload.
+ */
+function blockScalarKeyColumn(trimmed: string, indent: number): number {
+  let body: string = trimmed;
+  let column: number = indent;
+  while (body.startsWith('- ')) {
+    const rest: string = body.substring(1);
+    const entry: string = rest.trimStart();
+    if (YAML_BLOCK_SCALAR_HEADER_RE.test(entry)) {
+      return column;
+    }
+    column += 1 + rest.length - entry.length;
+    body = entry;
+  }
+  if (body.startsWith('#')) {
+    return -1;
+  }
+  const separator: RegExpExecArray | null = YAML_KEY_SEPARATOR_RE.exec(body);
+  if (separator === null) {
+    return -1;
+  }
+  return YAML_BLOCK_SCALAR_HEADER_RE.test(body.substring(separator.index + 1).trim()) ? column : -1;
+}
+
+/**
  * Map a landing chain name back to its 1:1 transit (front) name:
  *   `<landing> | <airport> | <label>` -> `前置 | <airport> | <label>`
  *
@@ -116,33 +156,47 @@ export function resolveTransitNameForChain(chainName: string): string {
  * - for VLESS strip `alterId`, `cipher`, and empty `flow`;
  * - drop nil/empty-value lines;
  * - emit ZERO YAML anchors (also rejects incoming anchor aliases).
+ *
+ * Block-scalar payloads (`key: |`, `key: >-`, `key: |2+ # c`, ...) are
+ * opaque text: none of the filters above inspect them. A payload follows the
+ * fate of its key line, so a multiline credential is kept verbatim (blank
+ * lines included) while the payload of a dropped or renamed key goes with it.
  */
 export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: string): Array<string> {
   const out: Array<string> = [];
   let inEchOpts = 0;
-  // YAML block-scalar continuation guard: when `name:` ends with `|`, `|-`,
-  // `|+`, `>`, `>-` or `>+`, every subsequent MORE-INDENTED line belongs to
-  // that scalar. Emitting them would leave orphaned text under the renamed
-  // key and corrupt the generated config, so they are consumed (skipped).
-  let nameBlockKeyIndent = -1;
+  // Parent column of the open block scalar (-1 when none) and whether its
+  // payload is dropped together with its key line.
+  let blockScalarColumn = -1;
+  let dropBlockScalarPayload = false;
   const type = yamlScalar(lines, 'type').toLowerCase();
   const isVless = type === 'vless';
   for (const line of lines) {
     const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    // Runs before every key filter: payload text such as `name: x`,
+    // `cipher: y`, `ech-opts:`, `a: *b`, `~` or a blank line is not YAML
+    // structure and must not be rewritten or removed.
+    if (blockScalarColumn >= 0) {
+      if (trimmed.length === 0 || indent > blockScalarColumn) {
+        if (!dropBlockScalarPayload) {
+          out.push(line);
+        }
+        continue;
+      }
+      blockScalarColumn = -1; // fell back to the parent level
+      dropBlockScalarPayload = false;
+    }
+    const scalarColumn: number = blockScalarKeyColumn(trimmed, indent);
+    if (scalarColumn >= 0) {
+      // Dropped unless the key line is emitted unchanged at the bottom.
+      blockScalarColumn = scalarColumn;
+      dropBlockScalarPayload = true;
+    }
     // Reject YAML anchors/aliases outright — never propagate them.
     if (line.includes(': &') || line.includes(': *') || trimmed.startsWith('- &')
       || trimmed.startsWith('*')) {
       continue;
-    }
-    const indent = line.length - line.trimStart().length;
-    if (nameBlockKeyIndent >= 0) {
-      if (trimmed.length === 0) {
-        continue;
-      }
-      if (indent > nameBlockKeyIndent) {
-        continue;
-      }
-      nameBlockKeyIndent = -1; // fell back to the parent level
     }
     // ech-opts block: skip key line and any deeper-indented children.
     if (inEchOpts > 0) {
@@ -181,21 +235,19 @@ export function sanitizeTransitLinesForMobile(lines: Array<string>, newName: str
     // ALWAYS quoted: airport labels routinely contain `,`, `#`, `:`, `[`,
     // `]` or `"`, which would corrupt the YAML (or split an inline member)
     // if emitted bare.
+    // A block-scalar name's payload stays dropped: it would otherwise be
+    // orphaned text under the renamed key.
     const isListItemName: boolean = trimmed.startsWith('- name:');
     if (isListItemName || trimmed.startsWith('name:')) {
-      const rawValue: string = trimmed.substring((isListItemName ? '- name:' : 'name:').length).trim();
-      const blockScalar: boolean = rawValue === '|' || rawValue === '|-' || rawValue === '|+' ||
-        rawValue === '>' || rawValue === '>-' || rawValue === '>+';
-      // The `name` KEY column: a list item's key starts after "- ".
-      if (blockScalar) {
-        nameBlockKeyIndent = indent + (isListItemName ? 2 : 0);
-      }
       out.push(isListItemName ? '- name: ' + q(newName) : '  name: ' + q(newName));
       continue;
     }
     // Drop nil values.
     if (YAML_NIL_VALUE_RE.test(trimmed)) {
       continue;
+    }
+    if (scalarColumn >= 0) {
+      dropBlockScalarPayload = false; // key kept verbatim, so is its payload
     }
     out.push(line);
   }

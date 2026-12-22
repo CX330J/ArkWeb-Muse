@@ -140,6 +140,14 @@ const positives = [
     fields.replace('fixture-only', "'fixture O''Brien, : [literal] {data}'"))],
   ['double-escaped-password', inline('Synthetic Escaped',
     fields.replace('fixture-only', JSON.stringify('fixture "a,b" \\ [x] {y}:z')))],
+  // Block-scalar payload lines that look like keys the transit sanitizer
+  // strips or rewrites must reach the chain verbatim.
+  ['block-scalar-password-keywords', block('Synthetic Block Keywords',
+    '|-\n      fixture-start\n      name: scalar-data\n      ech-opts: scalar-data')],
+  ['block-scalar-password-comment', block('Synthetic Block Comment',
+    '|2- # synthetic header\n      fixture-start\n      ech-opts: scalar-data')],
+  ['block-scalar-password-nil-alias', block('Synthetic Block Nil Alias',
+    '>-\n      fixture-start\n      sni: null\n      ref: *scalar-data\n      support-x25519mlkem768: true')],
   ['trailing-comma', inline('Synthetic Trailing', fields + ',')]
 ];
 // Some malformed mapping entries are legal YAML null keys. They are nevertheless
@@ -159,8 +167,9 @@ const invalids = [
 const boundaries = [
   ['inline-trailing-comment', inline('Synthetic Comment').trimEnd() + ' # synthetic\n', 'unsupported-flow'],
   ['multiline-flow', 'proxies:\n  - {name: Synthetic Multiline,\n     type: trojan, server: 203.0.113.10,\n     port: 443, password: fixture-only}\n', 'unsupported-flow'],
-  ['block-scalar-blank-boundary', block('Synthetic Block Blank', '|-\n      fixture-one\n\n      fixture-two'), 'block-scalar'],
-  ['block-scalar-keywords-boundary', block('Synthetic Block Keywords', '|-\n      fixture-start\n      name: scalar-data\n      ech-opts: scalar-data'), 'block-scalar']
+  // The transit chain keeps these blank payload lines; ConfigBuilder's
+  // standard-mode emitter still drops them, so this stays inventory only.
+  ['block-scalar-blank-boundary', block('Synthetic Block Blank', '|-\n      fixture-one\n\n      fixture-two'), 'block-scalar']
 ];
 
 // PyYAML is independent of the production splitter. Fail explicitly when Python

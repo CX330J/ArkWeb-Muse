@@ -588,6 +588,174 @@ test('sanitizeTransitLinesForMobile strips anchors/ech/VLESS extras/nil and bloc
   assert.deepEqual(block, ['  name: "Renamed"', 'type: trojan', '  server: x']);
 });
 
+test('sanitizeTransitLinesForMobile keeps every non-name block-scalar payload verbatim', () => {
+  // Payload lines look like keys the sanitizer strips or rewrites, plus nil,
+  // alias, anchor and blank lines. None of them is YAML structure.
+  const payload = [
+    '    -----BEGIN FIXTURE-----',
+    '    name: payload-name',
+    '    cipher: auto',
+    '    alterId: 0',
+    '    flow: ""',
+    '    ech-opts:',
+    '      enable: true',
+    '    support-x25519mlkem768: true',
+    '    sni: null',
+    '    ~',
+    '',
+    '    a: *alias',
+    '    *alias',
+    '    - &anchor x',
+    '    -----END FIXTURE-----'
+  ];
+  const lines = [
+    '- name: old',
+    '  type: vless',
+    '  server: example.com',
+    '  port: 443',
+    '  private-key: |',
+    ...payload,
+    '  alterId: 0',
+    '  cipher: auto',
+    '  uuid: 1234'
+  ];
+  const out = sanitizeTransitLinesForMobile(lines, 'Renamed');
+  assert.deepEqual(out, [
+    '- name: "Renamed"',
+    '  type: vless',
+    '  server: example.com',
+    '  port: 443',
+    '  private-key: |',
+    ...payload,
+    '  uuid: 1234'
+  ]);
+});
+
+test('sanitizeTransitLinesForMobile recognises every block-scalar header form', () => {
+  const headers = ['|', '|-', '|+', '>', '>-', '>+', '|2', '|2-', '|-2', '>1+', '>+1',
+    '| # note', '>-\t# note', '!!binary |', '!!str >-'];
+  for (const header of headers) {
+    const lines = [
+      '- name: old',
+      '  type: vless',
+      '  opaque: ' + header,
+      '    cipher: payload',
+      '',
+      '    name: payload',
+      '  cipher: auto'
+    ];
+    assert.deepEqual(sanitizeTransitLinesForMobile(lines, 'N'), [
+      '- name: "N"',
+      '  type: vless',
+      '  opaque: ' + header,
+      '    cipher: payload',
+      '',
+      '    name: payload'
+    ], 'header ' + JSON.stringify(header));
+  }
+  // Plain, quoted and flow values that merely contain `|` or `>` open nothing.
+  for (const value of ['a|b', '"|"', "'>-'", '{k: |}', '[>]', '|x', '>3x', '|0', '|10']) {
+    const lines = ['- name: old', '  type: vless', '  opaque: ' + value, '    cipher: auto'];
+    assert.deepEqual(sanitizeTransitLinesForMobile(lines, 'N'),
+      ['- name: "N"', '  type: vless', '  opaque: ' + value], 'value ' + JSON.stringify(value));
+  }
+  // A comment line is not a header.
+  assert.deepEqual(sanitizeTransitLinesForMobile(
+    ['- name: old', '  type: vless', '  # note: |', '  cipher: auto'], 'N'),
+  ['- name: "N"', '  type: vless', '  # note: |']);
+});
+
+test('sanitizeTransitLinesForMobile scopes block scalars to their key column', () => {
+  // Nested map key: the payload ends at the parent level, and real keys
+  // after it are still filtered.
+  const nested = sanitizeTransitLinesForMobile([
+    '- name: old',
+    '  type: vless',
+    '  reality-opts:',
+    '    short-id: >-',
+    '      support-x25519mlkem768: true',
+    '    support-x25519mlkem768: true',
+    '    public-key: abc',
+    '  flow: ""'
+  ], 'N');
+  assert.deepEqual(nested, [
+    '- name: "N"',
+    '  type: vless',
+    '  reality-opts:',
+    '    short-id: >-',
+    '      support-x25519mlkem768: true',
+    '    public-key: abc'
+  ]);
+
+  // Sequence entries: `- key: |` opens at the key column (after the dash),
+  // a bare `- |` at the dash column.
+  const seq = sanitizeTransitLinesForMobile([
+    '- name: old',
+    '  type: trojan',
+    '  certs:',
+    '    - pem: |',
+    '        name: payload',
+    '      sni: null',
+    '    - |',
+    '      ech-opts: payload',
+    '    - plain',
+    '  sni: ~'
+  ], 'N');
+  assert.deepEqual(seq, [
+    '- name: "N"',
+    '  type: trojan',
+    '  certs:',
+    '    - pem: |',
+    '        name: payload',
+    '    - |',
+    '      ech-opts: payload',
+    '    - plain'
+  ]);
+
+  // A trailing payload line at the end of the block stays verbatim.
+  assert.deepEqual(sanitizeTransitLinesForMobile(
+    ['- name: old', '  type: trojan', '  pem: |+', '    name: tail', ''], 'N'),
+  ['- name: "N"', '  type: trojan', '  pem: |+', '    name: tail', '']);
+});
+
+test('sanitizeTransitLinesForMobile drops a block-scalar payload with its dropped or renamed key', () => {
+  const out = sanitizeTransitLinesForMobile([
+    '- name: >-',
+    '    Multi',
+    '',
+    '    cipher: payload',
+    '  type: vless',
+    '  cipher: |',
+    '    uuid: orphan-1',
+    '  alterId: >',
+    '    uuid: orphan-2',
+    '  support-x25519mlkem768: |-',
+    '    uuid: orphan-3',
+    '  x-anchor: &a |',
+    '    uuid: orphan-4',
+    '  ech-opts: |',
+    '    uuid: orphan-5',
+    '  ech-opts:',
+    '    config: |',
+    '      uuid: orphan-6',
+    '    enable: true',
+    '  password: |-',
+    '    kept',
+    '  uuid: 1234'
+  ], 'Renamed');
+  assert.deepEqual(out, [
+    '- name: "Renamed"',
+    '  type: vless',
+    '  password: |-',
+    '    kept',
+    '  uuid: 1234'
+  ]);
+  // Map-style `name: |` keeps the key column at its own indent.
+  assert.deepEqual(sanitizeTransitLinesForMobile(
+    ['  name: |', '    Multi', '  type: trojan', '  pem: |', '    data'], 'R'),
+  ['  name: "R"', '  type: trojan', '  pem: |', '    data']);
+});
+
 test('ChainBuilder measured delay precedence, active pin, dead-champion demotion and config sanitisation', () => {
   const nodeA = makeNode('HK 01', { airport: 'A', server: 'a.example.com', regionCode: 'HK' });
   const nodeB = makeNode('HK 02', { airport: 'A', server: 'b.example.com', regionCode: 'HK' });
