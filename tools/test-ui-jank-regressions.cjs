@@ -19,6 +19,20 @@ assert.match(index, /onWillSpringBackWhenDismiss: \(_action: SpringBackAction\):
 assert.match(index, /detents: \[SheetSize\.MEDIUM, SheetSize\.LARGE\],[\s\S]*?scrollSizeMode: ScrollSizeMode\.CONTINUOUS,/);
 assert.doesNotMatch(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?action\.dismiss\(\);\s*this\.hubVisible = false;/);
 assert.match(index, /onDisappear: \(\): void => \{[\s\S]*?this\.hubDismissPending = false;[\s\S]*?this\.restingHubSize = SheetSize\.MEDIUM;/);
+const tokenSource = read('ui/theme/DesignTokens.ets').replace(/\s+/g, ' ');
+assert.match(tokenSource, /export const SHEET_RADIUS: BorderRadiuses = \{ topLeft: RADIUS_LG, topRight: RADIUS_LG, bottomLeft: 0, bottomRight: 0 \};/,
+  'sheet radius uses the API 15+ BorderRadiuses shape (no AceSheet default coercion)');
+for (const sheet of ['hubVisible', 'fpVisible', 'subVisible']) {
+  const at = index.indexOf(`.bindSheet($$this.${sheet}`);
+  assert.ok(at >= 0, sheet);
+  const options = index.slice(at, index.indexOf('})', at));
+  assert.match(options, /radius: SHEET_RADIUS/, `${sheet} bindSheet passes an explicit radius`);
+}
+const shellOAuth = read('app/ShellPanels.ets');
+const oauthAt = shellOAuth.indexOf('.bindSheet($$this.oauthVisible');
+assert.ok(oauthAt >= 0, 'oauthVisible bindSheet');
+assert.match(shellOAuth.slice(oauthAt, shellOAuth.indexOf('})', oauthAt)), /radius: SHEET_RADIUS/,
+  'oauthVisible bindSheet passes an explicit radius');
 console.log('PASS interactive sheet dismissal does not pre-mutate detent state');
 
 const explorer = read('ui/proxy/NodeExplorerView.ets');

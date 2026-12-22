@@ -323,6 +323,25 @@ export function autoScheduleStatusText(probeIntervalSec: number, switchCooldownS
 
 const HERO_ACTION_INSETS: Padding = { left: SPACE_XS, right: SPACE_XS };
 
+/**
+ * Reference-stable container for the node-list projection.
+ *
+ * ArkUI V1 `@ObjectLink` only links `@Observed` class instances: binding a
+ * bare `Array<ProxyNode>` logged `@ObjectLink nodes: Array<ProxyNode> is not
+ * @Observed` and skipped change observation. The host keeps ONE instance and
+ * only swaps its `nodes` field when the coordinator publishes a new array
+ * reference, so ProxyTabView still forwards the exact host array to
+ * NodeExplorerView without cloning (fe8de4b).
+ */
+@Observed
+export class ProxyNodeListState {
+  nodes: Array<ProxyNode> = [];
+
+  constructor(nodes: Array<ProxyNode> = []) {
+    this.nodes = nodes;
+  }
+}
+
 /** Precomputed hero-card labels/flags (one snapshot pass per rebuild). */
 interface HeroCardModel {
   showStatusPill: boolean;
@@ -378,8 +397,12 @@ export struct ProxyTabView {
   @Prop autoSelecting: boolean = false;
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop pingingNodeName: string = '';
-  /** Read-only node-list projection; keep the host array identity intact. */
-  @ObjectLink nodes: Array<ProxyNode>;
+  /**
+   * Read-only node-list projection; keep the host array identity intact.
+   * `@ObjectLink` requires an `@Observed` class (the wrapper holds the same
+   * Array<ProxyNode> reference the host received, with zero copying).
+   */
+  @ObjectLink nodeList: ProxyNodeListState;
   @Prop purityEntries: Array<NodePurityEntry> = [];
   @Prop automationState: UiNetworkAutomationState = defaultAutomationState();
   @Prop networkEnv: UiNetworkEnv = defaultNetworkEnv();
@@ -541,7 +564,7 @@ export struct ProxyTabView {
   /** Share one projection between the card's visible and accessibility labels. */
   private heroCardModel(): HeroCardModel {
     const snapshot: ProxySnapshot = this.snapshot;
-    const hasSource: boolean = this.batchTesting || (this.nodes?.length ?? 0) > 0 ||
+    const hasSource: boolean = this.batchTesting || (this.nodeList?.nodes?.length ?? 0) > 0 ||
       (this.subscriptions?.length ?? 0) > 0;
     const dark: boolean = this.darkMode;
     const verified: boolean = hasVerifiedProxyRoute(snapshot);
@@ -906,7 +929,7 @@ export struct ProxyTabView {
           // row, so this wrapper deliberately renders no duplicate title.
           Column({ space: 8 }) {
             NodeExplorerView({
-              nodes: this.nodes,
+              nodes: this.nodeList?.nodes ?? [],
               activeNodeName: this.snapshot.activeNode,
               purityEntries: this.purityEntries,
               pingingNodeName: this.pingingNodeName,
@@ -918,7 +941,7 @@ export struct ProxyTabView {
               // (the host wires the coordinator; the fallback keeps older
               // hosts functional through the batch test).
               onRequestAutoScreen: (): void => {
-              if (this.nodes.length === 0) { this.onManageSubscriptions(); }
+              if ((this.nodeList?.nodes?.length ?? 0) === 0) { this.onManageSubscriptions(); }
               else { this.onRequestAutoScreen(); }
             },
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),

@@ -29,7 +29,7 @@ const deps={ProxyRuntimeState:state,ProxyMode:{DIRECT:'direct'},ProxyUiColors:th
   stripInvisibleTwFlag:blank,toUserFacingProxyError:blank,heroStateColor:blank,SELECTION_BUSY_ERROR:'busy'};
 const Factory=Function(...Object.keys(deps),ts.transpileModule('class View {\n'+method+'\n}',{
   compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText+';return View')(...Object.values(deps));
-const v=Object.assign(new Factory(),{subscriptions:[],nodes:[],autoSelecting:false,batchTesting:false,
+const v=Object.assign(new Factory(),{subscriptions:[],nodeList:{nodes:[]},autoSelecting:false,batchTesting:false,
   batchTestStatusText:'',heroCache:null,progressStatusText:blank,heroChainedConfigured:()=>false,
   snapshot:{traffic:{activeConnections:0},state:state.IDLE,mode:'direct',lastError:'',activeDelayMs:-1,activeNode:''}});
 function check(auto,batch){
@@ -40,11 +40,11 @@ function check(auto,batch){
 check(false,false);
 v.subscriptions=[{id:'demo'}];check(false,true);
 v.subscriptions=[];check(false,false);
-v.nodes=[{name:'sample'}];check(false,true);
+v.nodeList.nodes=[{name:'sample'}];check(false,true);
 v.snapshot.state=state.RUNNING;v.snapshot.mode='standard';check(true,true);
 v.autoSelecting=true;check(false,false);
 v.autoSelecting=false;v.batchTesting=true;check(false,true);
-v.nodes=[];check(false,true);
+v.nodeList.nodes=[];check(false,true);
 assert.equal(v.heroCardModel().batchAccessibility,'停止测速');
 v.progressStatusText=()=>v.batchTestStatusText;
 v.batchTestStatusText='正在测速 (3/220)…';
@@ -53,11 +53,11 @@ assert.equal(v.heroCardModel().idleSummary,'');
 v.batchTesting=false;v.batchTestStatusText='测速已停止';
 assert.equal(v.heroCardModel().idleSummary,v.batchTestStatusText);
 assert.equal(v.heroCardModel().batchLabel,'测速');
-v.nodes=[{name:'sample'}];v.batchResumeText='已测 175/202';v.batchTestStatusText='';
+v.nodeList.nodes=[{name:'sample'}];v.batchResumeText='已测 175/202';v.batchTestStatusText='';
 assert.equal(v.heroCardModel().batchLabel,'继续测速');
 assert.equal(v.heroCardModel().batchAccessibility,'继续测速，已测 175/202');
 assert.equal(v.heroCardModel().idleSummary,'已测 175/202');
-v.nodes=[];v.batchResumeText='';
+v.nodeList.nodes=[];v.batchResumeText='';
 v.batchTesting=false;v.snapshot.state=state.IDLE;check(false,false);
 assert.match(view,/if \(this\.subscriptions\.length > 0\) \{\s*GhostButton\(\{\s*label: this\.subscriptions\.length > 1 \? '全部刷新' : '刷新'/);
 assert.match(list,/if \(this\.nodes\.length > 0\) \{\s*Button\('显示全部节点'/);
@@ -65,8 +65,8 @@ assert.match(list,/Button\(this\.nodes\.length === 0 \? '管理订阅'/);
 const callback=view.match(/onRequestAutoScreen: \(\): void => \{([\s\S]*?)\n\s*\},/)[1];
 const events=[];
 const handler=Function(callback);
-const model={nodes:[],onManageSubscriptions:()=>events.push('subscriptions'),onRequestAutoScreen:()=>events.push('measure')};
-handler.call(model);model.nodes=[{}];handler.call(model);
+const model={nodeList:{nodes:[]},onManageSubscriptions:()=>events.push('subscriptions'),onRequestAutoScreen:()=>events.push('measure')};
+handler.call(model);model.nodeList.nodes=[{}];handler.call(model);
 assert.deepEqual(events,['subscriptions','measure']);
 assert.match(shell,/onRequestAutoScreen: \(\): void => \{\s*this\.coordinator\?\.batchPingVisibleNodes\(\)/);
 assert.doesNotMatch(chain,/label: '(候选池容量|容灾池大小)'|this\.config\.fallbackPoolSize = clampInt/);

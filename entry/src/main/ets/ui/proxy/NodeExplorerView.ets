@@ -81,6 +81,7 @@ import {
   BUTTON_COMPACT_HEIGHT,
   BUTTON_COMPACT_RADIUS,
   COMPACT_INSETS,
+  REGION_CHIP_INSETS,
   WEIGHT_REGULAR,
   WEIGHT_MEDIUM,
   WEIGHT_SEMI
@@ -1408,7 +1409,8 @@ export struct NodeExplorerView {
       // 32vp visual, 38vp vertical touch band (the strip below is 38vp).
       .height(BUTTON_COMPACT_HEIGHT)
       .borderRadius(BUTTON_COMPACT_RADIUS)
-      .padding(COMPACT_INSETS)
+      .padding(REGION_CHIP_INSETS)
+      .flexShrink(0)
       .textOverflow({ overflow: TextOverflow.Ellipsis })
       .responseRegion({ x: 0, y: -3, width: '100%', height: 38 })
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
@@ -1895,7 +1897,7 @@ export struct NodeExplorerView {
       // Country filter: ONE horizontal row — pills scroll sideways, never wrap.
       // Selection-aware keys repaint the affected chips on tap.
       Scroll() {
-        Row({ space: 8 }) {
+        Row({ space: 6 }) {
           ForEach(this.bucketRows, (bucket: CountryBucket) => {
             this.regionPill(bucket)
           }, (bucket: CountryBucket) =>

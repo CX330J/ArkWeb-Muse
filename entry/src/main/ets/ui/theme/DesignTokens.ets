@@ -98,6 +98,18 @@ export const RADIUS_MD: number = 12;
 export const RADIUS_LG: number = 16;
 export const RADIUS_PILL: number = 999;
 
+/**
+ * Explicit top-rounded corner radii for bottom sheets. AceSheet logs `radius is
+ * not correct type` when `SheetOptions.radius` is omitted and the default is
+ * coerced; a BorderRadiuses literal is the API 15+ compliant shape.
+ */
+export const SHEET_RADIUS: BorderRadiuses = {
+  topLeft: RADIUS_LG,
+  topRight: RADIUS_LG,
+  bottomLeft: 0,
+  bottomRight: 0
+};
+
 /** Unified HarmonyOS 7 card radius (vp) shared by all three tabs. */
 export const CARD_RADIUS: number = 14;
 /** Hairline card border width (vp) — crisp in both light and dark mode. */
@@ -160,6 +172,14 @@ export const BUTTON_COMPACT_RADIUS: number = 9;
 export const BUTTON_COMPACT_PADDING: number = 8;
 export const PRIMARY_INSETS: Padding = { left: BUTTON_PRIMARY_PADDING, right: BUTTON_PRIMARY_PADDING };
 export const COMPACT_INSETS: Padding = { left: BUTTON_COMPACT_PADDING, right: BUTTON_COMPACT_PADDING };
+
+/**
+ * Region filter pills are denser than ordinary compact buttons: 4vp side
+ * insets let the first five region chips (全部 / 香港 / 台湾 / 日本 / 新加坡)
+ * fit the node card at 359vp without clipping the third CJK glyph.
+ */
+export const REGION_CHIP_PADDING: number = 4;
+export const REGION_CHIP_INSETS: Padding = { left: REGION_CHIP_PADDING, right: REGION_CHIP_PADDING };
 
 /** The six canonical sizes, smallest → largest. */
 export const TYPOGRAPHY_SCALE: Array<number> = [

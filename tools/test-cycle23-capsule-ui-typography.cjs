@@ -29,6 +29,8 @@ assert.match(theme, /FIELD_PLACEHOLDER: Font = \{ size: BODY, weight: WEIGHT_REG
 for (const kind of ['PRIMARY', 'COMPACT']) {
   assert.match(theme, new RegExp(`${kind}_INSETS: Padding = \\{ left: BUTTON_${kind}_PADDING, right: BUTTON_${kind}_PADDING \\}`));
 }
+assert.equal(tokens.REGION_CHIP_PADDING, 4);
+assert.match(theme, /REGION_CHIP_INSETS: Padding = \{ left: REGION_CHIP_PADDING, right: REGION_CHIP_PADDING \}/);
 
 const pages = [
   'accounts/AccountCard', 'accounts/AccountTabView', 'accounts/CloudPushPanel',
@@ -152,7 +154,8 @@ for (const [page, source] of sources) {
       assert.equal(role, 'BUTTON_COMPACT', at);
       only('height', 'BUTTON_COMPACT_HEIGHT');
       only('borderRadius', 'BUTTON_COMPACT_RADIUS');
-      only('padding', 'COMPACT_INSETS');
+      const regionChip = page === 'proxy/NodeExplorerView' && /Text\(bucket\.label \+/.test(text);
+      only('padding', regionChip ? 'REGION_CHIP_INSETS' : 'COMPACT_INSETS');
       only('maxLines', '1');
     }
     if (type !== 'Button') continue;

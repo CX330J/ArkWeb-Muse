@@ -23,7 +23,7 @@ import {
   ProxyRuntimeState
 } from '../contracts/ProxyContracts';
 import { UiWifiSsidRule } from '../ui/proxy/ProxyUiModels';
-import { getPalette, Palette } from '../ui/theme/DesignTokens';
+import { getPalette, Palette, SHEET_RADIUS } from '../ui/theme/DesignTokens';
 import { normalizeLandingRoleName } from '../proxy/chain/ChainModel';
 import { buildArkWebUserAgentMetadata } from '../fingerprint/FingerprintGenerator';
 import { US_MOBILE_DEVICE_PRESETS } from '../fingerprint/UsPersonaPresets';
@@ -33,7 +33,7 @@ import { LocalNotificationPanel } from '../ui/accounts/LocalNotificationPanel';
 import { FingerprintDetailSheet } from '../ui/accounts/FingerprintDetailSheet';
 import { AdvancedProxyTabView } from '../ui/advanced/AdvancedProxyTabView';
 import { ControlHubSheet, HubTab } from '../ui/hub/ControlHubSheet';
-import { ProxyTabView } from '../ui/proxy/ProxyTabView';
+import { ProxyNodeListState, ProxyTabView } from '../ui/proxy/ProxyTabView';
 import { SubscriptionSheet } from '../ui/proxy/SubscriptionSheet';
 import {
   buildContextMenuActions,
@@ -133,11 +133,27 @@ export struct AccountTabHost {
 /** Proxy network tab host. */
 @Component
 export struct ProxyTabHost {
-  @Prop ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
+  @Prop @Watch('syncNodeListFromUi') ui: AppUiSnapshot = buildDefaultAppUiSnapshot();
   @Prop isDark: boolean = false;
   coordinator: AppCoordinator | null = null;
   onManageSubscriptions: () => void = (): void => {
   };
+  /**
+   * One @Observed wrapper handed to ProxyTabView's @ObjectLink. Swapping the
+   * `nodes` field notifies the child without copying the host array; the same
+   * reference is only reassigned when the coordinator publishes a new array.
+   */
+  @State private nodeList: ProxyNodeListState = new ProxyNodeListState();
+
+  aboutToAppear(): void {
+    this.syncNodeListFromUi();
+  }
+
+  private syncNodeListFromUi(): void {
+    if (this.nodeList.nodes !== this.ui.nodes) {
+      this.nodeList.nodes = this.ui.nodes;
+    }
+  }
 
   build() {
     ProxyTabView({
@@ -151,7 +167,7 @@ export struct ProxyTabHost {
       batchResumeText: this.ui.batchResumeText,
       autoSelecting: this.ui.autoSelecting,
       pingingNodeName: this.ui.pingingNodeName,
-      nodes: this.ui.nodes,
+      nodeList: this.nodeList,
       purityEntries: this.ui.purityEntries,
       automationState: this.ui.automationState,
       networkEnv: this.ui.networkEnv,
@@ -1282,6 +1298,7 @@ export struct MuseWebHostPanel {
         dragBar: true,
         scrollSizeMode: ScrollSizeMode.CONTINUOUS,
         backgroundColor: this.isDark ? '#171717' : '#FFFFFF',
+        radius: SHEET_RADIUS,
         onDisappear: (): void => {
           this.oauthVisible = false;
           this.onOverlayChange(false);

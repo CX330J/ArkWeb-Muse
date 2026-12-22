@@ -35,6 +35,7 @@ import {
   CARD_BORDER,
   FONT_BODY,
   Palette,
+  SHEET_RADIUS,
   SPACE_LG,
   SPACE_MD,
   WEIGHT_MEDIUM,
@@ -616,6 +617,7 @@ struct Index {
             showClose: false,
             enableOutsideInteractive: false,
             backgroundColor: this.palette().bgPage,
+            radius: SHEET_RADIUS,
             // P2-UI-12: crossing the 700vp breakpoint destroys this phone
             // sheet and fires onDisappear — that must NOT dismiss the hub
             // (the tablet docked panel takes over). Only a real disappearance
@@ -643,6 +645,7 @@ struct Index {
           // Dynamic: a Chinese persona is never mislabelled '美区'.
           title: { title: this.fingerprintSheetTitleText() },
           backgroundColor: this.palette().bgPage,
+          radius: SHEET_RADIUS,
           onDisappear: (): void => { this.fpVisible = false; }
         })
 
@@ -655,6 +658,7 @@ struct Index {
           // SubscriptionSheet has its own header + 完成 button.
           showClose: false,
           backgroundColor: this.palette().bgPage,
+          radius: SHEET_RADIUS,
           onDisappear: (): void => { this.subVisible = false; }
         })
 

@@ -42,4 +42,8 @@ for (const file of proxyFiles) {
     file + ' must not pass a this.method reference directly into a BuilderParam');
 }
 
+assert.match(explorer, /\.padding\(REGION_CHIP_INSETS\)[\s\S]*?\.flexShrink\(0\)/,
+  'region pills use tighter horizontal insets and never shrink inside the horizontal strip');
+assert.match(explorer, /Scroll\(\) \{\s*Row\(\{ space: 6 \}\) \{\s*ForEach\(this\.bucketRows/,
+  'region strip keeps the denser 6vp gap so the fifth region pill fits without clipping');
 console.log('PASS NodeExplorer row callbacks retain parent binding and LazyForEach performance invariants');
