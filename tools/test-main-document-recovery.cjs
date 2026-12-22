@@ -85,7 +85,7 @@ function fixture(verb = 'GET', url = HOME_URL) {
     retireStartupOverlay() { this.awaitingFirstContent = false; }, setLastProgress: noop, logPerf: noop,
     publishState: noop, syncWebViewActive: noop, schedulePostPaintPrewarm: noop,
     armPostPaintPrewarmFallback: noop, clearPostGatePrewarmTimer: noop,
-    invalidateBlankless: noop, syncNotificationForeground: noop, stopFrameRateBoost: noop,
+    invalidateBlankless: noop, syncNotificationForeground: noop, frameBooster: { stop: noop },
     trackContinuityRoute: noop, syncWebActivity: noop, cancelContinuityCapture: noop,
     scheduleGatePresentationMark: noop, resumeDeferredRenderRecovery: noop,
     retireContinuityRecoveryAfterPaint: noop, clearContinuitySnapshot: noop

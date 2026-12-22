@@ -34,9 +34,12 @@ function compile(source) {
 function currentScripts() {
   return compile(fs.readFileSync(path.join(root, 'web/WebEnhancementScripts.ets'), 'utf8'));
 }
+// The probe cache shipped in 0273025, so HEAD is no longer an uncached
+// baseline. Compare against the last revision before that commit.
+const UNCACHED_BASELINE = '0273025^';
 function baselineScripts() {
   const source = cp.execFileSync('git', [
-    'show', 'HEAD:entry/src/main/ets/web/WebEnhancementScripts.ets'
+    'show', UNCACHED_BASELINE + ':entry/src/main/ets/web/WebEnhancementScripts.ets'
   ], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
   return compile(source);
 }

@@ -225,7 +225,10 @@ async function scriptTests() {
   await nativeTests(); await localTests(); await scriptTests();
   const host = fs.readFileSync(path.join(root, 'web/MuseWebHost.ets'), 'utf8');
   const popup = fs.readFileSync(path.join(root, 'web/WebOAuthSheet.ets'), 'utf8');
-  assert.match(host, /\.onDownloadStart\(/); assert.match(host, /concat\(this\.downloadScripts\)/);
+  assert.match(host, /\.onDownloadStart\(/);
+  // 5440d9e appends the download scripts inside the cached document-start set.
+  assert.match(host, /private documentStartScriptsForLoad\(\): Array<ScriptItem> \{[\s\S]*?for \(let i: number = 0; i < this\.downloadScripts\.length; i\+\+\) \{\s*result\.push\(this\.downloadScripts\[i\]\);[\s\S]*?this\.cachedDocumentStartLoadScripts = result;/);
+  assert.match(host, /\.runJavaScriptOnDocumentStart\(this\.documentStartScriptsForLoad\(\)\)/);
   const rules = host.match(/private readonly downloadScripts[\s\S]*?scriptRules:\s*(\[[^\]]+\])/)[1];
   for (const rule of vm.runInNewContext(rules)) assert.equal(new URL(rule).origin, rule,
     'ArkWeb ScriptItem rules use origins, not URL path globs');

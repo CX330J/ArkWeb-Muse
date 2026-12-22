@@ -200,12 +200,21 @@ test('P1-1 coordinator revalidates pending gate state and attach replays before 
       f.value[key] = url;
       f.value.attachController(f.value.controller, 'mount', noop, noop, noop);
       assert.equal(f.value[key], ''); assert.equal(f.loads.length, 0, key + ': ' + url);
+      assert.equal(f.navigations.length, 0, key + ' via live host: ' + url);
     }
   }
-  const f = coordinatorFixture();
-  f.value.pendingUrl = 'https://APP.MUSE.AI:443/chat/123';
-  f.value.attachController(f.value.controller, 'mount', noop, noop, noop);
-  assert.equal(f.loads[0][0], 'https://app.muse.ai/chat/123');
+  // 7c079b9 reuses the live webview host first and only falls back to a raw
+  // controller load when that host declines; both see the normalized target.
+  const reused = coordinatorFixture();
+  reused.value.pendingUrl = 'https://APP.MUSE.AI:443/chat/123';
+  reused.value.attachController(reused.value.controller, 'mount', noop, noop, noop);
+  assert.deepEqual(reused.navigations, ['https://app.muse.ai/chat/123']);
+  assert.equal(reused.loads.length, 0);
+  const fallback = coordinatorFixture();
+  fallback.value.getLiveNotificationHost = () => ({ navigate: () => false });
+  fallback.value.pendingUrl = 'https://APP.MUSE.AI:443/chat/123';
+  fallback.value.attachController(fallback.value.controller, 'mount', noop, noop, noop);
+  assert.equal(fallback.loads[0][0], 'https://app.muse.ai/chat/123');
 });
 
 function hostFixture() {
@@ -215,6 +224,7 @@ function hostFixture() {
     ...config, ...router, ...frame, ...models, shouldBlockUrlForProxyGate,
     WebEgressGate: { isOpen: () => state.open, isWaitingForRoute: () => state.waiting, generation: () => 1 },
     Date: { now: () => state.now }, appLogger: { info: noop, warn: noop }, TAG: 'fixture',
+    FRAME_BOOST_IDLE_MS: Number(hostSource.match(/const FRAME_BOOST_IDLE_MS: number = (\d+);/)[1]),
     buildAcceptLanguageHeaders: () => [],
     dispatchExternalScheme: (_ctx, decision) => dispatches.push(decision),
   });
@@ -224,7 +234,9 @@ function hostFixture() {
     navigation: { request: (...args) => requests.push(args), requestedUrl: () => '', hasContent: false },
     controller: { loadUrl: (...args) => loads.push(args) }, canTouchController: () => true,
     resolveContext: () => ({}), currentUrlSafe: () => '', trackContinuityRoute: noop,
-    resetInitialRetryState: noop, armFrameRateBoost: noop, frameBoostGestureActive: false });
+    // 5d1e68c boosts every touch through the shared booster and only stamps a
+    // gesture when its kind changes (field default -1).
+    resetInitialRetryState: noop, lastUserGestureKind: -1, frameBooster: { coalescedBoostFor: noop } });
   return { value, state, loads, dispatches, requests };
 }
 const requestEvent = (url, main = true) => ({ data: { getRequestUrl: () => url, isMainFrame: () => main } });

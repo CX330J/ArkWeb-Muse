@@ -20,7 +20,9 @@ console.log('PASS Sheet dismissal keeps detent stable until onDisappear cleanup'
 
 const explorer = read('ui/proxy/NodeExplorerView.ets');
 const widgets = read('ui/proxy/ProxyUiWidgets.ets');
-assert.match(explorer, /return nodeExplorerKeyParts\(\[node\.name\]\);/);
+// ad74cf7: row identity covers the endpoint (airport/name/type/server/port)
+// and excludes mutable latency/selection state, so in-place updates keep rows.
+assert.match(explorer, /export function nodeExplorerIdentity\(node: ProxyNode\): string \{\s*return nodeExplorerKeyParts\(\[node\.airport, node\.name, node\.type, node\.server, node\.port\]\);/);
 assert.match(explorer, /private listScrolling: boolean = false;/);
 assert.match(explorer, /private pendingStructuralRebuild: boolean = false;/);
 assert.match(explorer, /private onNodeListDidScroll\(\): void \{[\s\S]*?this\.listScrolling = true;[\s\S]*?this\.boostForInnerScroll\(\);/);

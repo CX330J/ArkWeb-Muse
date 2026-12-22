@@ -90,13 +90,13 @@ test('BFCache relax requires a visible page and page hide cancels its timer', ()
   let relaxed = 0;
   const Fixture = fixture([
     'armBfCacheRelax', 'scheduleBfCacheRelax', 'pauseBfCacheRelax',
-    'resumeBfCacheRelax', 'clearBfCacheRelax', 'onPageHide'
+    'resumeBfCacheRelax', 'clearBfCacheRelax', 'cancelCloudPushWarmup', 'onPageHide'
   ], {
     ...clock, BF_CACHE_RELAX_DELAY_MS: 500,
     configureControllerPerformance() { relaxed++; },
     CoreServices: { logger: { warn() {} } }, TAG: 'fixture'
   });
-  const value = Object.assign(new Fixture(), { disposed: false, pageVisible: false, bfCacheRelaxTimerId: -1,
+  const value = Object.assign(new Fixture(), { disposed: false, pageVisible: false, bfCacheRelaxTimerId: -1, cloudPushWarmupTimerId: -1,
     controller: {}, backgroundTailComplete: null, pushPresenceTimerId: -1,
     proxyManager: { setAppForeground() {} }, cloudPush: { setLocalReceiver: async () => {} },
     cancelBatchScan() {}, cancelSmartScreening() {}, clearUpdateCheckTimer() {}, flushPendingReplies() {},
@@ -114,13 +114,13 @@ test('BFCache relax requires a visible page and page hide cancels its timer', ()
 
 test('page hide releases an active cloud presence lease only once', () => {
   const clock = timerHost(), releases = [];
-  const Fixture = fixture(['stopLocalPushPresence', 'pauseBfCacheRelax', 'onPageHide'], {
+  const Fixture = fixture(['stopLocalPushPresence', 'pauseBfCacheRelax', 'cancelCloudPushWarmup', 'onPageHide'], {
     ...clock, CoreServices: { logger: { warn() {} } }, TAG: 'fixture'
   });
   const value = Object.assign(new Fixture(), { disposed: false, foregroundLifecycleStarted: false,
     pageVisible: true, pushPresenceRevision: 0, pushPresenceProbeInFlight: true,
     pushPresenceTimerId: -1, localPushPresenceActive: true, updateCheckTimerId: -1,
-    notificationReadGeneration: 0, notificationRetryAttempt: 0, bfCacheRelaxTimerId: -1,
+    notificationReadGeneration: 0, notificationRetryAttempt: 0, bfCacheRelaxTimerId: -1, cloudPushWarmupTimerId: -1,
     cloudPush: { setLocalReceiver: (profile, enabled) => { releases.push([profile, enabled]); return Promise.resolve(); } },
     proxyManager: { setAppForeground() {} }, cancelBatchScan() {}, cancelSmartScreening() {},
     clearUpdateCheckTimer() {}, flushPendingReplies() {}, clearBfCacheRelax() {}, cancelDirectPrewarm() {},
