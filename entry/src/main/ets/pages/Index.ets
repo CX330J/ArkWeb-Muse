@@ -539,6 +539,7 @@ struct Index {
           .onAppear((): void => { this.coordinator.onHubSurfaceAppeared(); })
           .width(TABLET_HUB_WIDTH_VP)
           .height('100%')
+          .padding({ top: this.topInsetVp, bottom: this.bottomInsetVp })
           .backgroundColor(this.palette().bgPage)
           .shadow({ radius: 24, color: '#33000000', offsetX: -4, offsetY: 0 })
       }
