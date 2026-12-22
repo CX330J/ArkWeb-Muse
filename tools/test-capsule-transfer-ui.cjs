@@ -149,14 +149,20 @@ function keyboard() {
   const px=methods.includes('this.pxToVp(this.hubKeyboardHeight)');
   const v=Object.assign(new Index(),{hubVisible:true,restingHubSize:0,hubKeyboardHeight:0,
     screenHeightVp:px?()=>800:800,pxToVp:x=>x/3.5,getUIContext:()=>({px2vp:x=>x/3.5})});
-  v.rememberHubSize(1656);assert.equal(v.hubSheetSize(),0);
+  // 8b6b20e: without a keyboard the hub leaves detentSelection undefined so
+  // the sheet keeps the user's own detent and a dismiss cannot rebound; only
+  // an open keyboard forces LARGE. rememberHubSize still records the resting
+  // detent and ignores keyboard-driven resizes.
+  v.rememberHubSize(1656);assert.equal(v.restingHubSize,0);assert.equal(v.hubSheetSize(),undefined);
   v.hubKeyboardHeight=px?1260:360;
   assert.equal(v.hubSheetSize(),1);assert.equal(v.hubKeyboardInset(),360);
-  v.rememberHubSize(2596);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),0);
-  v.rememberHubSize(2596);v.hubKeyboardHeight=px?1260:360;
-  v.rememberHubSize(1656);v.hubKeyboardHeight=0;assert.equal(v.hubSheetSize(),1);
+  v.rememberHubSize(2596);assert.equal(v.restingHubSize,0,'keyboard resizes are not remembered');
+  v.hubKeyboardHeight=0;v.rememberHubSize(2596);assert.equal(v.restingHubSize,1);assert.equal(v.hubSheetSize(),undefined);
+  v.hubKeyboardHeight=px?1260:360;v.fpVisible=true;assert.equal(v.hubSheetSize(),undefined);
+  v.fpVisible=false;v.hubDismissPending=true;assert.equal(v.hubSheetSize(),undefined,'dismiss never forces a detent');
+  assert.equal(v.hubKeyboardInset(),360,'dismissing sheet keeps its keyboard inset');v.hubDismissPending=false;
   v.fpVisible=true;v.hubKeyboardHeight=100;assert.equal(v.hubKeyboardInset(),0);
-  v.fpVisible=false;v.hubVisible=false;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),0);
+  v.fpVisible=false;v.hubVisible=false;assert.equal(v.hubKeyboardInset(),0);assert.equal(v.hubSheetSize(),undefined);
   assert.match(page,/detentSelection: this.hubSheetSize\(\)/);
   assert.match(page,/padding\(\{ bottom: this.hubKeyboardInset\(\) \}\)/);
   assert.match(panel,/onFocus\(\(\) => \{ this.focusBackupPassword\(\); \}\)/);
