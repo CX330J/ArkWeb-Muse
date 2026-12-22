@@ -61,6 +61,7 @@ interface NormalizeResult {
 export const MAX_SUBSCRIPTION_BODY_BYTES: number = 8 * 1024 * 1024;
 /** Hard cap on the number of proxy-providers a subscription may declare. */
 export const MAX_PROXY_PROVIDERS: number = 16;
+const MAX_SUBSCRIPTION_REDIRECTS: number = 5;
 
 /** Parser ceilings prevent hostile YAML from creating unbounded model arrays. */
 export const MAX_PARSED_PROXY_NODES: number = 5000;
@@ -320,27 +321,36 @@ interface UriQuery {
   values: Array<string>;
 }
 
+type VmessJsonValue = string | number | boolean | null;
+
 /** Subset of the v2rayN `vmess://` JSON payload used by the emitter. */
 interface VmessJson {
-  v?: string;
-  ps?: string;
-  add?: string;
-  port?: string | number;
-  id?: string;
-  aid?: string | number;
-  net?: string;
-  host?: string;
-  path?: string;
-  tls?: string;
-  scy?: string;
-  sni?: string;
-  alpn?: string;
-  type?: string;
-  serviceName?: string;
-  pbk?: string;
-  sid?: string;
-  fp?: string;
-  spx?: string;
+  v?: VmessJsonValue;
+  ps?: VmessJsonValue;
+  add?: VmessJsonValue;
+  port?: VmessJsonValue;
+  id?: VmessJsonValue;
+  aid?: VmessJsonValue;
+  net?: VmessJsonValue;
+  host?: VmessJsonValue;
+  path?: VmessJsonValue;
+  tls?: VmessJsonValue;
+  scy?: VmessJsonValue;
+  sni?: VmessJsonValue;
+  alpn?: VmessJsonValue;
+  type?: VmessJsonValue;
+  serviceName?: VmessJsonValue;
+  pbk?: VmessJsonValue;
+  sid?: VmessJsonValue;
+  fp?: VmessJsonValue;
+  spx?: VmessJsonValue;
+}
+
+function vmessJsonString(value: VmessJsonValue | undefined): string {
+  if (value === undefined || value === null) { return ''; }
+  if (typeof value === 'string') { return value; }
+  if (typeof value === 'number' || typeof value === 'boolean') { return value.toString(); }
+  return '';
 }
 
 const SAFE_PROXY_TYPES: Array<string> = [
@@ -784,9 +794,22 @@ function isValidBase64Url(value: string): boolean {
 }
 
 function appendTransportOpts(lines: Array<string>, network: string, path: string,
-  host: string, serviceName: string): boolean {
+  host: string, serviceName: string, mode: string = ''): boolean {
   if (network.length === 0 || network === 'tcp') { return true; }
   if (network === 'ws') { appendWsOpts(lines, path, host); return true; }
+  if (network === 'httpupgrade') {
+    appendWsOpts(lines, path, host);
+    lines.push('    v2ray-http-upgrade: true');
+    return true;
+  }
+  if (network === 'xhttp' || network === 'splithttp') {
+    lines.push('  network: xhttp');
+    lines.push('  xhttp-opts:');
+    if (path.length > 0) { lines.push('    path: ' + q(path)); }
+    if (host.length > 0) { lines.push('    host: ' + q(host)); }
+    if (mode.length > 0) { lines.push('    mode: ' + q(mode)); }
+    return true;
+  }
   if (network === 'grpc') {
     lines.push('  network: grpc');
     lines.push('  grpc-opts:');
@@ -873,26 +896,52 @@ function buildSsProxy(uri: string): Array<string> {
   const pluginRaw: string = queryValue(query, 'plugin');
   if (pluginRaw.length > 0) {
     const semicolon: number = pluginRaw.indexOf(';');
-    const pluginName: string = (semicolon >= 0 ? pluginRaw.substring(0, semicolon) : pluginRaw).trim().toLowerCase();
-    if (pluginName !== 'v2ray-plugin' && pluginName !== 'obfs-local' &&
-      pluginName !== 'simple-obfs' && pluginName !== 'gost-plugin') { return []; }
-    lines.push('  plugin: ' + q(pluginName === 'simple-obfs' ? 'obfs-local' : pluginName));
+    const suppliedName: string = (semicolon >= 0 ? pluginRaw.substring(0, semicolon) : pluginRaw)
+      .trim().toLowerCase();
+    const isObfsAlias: boolean = suppliedName === 'obfs-local' || suppliedName === 'simple-obfs';
+    if (suppliedName !== 'v2ray-plugin' && !isObfsAlias && suppliedName !== 'gost-plugin') {
+      return [];
+    }
+    const pluginName: string = isObfsAlias ? 'obfs' : suppliedName;
+    lines.push('  plugin: ' + q(pluginName));
     lines.push('  plugin-opts:');
     const options: Array<string> = semicolon >= 0 ? pluginRaw.substring(semicolon + 1).split(';') : [];
     const seenOptionKeys: Set<string> = new Set<string>();
+    let hasMode: boolean = false;
     for (let i = 0; i < options.length; i++) {
-      const eq: number = options[i].indexOf('=');
-      if (eq <= 0) { return []; }
-      const key: string = options[i].substring(0, eq).trim();
-      const value: string = options[i].substring(eq + 1).trim();
-      if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(key) || value.length === 0 ||
-        /[\r\n\u0085\u2028\u2029]/.test(key) || /[\r\n\u0085\u2028\u2029]/.test(value)) {
+      const option: string = options[i].trim();
+      if (option.length === 0) { continue; }
+      const eq: number = option.indexOf('=');
+      const bareFlag: boolean = eq < 0;
+      const rawKey: string = bareFlag ? option : option.substring(0, eq).trim();
+      let key: string = rawKey.toLowerCase();
+      let value: string = bareFlag ? 'true' : option.substring(eq + 1).trim();
+      if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(rawKey) || value.length === 0 ||
+        /[\r\n\u0085\u2028\u2029]/.test(rawKey) || /[\r\n\u0085\u2028\u2029]/.test(value)) {
         return [];
       }
-      const normalizedKey: string = key.toLowerCase();
+      if (isObfsAlias && key === 'obfs') { key = 'mode'; }
+      if (isObfsAlias && key === 'obfs-host') { key = 'host'; }
+      if (key === 'mode') {
+        hasMode = true;
+        if (pluginName === 'obfs') {
+          value = value.toLowerCase();
+          if (value !== 'tls' && value !== 'http') { return []; }
+        } else if (pluginName === 'v2ray-plugin' && value.toLowerCase() !== 'websocket') {
+          return [];
+        }
+      }
+      const normalizedKey: string = key;
       if (seenOptionKeys.has(normalizedKey)) { return []; }
       seenOptionKeys.add(normalizedKey);
-      lines.push('    ' + key + ': ' + q(value));
+      const boolValue: boolean = bareFlag ||
+        ((key === 'tls' || key === 'mux' || key === 'skip-cert-verify') &&
+          (value.toLowerCase() === 'true' || value.toLowerCase() === 'false'));
+      lines.push('    ' + key + ': ' + (boolValue ? value.toLowerCase() : q(value)));
+    }
+    if (pluginName === 'obfs' && !hasMode) { return []; }
+    if (pluginName === 'v2ray-plugin' && !hasMode) {
+      lines.push('    mode: "websocket"');
     }
   }
   lines.push('  udp: true');
@@ -920,59 +969,58 @@ function buildVmessProxy(uri: string): Array<string> {
   if (json === null || json === undefined) {
     return lines;
   }
-  const stringFields: Array<string | undefined> = [json.v, json.ps, json.add, json.id, json.net,
-    json.host, json.path, json.tls, json.scy, json.sni, json.alpn, json.type, json.serviceName,
-    json.pbk, json.sid, json.fp, json.spx];
-  for (let i = 0; i < stringFields.length; i++) {
-    if (stringFields[i] !== undefined && typeof stringFields[i] !== 'string') { return []; }
-  }
-  const portText: string = json.port !== undefined ? json.port.toString() : '';
+  const portText: string = vmessJsonString(json.port);
   const port: number = /^[0-9]+$/.test(portText) ? Number(portText) : 0;
   if (!Number.isFinite(port) || !Number.isInteger(port) || port < 1 || port > 65535) { return []; }
-  const aidText: string = json.aid !== undefined ? json.aid.toString() : '0';
+  const rawAid: string = vmessJsonString(json.aid);
+  const aidText: string = rawAid.length > 0 ? rawAid : '0';
   const aid: number = /^[0-9]+$/.test(aidText) ? Number(aidText) : -1;
   if (!Number.isFinite(aid) || !Number.isInteger(aid) || aid < 0 || aid > 65535) { return []; }
-  const server: string = json.add !== undefined ? json.add.trim() : '';
-  const uuid: string = json.id !== undefined ? json.id.trim() : '';
+  const server: string = vmessJsonString(json.add).trim();
+  const uuid: string = vmessJsonString(json.id).trim();
   if (!isRoutableNode(server, port) || uuid.length === 0) {
     return lines;
   }
-  const name: string = json.ps !== undefined && json.ps.trim().length > 0
-    ? json.ps.trim() : server + ':' + port.toString();
+  const suppliedName: string = vmessJsonString(json.ps).trim();
+  const name: string = suppliedName.length > 0 ? suppliedName : server + ':' + port.toString();
+  const cipher: string = vmessJsonString(json.scy);
   lines.push('- name: ' + q(name));
   lines.push('  type: vmess');
   lines.push('  server: ' + q(server));
   lines.push('  port: ' + port.toString());
   lines.push('  uuid: ' + q(uuid));
   lines.push('  alterId: ' + aid.toString());
-  lines.push('  cipher: ' + q(json.scy !== undefined && json.scy.length > 0
-    ? json.scy : 'auto'));
+  lines.push('  cipher: ' + q(cipher.length > 0 ? cipher : 'auto'));
   lines.push('  udp: true');
-  const network: string = json.net !== undefined ? json.net.toLowerCase() : '';
-  const host: string = json.host !== undefined ? json.host : '';
-  const path: string = json.path !== undefined ? json.path : '';
-  if (network === 'ws') {
-    appendWsOpts(lines, path, host);
-  } else if (!appendTransportOpts(lines, network, path, host,
-    json.serviceName !== undefined ? json.serviceName : '')) { return []; }
-  const tls: string = json.tls !== undefined ? json.tls.toLowerCase() : '';
+  const network: string = vmessJsonString(json.net).toLowerCase();
+  const host: string = vmessJsonString(json.host);
+  const path: string = vmessJsonString(json.path);
+  const serviceName: string = vmessJsonString(json.serviceName);
+  const transportMode: string = vmessJsonString(json.type);
+  if (!appendTransportOpts(lines, network, path, host, serviceName, transportMode)) { return []; }
+  const tls: string = vmessJsonString(json.tls).toLowerCase();
   if (tls === 'tls' || tls === 'reality') {
     lines.push('  tls: true');
-    const sni: string = json.sni !== undefined && json.sni.length > 0 ? json.sni : host;
+    const suppliedSni: string = vmessJsonString(json.sni);
+    const sni: string = suppliedSni.length > 0 ? suppliedSni : host;
     if (sni.length > 0) {
       lines.push('  servername: ' + q(sni));
     }
     if (tls === 'reality') {
-      const publicKey: string = json.pbk !== undefined ? json.pbk : '';
-      const shortId: string = json.sid !== undefined ? json.sid : '';
-      if (!isValidBase64Url(publicKey) || shortId.length === 0) { return []; }
+      const publicKey: string = vmessJsonString(json.pbk);
+      const shortId: string = vmessJsonString(json.sid);
+      if (!isValidBase64Url(publicKey)) { return []; }
       lines.push('  reality-opts:');
       lines.push('    public-key: ' + q(publicKey));
-      lines.push('    short-id: ' + q(shortId));
+      if (shortId.length > 0) { lines.push('    short-id: ' + q(shortId)); }
     }
-    const fp: string = json.fp !== undefined ? json.fp : '';
-    if (fp.length > 0) { lines.push('  client-fingerprint: ' + q(fp)); }
-    const spx: string = json.spx !== undefined ? json.spx : '';
+    const fp: string = vmessJsonString(json.fp);
+    if (tls === 'reality') {
+      lines.push('  client-fingerprint: ' + q(fp.length > 0 ? fp : 'chrome'));
+    } else if (fp.length > 0) {
+      lines.push('  client-fingerprint: ' + q(fp));
+    }
+    const spx: string = vmessJsonString(json.spx);
     if (spx.length > 0) { lines.push('  spider-x: ' + q(spx)); }
   }
   return lines;
@@ -1008,22 +1056,30 @@ function buildVlessProxy(uri: string): Array<string> {
     const publicKey: string = queryValue(query, 'pbk');
     const shortId: string = queryValue(query, 'sid');
     if (security === 'reality') {
-      if (!isValidBase64Url(publicKey) || shortId.length === 0) { return []; }
+      if (!isValidBase64Url(publicKey)) { return []; }
       lines.push('  reality-opts:');
       lines.push('    public-key: ' + q(publicKey));
-      lines.push('    short-id: ' + q(shortId));
+      if (shortId.length > 0) { lines.push('    short-id: ' + q(shortId)); }
     }
     const fp: string = queryValue(query, 'fp');
-    if (fp.length > 0) { lines.push('  client-fingerprint: ' + q(fp)); }
+    if (security === 'reality') {
+      lines.push('  client-fingerprint: ' + q(fp.length > 0 ? fp : 'chrome'));
+    } else if (fp.length > 0) {
+      lines.push('  client-fingerprint: ' + q(fp));
+    }
     const spx: string = queryValue(query, 'spx');
     if (spx.length > 0) { lines.push('  spider-x: ' + q(spx)); }
   }
   const transportPath: string = queryValue(query, 'path');
   const transportHost: string = queryValue(query, 'host');
   const serviceName: string = queryValue(query, 'serviceName');
-  if (!appendTransportOpts(lines, network, transportPath, transportHost, serviceName)) { return []; }
-  const flow: string = queryValue(query, 'flow');
+  const transportMode: string = queryValue(query, 'mode');
+  if (!appendTransportOpts(lines, network, transportPath, transportHost, serviceName, transportMode)) {
+    return [];
+  }
+  const flow: string = queryValue(query, 'flow').toLowerCase();
   if (flow.length > 0) {
+    if (flow !== 'xtls-rprx-vision' && flow !== 'xtls-rprx-vision-udp443') { return []; }
     lines.push('  flow: ' + q(flow));
   }
   return lines;
@@ -1040,6 +1096,7 @@ function buildTrojanProxy(uri: string): Array<string> {
   const query: UriQuery = parseUriQuery(parsed.query);
   const sni: string = queryValue(query, 'sni').length > 0
     ? queryValue(query, 'sni') : queryValue(query, 'peer');
+  const network: string = queryValue(query, 'type').toLowerCase();
   lines.push('- name: ' + q(uriDisplayName(parsed)));
   lines.push('  type: trojan');
   lines.push('  server: ' + q(parsed.host));
@@ -1052,6 +1109,8 @@ function buildTrojanProxy(uri: string): Array<string> {
     lines.push('  skip-cert-verify: true');
   }
   lines.push('  udp: true');
+  if (!appendTransportOpts(lines, network, queryValue(query, 'path'), queryValue(query, 'host'),
+    queryValue(query, 'serviceName'), queryValue(query, 'mode'))) { return []; }
   return lines;
 }
 
@@ -1290,30 +1349,34 @@ function buildYamlFromUriListLines(lines: Array<string>): string {
     }
     const lower: string = line.toLowerCase();
     let block: Array<string> = [];
-    if (lower.startsWith('ss://')) {
-      block = buildSsProxy(line.substring('ss://'.length));
-    } else if (lower.startsWith('vmess://')) {
-      block = buildVmessProxy(line.substring('vmess://'.length));
-    } else if (lower.startsWith('vless://')) {
-      block = buildVlessProxy(line.substring('vless://'.length));
-    } else if (lower.startsWith('trojan://')) {
-      block = buildTrojanProxy(line.substring('trojan://'.length));
-    } else if (lower.startsWith('hysteria2://')) {
-      block = buildHysteria2Proxy(line.substring('hysteria2://'.length));
-    } else if (lower.startsWith('hy2://')) {
-      block = buildHysteria2Proxy(line.substring('hy2://'.length));
-    } else if (lower.startsWith('tuic://')) {
-      block = buildTuicProxy(line.substring('tuic://'.length));
-    } else if (lower.startsWith('socks5h://')) {
-      block = buildSocksProxy(line.substring('socks5h://'.length));
-    } else if (lower.startsWith('socks5://')) {
-      block = buildSocksProxy(line.substring('socks5://'.length));
-    } else if (lower.startsWith('socks://')) {
-      block = buildSocksProxy(line.substring('socks://'.length));
-    } else if (lower.startsWith('https://') && isHttpProxyUriLine(line)) {
-      block = buildHttpProxy(line.substring('https://'.length), true);
-    } else if (lower.startsWith('http://') && isHttpProxyUriLine(line)) {
-      block = buildHttpProxy(line.substring('http://'.length), false);
+    try {
+      if (lower.startsWith('ss://')) {
+        block = buildSsProxy(line.substring('ss://'.length));
+      } else if (lower.startsWith('vmess://')) {
+        block = buildVmessProxy(line.substring('vmess://'.length));
+      } else if (lower.startsWith('vless://')) {
+        block = buildVlessProxy(line.substring('vless://'.length));
+      } else if (lower.startsWith('trojan://')) {
+        block = buildTrojanProxy(line.substring('trojan://'.length));
+      } else if (lower.startsWith('hysteria2://')) {
+        block = buildHysteria2Proxy(line.substring('hysteria2://'.length));
+      } else if (lower.startsWith('hy2://')) {
+        block = buildHysteria2Proxy(line.substring('hy2://'.length));
+      } else if (lower.startsWith('tuic://')) {
+        block = buildTuicProxy(line.substring('tuic://'.length));
+      } else if (lower.startsWith('socks5h://')) {
+        block = buildSocksProxy(line.substring('socks5h://'.length));
+      } else if (lower.startsWith('socks5://')) {
+        block = buildSocksProxy(line.substring('socks5://'.length));
+      } else if (lower.startsWith('socks://')) {
+        block = buildSocksProxy(line.substring('socks://'.length));
+      } else if (lower.startsWith('https://') && isHttpProxyUriLine(line)) {
+        block = buildHttpProxy(line.substring('https://'.length), true);
+      } else if (lower.startsWith('http://') && isHttpProxyUriLine(line)) {
+        block = buildHttpProxy(line.substring('http://'.length), false);
+      }
+    } catch (err) {
+      continue;
     }
     if (block.length === 0) {
       continue;
@@ -1896,8 +1959,65 @@ async function subscriptionProxy(): Promise<SubscriptionProxyRoute> {
   return { proxy: proxy, generation: generation };
 }
 
+function responseHeaderValue(header: Object, name: string): string {
+  if (header === undefined || header === null) { return ''; }
+  try {
+    const map: Record<string, string> = header as Record<string, string>;
+    const keys: Array<string> = Object.keys(map);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === name.toLowerCase()) {
+        const value: string = map[keys[i]];
+        return typeof value === 'string' ? value : '';
+      }
+    }
+  } catch (err) {
+    return '';
+  }
+  return '';
+}
+
+function resolveHttpRedirect(currentUrl: string, location: string): string {
+  const target: string = location.trim();
+  if (target.length === 0 || /[\u0000-\u0020\u007f]/.test(target)) { return ''; }
+  if (/^https?:\/\//i.test(target)) { return target; }
+  const schemeEnd: number = currentUrl.indexOf('://');
+  if (schemeEnd <= 0) { return ''; }
+  const scheme: string = currentUrl.substring(0, schemeEnd);
+  if (target.startsWith('//')) { return scheme + ':' + target; }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target) || target.startsWith('#')) { return ''; }
+  const authorityStart: number = schemeEnd + 3;
+  let authorityEnd: number = currentUrl.length;
+  for (let i = authorityStart; i < currentUrl.length; i++) {
+    const ch: string = currentUrl.charAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authorityEnd = i;
+      break;
+    }
+  }
+  const origin: string = currentUrl.substring(0, authorityEnd);
+  const suffix: string = currentUrl.substring(authorityEnd);
+  let pathEnd: number = suffix.length;
+  for (let i = 0; i < suffix.length; i++) {
+    const ch: string = suffix.charAt(i);
+    if (ch === '?' || ch === '#') {
+      pathEnd = i;
+      break;
+    }
+  }
+  const currentPath: string = pathEnd > 0 && suffix.startsWith('/') ? suffix.substring(0, pathEnd) : '/';
+  if (target.startsWith('/')) { return origin + target; }
+  if (target.startsWith('?')) { return origin + currentPath + target; }
+  const lastSlash: number = currentPath.lastIndexOf('/');
+  const directory: string = lastSlash >= 0 ? currentPath.substring(0, lastSlash + 1) : '/';
+  return origin + directory + target;
+}
+
 /** Fetch a URL as text with subscription-friendly headers. */
 async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
+  let currentUrl: string = url.trim();
+  if (!isAllowedProviderUrl(currentUrl)) {
+    throw new Error('subscription url rejected (must be public http/https)');
+  }
   const route: SubscriptionProxyRoute = await subscriptionProxy();
   const gate = await import('../core/WebEgressGate');
   if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
@@ -1906,29 +2026,53 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
   }
   const req = http.createHttp();
   try {
-    const resp = await req.request(url, {
-      method: http.RequestMethod.GET,
-      header: {
-        'User-Agent': 'clash-verge/v2.0.0',
-        'Accept': 'text/yaml,application/yaml,*/*'
-      },
-      connectTimeout: 15000,
-      readTimeout: 20000,
-      expectDataType: http.HttpDataType.STRING,
-      maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
-      maxRedirects: 0,
-      usingProxy: route.proxy
-    });
-    if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
-      gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
-      throw new Error('subscription egress unavailable');
+    let redirectCount: number = 0;
+    while (true) {
+      if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
+        gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
+        throw new Error('subscription egress unavailable');
+      }
+      const resp = await req.request(currentUrl, {
+        method: http.RequestMethod.GET,
+        header: {
+          'User-Agent': 'clash-verge/v2.0.0',
+          'Accept': 'text/yaml,application/yaml,*/*'
+        },
+        connectTimeout: 15000,
+        readTimeout: 20000,
+        expectDataType: http.HttpDataType.STRING,
+        maxLimit: MAX_SUBSCRIPTION_BODY_BYTES,
+        maxRedirects: 0,
+        usingProxy: route.proxy
+      });
+      if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
+        gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
+        throw new Error('subscription egress unavailable');
+      }
+      if (resp.responseCode === 301 || resp.responseCode === 302) {
+        if (redirectCount >= MAX_SUBSCRIPTION_REDIRECTS) {
+          throw new Error('too many subscription redirects');
+        }
+        const location: string = responseHeaderValue(resp.header, 'location');
+        const nextUrl: string = resolveHttpRedirect(currentUrl, location);
+        if (!isAllowedProviderUrl(nextUrl)) {
+          throw new Error('subscription redirect rejected');
+        }
+        if (currentUrl.toLowerCase().startsWith('https://') &&
+          !nextUrl.toLowerCase().startsWith('https://')) {
+          throw new Error('subscription redirect downgrade rejected');
+        }
+        currentUrl = nextUrl;
+        redirectCount++;
+        continue;
+      }
+      if (resp.responseCode !== 200) {
+        throw new Error('HTTP ' + resp.responseCode.toString());
+      }
+      intervalOut.hours = intervalFromHeaders(resp.header);
+      const result: string | Object = resp.result;
+      return typeof result === 'string' ? result : JSON.stringify(result);
     }
-    if (resp.responseCode !== 200) {
-      throw new Error('HTTP ' + resp.responseCode.toString());
-    }
-    intervalOut.hours = intervalFromHeaders(resp.header);
-    const result: string | Object = resp.result;
-    return typeof result === 'string' ? result : JSON.stringify(result);
   } catch (err) {
     // Keep only a numeric status code (safe, never the URL). Any other
     // failure text may quote the URL — token in query or path — and this

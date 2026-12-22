@@ -114,14 +114,14 @@ test('R-06 FAR-to-NEAR promotion uses emergency gap; non-promotion keeps 60 seco
   assert.equal(ranking.upgradeAllowed(450, 60, 59, 180, false), false);
 });
 
-test('R-07 non-string vmess fields return a parse error instead of throwing', () => {
+test('R-07 numeric vmess fields normalize safely instead of throwing', () => {
   const json = JSON.stringify({ v: '2', ps: 123, add: 'node.example', port: 443,
     id: '11111111-1111-1111-1111-111111111111', aid: 0, scy: 'auto' });
   const uri = 'vmess://' + Buffer.from(json).toString('base64');
   assert.doesNotThrow(() => loader.normalizeSubscriptionFallback(uri));
-  assert.equal(loader.normalizeSubscriptionFallback(uri).yaml, '');
+  assert.match(loader.normalizeSubscriptionFallback(uri).yaml, /name: "123"/);
   const source = read('proxy/subscription/SubscriptionLoader.ets');
-  assert.match(source, /typeof stringFields\[i\] !== 'string'/);
+  assert.match(source, /function vmessJsonString\(/);
   assert.match(source, /pure-TS fallback failed:/);
   assert.match(source, /port < 1 \|\| port > 65535/);
   assert.match(source, /aid < 0 \|\| aid > 65535/);
