@@ -19,8 +19,10 @@ const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL, WEB_ROUTE_PROOF_URL } =
   require(path.join(root, 'proxy/core/ProxyConstants.ets'));
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
-assert.equal(WEB_ROUTE_PROOF_URL, 'https://www.gstatic.com/generate_204',
-  'route proof must be a tiny bodyless HTTPS response');
+assert.equal(PRIMARY_PROBE_URL, 'https://1.1.1.1/cdn-cgi/trace',
+  'primary probe must use the literal Cloudflare IP endpoint');
+assert.equal(WEB_ROUTE_PROOF_URL, PRIMARY_PROBE_URL,
+  'route proof must reuse the primary probe endpoint');
 
 let now = 1000;
 let timerId = 0;

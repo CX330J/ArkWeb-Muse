@@ -9,16 +9,19 @@
  * Mihomo sends no request body and does not download page resources.
  * The reported latency remains a network measurement, separate from page load.
  */
-export const PRIMARY_PROBE_URL: string = 'https://www.gstatic.com/generate_204';
+export const PRIMARY_PROBE_URL: string = 'https://1.1.1.1/cdn-cgi/trace';
 
 /**
  * Cloudflare's independent empty 204 endpoint is tried after a failed probe.
  * Both endpoints answer without a response body.
  */
-export const FALLBACK_PROBE_URL: string = 'https://cp.cloudflare.com/generate_204';
+export const FALLBACK_PROBE_URL: string = 'http://cp.cloudflare.com/generate_204';
 
 /** Fresh, empty-body Google HTTPS response proves a selected proxy egress route. */
-export const WEB_ROUTE_PROOF_URL: string = 'https://www.gstatic.com/generate_204';
+export const WEB_ROUTE_PROOF_URL: string = PRIMARY_PROBE_URL;
+
+/** Timeout used by manual catalogue screening before the fallback URL. */
+export const BATCH_PROBE_TIMEOUT_MS: number = 5000;
 
 /**
  * Per-probe timeout in milliseconds.

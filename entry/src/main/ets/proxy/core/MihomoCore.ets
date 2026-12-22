@@ -40,6 +40,10 @@ import {
   shouldRetryKernelStart
 } from './ProxyRecoveryPolicy';
 
+const CORE_STOP_TIMEOUT_MS: number = 6000;
+const CORE_STATUS_TIMEOUT_MS: number = 2000;
+const CORE_POISONED_ERROR: string = '内核无响应，请重启应用';
+
 /**
  * TEST-ONLY seam: the local unit-test JSVM resolves `libmihomo.so` to
  * `undefined`, so a real start/stop race cannot be scripted through the NAPI
@@ -49,6 +53,8 @@ import {
 export interface MihomoCoreTestHooks {
   start: (configPath: string) => Promise<CoreOpResult>;
   stop: () => void;
+  stopAsync?: () => Promise<CoreOpResult>;
+  statusAsync?: () => Promise<CoreStatusResult>;
 }
 
 /** Proxy kernel singleton facade. */
@@ -78,6 +84,11 @@ export class MihomoCore {
   private static stopEpoch: number = 0;
   /** Timestamp of the last `stop()`; feeds the socket-release grace. */
   private static lastStopAtMs: number = 0;
+  private static kernelPoisoned: boolean = false;
+
+  static resetForTests(): void {
+    MihomoCore.kernelPoisoned = false;
+  }
 
   /** Normalize a subscription payload (YAML / Base64 / URI list) into mihomo YAML. */
   static normalizeSubscription(input: string): string {
@@ -210,6 +221,7 @@ export class MihomoCore {
    *    caller's back.
    */
   static async start(configPath: string): Promise<CoreOpResult> {
+    if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
     const previous: Promise<void> = MihomoCore.startTail;
     let releaseGate: () => void = (): void => {
     };
@@ -225,6 +237,7 @@ export class MihomoCore {
     const stopEpoch: number = MihomoCore.stopEpoch;
     try {
       await previous;
+      if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
       if (stopEpoch !== MihomoCore.stopEpoch) {
         return MihomoCore.canceledResult();
       }
@@ -248,6 +261,7 @@ export class MihomoCore {
     await MihomoCore.awaitPortReleaseGrace();
     let retries: number = 0;
     while (stopEpoch === MihomoCore.stopEpoch) {
+      if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
       const result: CoreOpResult = await MihomoCore.invokeStart(configPath);
       if (stopEpoch !== MihomoCore.stopEpoch) {
         break;
@@ -285,6 +299,7 @@ export class MihomoCore {
 
   /** Release the JS gate even if the native cancel binding is absent or fails. */
   static cancelStart(): CoreOpResult {
+    if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
     const pending: boolean = MihomoCore.abortStart !== null;
     MihomoCore.invalidateStarts();
     try {
@@ -309,23 +324,33 @@ export class MihomoCore {
    * Use stopAsync() when completion must be observed.
    */
   static stop(): CoreOpResult {
+    if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
     MihomoCore.invalidateStarts();
     return MihomoCore.invokeStop();
   }
 
   static async stopAsync(): Promise<CoreOpResult> {
+    if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
     if (!MihomoCore.hasAsyncStop()) {
       return MihomoCore.stop();
     }
     MihomoCore.invalidateStarts();
-    return MihomoCore.invokeStopAsync();
+    return MihomoCore.awaitStopWithDeadline(MihomoCore.invokeStopAsync(), CORE_STOP_TIMEOUT_MS);
   }
 
   private static hasAsyncStop(): boolean {
-    return MihomoCore.testHooks === null && typeof mihomoNative?.coreStopAsync === 'function';
+    const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
+    return hooks !== null ? hooks.stopAsync !== undefined :
+      typeof mihomoNative?.coreStopAsync === 'function';
   }
 
   private static async invokeStopAsync(): Promise<CoreOpResult> {
+    const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
+    if (hooks !== null && hooks.stopAsync !== undefined) {
+      try { return await hooks.stopAsync(); } catch (err) {
+        return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
+      }
+    }
     if (!MihomoCore.hasAsyncStop()) {
       return MihomoCore.invokeStop();
     }
@@ -338,17 +363,23 @@ export class MihomoCore {
 
   /** Wait for native teardown before retrying a bind-conflicted start. */
   private static async awaitStopForRetry(): Promise<CoreOpResult> {
-    const stop: Promise<CoreOpResult> = MihomoCore.invokeStopAsync();
+    return MihomoCore.awaitStopWithDeadline(MihomoCore.invokeStopAsync(), 2000);
+  }
+
+  private static async awaitStopWithDeadline(operation: Promise<CoreOpResult>, timeoutMs: number): Promise<CoreOpResult> {
     let timer: number = 0;
     const timeout: Promise<CoreOpResult> = new Promise<CoreOpResult>((resolve: (value: CoreOpResult) => void): void => {
       timer = setTimeout((): void => {
-        resolve({ ok: false, error: 'port-conflict cleanup timed out' });
-      }, 2000);
+        timer = 0;
+        MihomoCore.kernelPoisoned = true;
+        resolve({ ok: false, error: CORE_POISONED_ERROR });
+      }, timeoutMs);
     });
-    return await Promise.race([stop.then((result: CoreOpResult): CoreOpResult => {
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
       if (timer !== 0) { clearTimeout(timer); }
-      return result;
-    }), timeout]);
+    }
   }
 
   /** One native stop call with in-band error mapping (never throws). */
@@ -473,13 +504,29 @@ export class MihomoCore {
   }
 
   static async statusAsync(): Promise<CoreStatusResult> {
+    if (MihomoCore.kernelPoisoned) { return { ok: false, error: CORE_POISONED_ERROR }; }
+    let timer: number = 0;
+    const timeout: Promise<CoreStatusResult> = new Promise<CoreStatusResult>(
+      (resolve: (value: CoreStatusResult) => void): void => {
+        timer = setTimeout((): void => {
+          timer = 0;
+          MihomoCore.kernelPoisoned = true;
+          resolve({ ok: false, error: CORE_POISONED_ERROR });
+        }, CORE_STATUS_TIMEOUT_MS);
+      });
     try {
+      const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
+      if (hooks !== null && hooks.statusAsync !== undefined) {
+        return await Promise.race([hooks.statusAsync(), timeout]);
+      }
       if (typeof mihomoNative?.coreStatusAsync === 'function') {
-        return await mihomoNative.coreStatusAsync();
+        return await Promise.race([mihomoNative.coreStatusAsync(), timeout]);
       }
       return MihomoCore.status();
     } catch (err) {
       return { ok: false, error: 'NAPI exception: ' + MihomoCore.errText(err) };
+    } finally {
+      if (timer !== 0) { clearTimeout(timer); }
     }
   }
 
