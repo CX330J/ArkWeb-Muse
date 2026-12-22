@@ -1047,9 +1047,16 @@ test('scheduled drain expires overdue rows and fails exhausted queued attempts',
       method: 'POST', headers: { Authorization: `Bearer ${key}` },
       data: { title: 'exhausted', body: 'attempts' },
     }));
+    const inFlight = await json(await request(fixture, '/v1/notify', {
+      method: 'POST', headers: { Authorization: `Bearer ${key}` },
+      data: { title: 'in flight', body: 'lease' },
+    }));
     fixture.database.database.prepare(
       'UPDATE notify_outbox SET expires_at = ? WHERE id = ?',
     ).run(baseTime, expired.deliveryId);
+    fixture.database.database.prepare(
+      'UPDATE notify_outbox SET expires_at = ?, next_at = ? WHERE id = ?',
+    ).run(baseTime, baseTime + 100, inFlight.deliveryId);
     fixture.database.database.prepare(
       'UPDATE notify_outbox SET attempts = 4, next_at = ? WHERE id = ?',
     ).run(baseTime + 100, exhausted.deliveryId);
@@ -1061,18 +1068,25 @@ test('scheduled drain expires overdue rows and fails exhausted queued attempts',
     assert.equal(fixture.database.database.prepare(
       'SELECT result_code FROM notify_log WHERE id = ?',
     ).get(expired.deliveryId).result_code, 'expired');
-    // The exhausted row is still inside its claim lease, so cleanup must wait.
-    assert.equal(fixture.database.database.prepare(
-      'SELECT state FROM notify_outbox WHERE id = ?',
-    ).get(exhausted.deliveryId).state, 'queued');
+    // Rows still inside a claim lease must survive expiry and attempt cleanup.
+    for (const deliveryId of [exhausted.deliveryId, inFlight.deliveryId]) {
+      assert.equal(fixture.database.database.prepare(
+        'SELECT state FROM notify_outbox WHERE id = ?',
+      ).get(deliveryId).state, 'queued');
+    }
     currentTime = baseTime + 100;
     assert.equal(await processDue(fixture.env), 0);
-    assert.equal(fixture.database.database.prepare(
-      'SELECT state FROM notify_outbox WHERE id = ?',
-    ).get(exhausted.deliveryId).state, 'failed');
-    assert.equal(fixture.database.database.prepare(
-      'SELECT result_code FROM notify_log WHERE id = ?',
-    ).get(exhausted.deliveryId).result_code, 'send_failed');
+    for (const [deliveryId, resultCode] of [
+      [exhausted.deliveryId, 'send_failed'],
+      [inFlight.deliveryId, 'expired'],
+    ]) {
+      assert.equal(fixture.database.database.prepare(
+        'SELECT state FROM notify_outbox WHERE id = ?',
+      ).get(deliveryId).state, 'failed');
+      assert.equal(fixture.database.database.prepare(
+        'SELECT result_code FROM notify_log WHERE id = ?',
+      ).get(deliveryId).result_code, resultCode);
+    }
   } finally {
     globalThis.fetch = baselineFetch;
   }
