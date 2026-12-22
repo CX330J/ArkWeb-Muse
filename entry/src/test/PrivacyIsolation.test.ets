@@ -176,6 +176,45 @@ class MockWebSandboxOps implements WebSandboxOps {
   existCookie(incognito: boolean): boolean {
     return this.residualCookie;
   }
+
+  listCalls: number = 0;
+  listFails: boolean = false;
+  deleteOriginFails: boolean = false;
+  storageOrigins: Array<string> = ['https://muse.ai', 'resource://rawfile'];
+  deletedOrigins: Array<string> = [];
+
+  listStorageOrigins(): Promise<Array<string>> {
+    this.listCalls++;
+    if (this.listFails) {
+      return Promise.reject(new Error('origin list unavailable'));
+    }
+    return Promise.resolve(this.storageOrigins);
+  }
+
+  deleteStorageOrigin(origin: string): void {
+    if (this.deleteOriginFails) {
+      throw new Error('17100011 invalid origin');
+    }
+    this.deletedOrigins.push(origin);
+  }
+}
+
+/**
+ * P1-1: answers like a live page on `origin`. The origin probe returns the
+ * JSON-quoted origin, the guarded purge returns "started" only for that
+ * origin, and the completion poll returns `pollState`.
+ */
+function pageRunJs(origin: string, pollState: string, scripts: Array<string>): (script: string) => Promise<string> {
+  return (script: string): Promise<string> => {
+    scripts.push(script);
+    if (script.indexOf('return "started";') >= 0) {
+      return Promise.resolve(script.indexOf('!=="' + origin + '"') >= 0 ? '"started"' : '"wrong-origin"');
+    }
+    if (script.indexOf('__musePurge_') >= 0) {
+      return Promise.resolve(pollState);
+    }
+    return Promise.resolve(JSON.stringify(origin));
+  };
 }
 
 /** Records the order of the dirty callback vs. the first destructive wipe. */
@@ -303,29 +342,22 @@ export default function privacyIsolationTest() {
         const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
           new StubProfileRepository(), new SilentLogger(), ops);
-        let purgeScript: string = '';
-        let pollScript: string = '';
-        let purgeCalls: number = 0;
-        const runJs: (script: string) => Promise<string> =
-          (script: string): Promise<string> => {
-            purgeCalls++;
-            if (script.indexOf('indexedDB.databases') >= 0) {
-              purgeScript = script;
-              return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
-            }
-            pollScript = script;
-            // Quoted form mirrors how runJavaScript returns a JS string.
-            return Promise.resolve('"done"');
-          };
+        const scripts: Array<string> = [];
         // Iter 44B: the injected mock ops prove the purge contract WITHOUT
-        // touching the real shared jar.
+        // touching the real shared jar. Quoted '"done"' mirrors runJavaScript.
         const clean: boolean = await isolator.sanitizeWebSandbox((): void => {
-        }, runJs);
+        }, pageRunJs('https://muse.ai', '"done"', scripts));
         expect(clean).assertTrue();
-        // 1 purge script + at least one completion poll.
-        expect(purgeCalls >= 2).assertTrue();
-        expect(purgeScript.indexOf('var KEY="__musePurge_')).assertLargerOrEqual(0);
-        expect(pollScript.indexOf('window["__musePurge_')).assertLargerOrEqual(0);
+        // Origin probe + origin-guarded purge + at least one completion poll.
+        expect(scripts.length >= 3).assertTrue();
+        expect(scripts[1].indexOf('window.location.origin!=="https://muse.ai"')).assertLargerOrEqual(0);
+        expect(scripts[1].indexOf('var KEY="__musePurge_')).assertLargerOrEqual(0);
+        expect(scripts[1].indexOf('indexedDB.databases')).assertLargerOrEqual(0);
+        expect(scripts[2].indexOf('window["__musePurge_')).assertLargerOrEqual(0);
+        // P1-1 native backstop: network origins only, local resources skipped.
+        expect(ops.listCalls).assertEqual(1);
+        expect(ops.deletedOrigins.length).assertEqual(1);
+        expect(ops.deletedOrigins[0]).assertEqual('https://muse.ai');
         // Every destructive native call went through the injected mock.
         expect(ops.clearAllCalls).assertEqual(1);
         expect(ops.clearSessionCalls).assertEqual(1);
@@ -333,28 +365,55 @@ export default function privacyIsolationTest() {
         expect(ops.deleteAuthCalls).assertEqual(1);
       });
 
-      it('continuesGracefullyWhenCompletionPollNeverFinishes', 0, async () => {
+      it('failsClosedWhenCompletionPollNeverFinishes', 0, async () => {
         const ops: MockWebSandboxOps = new MockWebSandboxOps();
         const isolator: SessionIsolator = new SessionIsolator(
           new StubProfileRepository(), new SilentLogger(), ops);
-        let calls: number = 0;
-        const runJs: (script: string) => Promise<string> =
-          (script: string): Promise<string> => {
-            calls++;
-            if (script.indexOf('indexedDB.databases') >= 0) {
-              return Promise.resolve('{"caches":0,"dbs":0,"localStorage":false,"sessionStorage":false}');
-            }
-            // Never flips to done: sanitize must still return within the cap.
-            return Promise.resolve('pending');
-          };
+        const scripts: Array<string> = [];
         const startedAt: number = Date.now();
-        await isolator.sanitizeWebSandbox((): void => {
-        }, runJs);
+        // Never flips to done: sanitize returns within the cap and refuses.
+        const clean: boolean = await isolator.sanitizeWebSandbox((): void => {
+        }, pageRunJs('https://muse.ai', '"pending"', scripts));
         const elapsed: number = Date.now() - startedAt;
         // 2.5 s cap + generous slack; never an infinite wait.
         expect(elapsed < 6000).assertTrue();
-        expect(calls >= 2).assertTrue();
-        expect(ops.clearAllCalls).assertEqual(1);
+        expect(scripts.length >= 3).assertTrue();
+        expect(clean).assertFalse();
+        // P1-1: nothing destructive ran, so the outgoing jar stays usable.
+        expect(ops.listCalls).assertEqual(0);
+        expect(ops.clearAllCalls).assertEqual(0);
+        expect(ops.deleteStorageCalls).assertEqual(0);
+      });
+
+      it('failsClosedWhenPurgeRunsOnBlankOrForeignOrigin', 0, async () => {
+        const origins: Array<string> = ['null', '', 'about:blank', 'https://evil.example'];
+        for (let i = 0; i < origins.length; i++) {
+          const ops: MockWebSandboxOps = new MockWebSandboxOps();
+          const isolator: SessionIsolator = new SessionIsolator(
+            new StubProfileRepository(), new SilentLogger(), ops);
+          const scripts: Array<string> = [];
+          const clean: boolean = await isolator.sanitizeWebSandbox((): boolean => true,
+            pageRunJs(origins[i], '"done"', scripts));
+          expect(clean).assertFalse();
+          // Only the read-only origin probe ran; no purge was credited.
+          expect(scripts.length).assertEqual(1);
+          expect(ops.listCalls).assertEqual(0);
+          expect(ops.clearAllCalls).assertEqual(0);
+        }
+      });
+
+      it('failsClosedWhenOriginBackstopFails', 0, async () => {
+        const listing: MockWebSandboxOps = new MockWebSandboxOps();
+        listing.listFails = true;
+        const scripts: Array<string> = [];
+        expect(await new SessionIsolator(new StubProfileRepository(), new SilentLogger(), listing)
+          .sanitizeWebSandbox((): boolean => true, pageRunJs('https://muse.ai', '"done"', scripts))).assertFalse();
+        expect(listing.clearAllCalls).assertEqual(0);
+        const deleting: MockWebSandboxOps = new MockWebSandboxOps();
+        deleting.deleteOriginFails = true;
+        expect(await new SessionIsolator(new StubProfileRepository(), new SilentLogger(), deleting)
+          .sanitizeWebSandbox((): boolean => true, pageRunJs('https://muse.ai', '"done"', scripts))).assertFalse();
+        expect(deleting.clearAllCalls).assertEqual(0);
       });
     });
 

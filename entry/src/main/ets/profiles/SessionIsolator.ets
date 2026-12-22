@@ -6,16 +6,19 @@
  * partitions on API 26 — see _refs/analysis-arkweb-sdk26.md §0/§6), so
  * per-account isolation is built as a logical switch:
  *   capture  — fetchAllCookies(false) full dump + JS storage snapshot
- *   sanitize — [optional JS] CacheStorage + IndexedDB purge, then
- *              clearAllCookiesSync + clearSessionCookieSync +
- *              WebStorage.deleteAllData + WebDataBase.deleteHttpAuthCredentials
- *              + cache wipe + saveCookieSync
+ *   sanitize — [optional JS] CacheStorage + IndexedDB purge that must start
+ *              on a Muse origin and confirm completion, then a per-origin
+ *              WebStorage.deleteOrigin backstop, then clearAllCookiesSync +
+ *              clearSessionCookieSync + WebStorage.deleteAllData +
+ *              WebDataBase.deleteHttpAuthCredentials + cache wipe +
+ *              saveCookieSync. Any unconfirmed step fails closed.
  *   restore  — configCookieSync per cookie (with HttpOnly) + storage replay
  *              script injected on document start
  */
 
 import { webview } from '@kit.ArkWeb';
-import { isAllowedMuseHost } from '../core/constants/AppConfig';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { extractStrictHttpsHostname, isAllowedMuseHost } from '../core/constants/AppConfig';
 import { ILogger } from '../contracts/CoreContracts';
 import { escapeJsStringLiteral } from '../fingerprint/FingerprintScriptBuilder';
 import {
@@ -62,7 +65,18 @@ export interface WebSandboxOps {
   deleteHttpAuthCredentials(): void;
   /** True while any cookie remains (residual check). */
   existCookie(incognito: boolean): boolean;
+  /**
+   * P1-1: origins that currently hold web storage in the normal profile.
+   * Resolves `[]` only when ArkWeb reports that no origin holds storage;
+   * every other failure rejects so the caller fails closed.
+   */
+  listStorageOrigins(): Promise<Array<string>>;
+  /** P1-1: deletes all storage ArkWeb tracks for one origin (throws on failure). */
+  deleteStorageOrigin(origin: string): void;
 }
+
+/** `WebStorage.getOrigins` rejects with this code when no origin holds storage. */
+export const WEB_STORAGE_NO_ORIGINS_CODE: number = 17100012;
 
 /**
  * Production `WebSandboxOps`: forwards 1:1 to `@kit.ArkWeb`. Never used by
@@ -70,6 +84,41 @@ export interface WebSandboxOps {
  * live app's jar.
  */
 export class ArkWebSandboxOps implements WebSandboxOps {
+  async listStorageOrigins(): Promise<Array<string>> {
+    let entries: Array<webview.WebStorageOrigin> = [];
+    try {
+      entries = await webview.WebStorage.getOrigins();
+    } catch (err) {
+      const failure: BusinessError | null | undefined = err as BusinessError;
+      if (failure !== null && failure !== undefined && failure.code === WEB_STORAGE_NO_ORIGINS_CODE) {
+        return [];
+      }
+      throw new Error('web storage origin list unavailable');
+    }
+    if (!Array.isArray(entries)) {
+      throw new Error('web storage origin list unavailable');
+    }
+    const origins: Array<string> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry: webview.WebStorageOrigin | null | undefined = entries[i];
+      if (entry === null || entry === undefined || typeof entry.origin !== 'string') {
+        // An unreadable entry could be the account's origin: never skip it.
+        throw new Error('web storage origin entry unreadable');
+      }
+      origins.push(entry.origin);
+    }
+    return origins;
+  }
+
+  deleteStorageOrigin(origin: string): void {
+    try {
+      webview.WebStorage.deleteOrigin(origin);
+    } catch (err) {
+      // Propagate so the sweep reports an unclean wipe and the switch fails closed.
+      throw new Error('web storage origin delete failed');
+    }
+  }
+
   fetchAllCookies(incognito: boolean): Promise<Array<webview.WebHttpCookie>> {
     return webview.WebCookieManager.fetchAllCookies(incognito);
   }
@@ -553,17 +602,23 @@ export function buildStorageRestoreScript(snapshot: StorageSnapshot): string {
 
 /** Poll cadence for the page-context purge completion flag (P1-APP-1). */
 export const PURGE_POLL_INTERVAL_MS: number = 80;
-/** Hard cap for awaiting the purge; the switch continues on timeout. */
+/**
+ * Hard cap for awaiting the purge. P1-1: a timeout ABORTS the wipe (the
+ * switch is refused) instead of continuing with unconfirmed IndexedDB /
+ * CacheStorage state.
+ */
 export const PURGE_POLL_TIMEOUT_MS: number = 2500;
 /**
  * Page-context watchdog for the injected purge script. It deliberately
- * exceeds `PURGE_POLL_TIMEOUT_MS` (2500 ms): the sentinel must flip to
- * `'done'` on its own BEFORE the native poll gives up, otherwise the poll
- * would report a timeout on every switch and possibly remount while a slow
- * `deleteDatabase()` is still settling. The extra 1.5 s is margin for a
- * blocked IndexedDB delete.
+ * exceeds `PURGE_POLL_TIMEOUT_MS` (2500 ms): a watchdog-forced `'done'`
+ * (some store never settled) can then never certify a purge, because the
+ * native poll has already given up and failed closed.
  */
 export const PURGE_JS_WATCHDOG_MS: number = 4000;
+/** Cap for each single page-context IPC (origin probe, guarded purge start). */
+export const PURGE_SCRIPT_TIMEOUT_MS: number = 1500;
+/** Cap for listing web storage origins for the native backstop. */
+export const ORIGIN_STORAGE_LIST_TIMEOUT_MS: number = 2500;
 
 /** Default token source when the caller does not supply one. */
 function newPurgeToken(): string {
@@ -709,16 +764,56 @@ export function parsePurgeReport(raw: string): PurgeReport {
 }
 
 /**
- * True when the purge ran on a document whose storage the wipe is expected to
- * cover: a Muse origin, or an opaque/blank page (`about:blank` reports
- * `'null'`, a torn-down renderer reports `''`). A real third-party origin
- * means the account's IndexedDB/CacheStorage may NOT have been purged.
+ * P1-1: true only when a page-context purge can be credited for the
+ * document, i.e. its exact `location.origin` is a Muse HTTPS origin. A purge
+ * on `about:blank` / an opaque page (`'null'`), a torn-down renderer (`''`),
+ * the local error page or a third-party origin runs in a DIFFERENT storage
+ * partition and proves nothing about the account's IndexedDB/CacheStorage.
  */
 export function isPurgeOriginCovered(origin: string): boolean {
-  if (origin.length === 0 || origin === 'null' || origin === 'about:blank') {
-    return true;
+  if (typeof origin !== 'string' || origin.length === 0) {
+    return false;
   }
-  return isAllowedMuseHost(origin);
+  const host: string = extractStrictHttpsHostname(origin);
+  return host.length > 0 && origin === 'https://' + host && isAllowedMuseHost(origin);
+}
+
+/**
+ * True for network origins whose storage can hold account data. App-bundled
+ * local pages (`resource://`, `file://`) are skipped by the native backstop.
+ */
+export function isNetworkStorageOrigin(origin: string): boolean {
+  if (typeof origin !== 'string') {
+    return false;
+  }
+  const lower: string = origin.trim().toLowerCase();
+  return lower.startsWith('https://') || lower.startsWith('http://');
+}
+
+/**
+ * Pure helper: reads the document origin without calling page-overridable
+ * globals such as `String` (`location.origin` itself is unforgeable).
+ */
+export function buildPurgeOriginProbeScript(): string {
+  return '(function(){try{var o=window.location.origin;return typeof o==="string"?o:"";}'
+    + 'catch(e){return "";}})();';
+}
+
+/**
+ * Pure helper (Omni parity): re-checks the origin synchronously in the SAME
+ * task that starts the purge, so a navigation between the probe and the
+ * purge cannot make a purge on another origin look successful. Returns
+ * `"started"` only when the purge was dispatched on `origin`, otherwise
+ * `"wrong-origin"`.
+ */
+export function buildOriginGuardedPurgeScript(origin: string, token: string): string {
+  const safeOrigin: string = escapeJsStringLiteral(origin);
+  return '(function(){'
+    + 'try{if(window.location.origin!=="' + safeOrigin + '"){return "wrong-origin";}}'
+    + 'catch(e){return "wrong-origin";}'
+    + buildIndexedDbAndCachePurgeScript(token)
+    + 'return "started";'
+    + '})();';
 }
 
 /**
@@ -888,7 +983,16 @@ export class SessionIsolator implements ISessionIsolator {
    * `runJavaScript` does not await the returned Promise, the purge publishes
    * a completion sentinel that is polled here (80 ms cadence, 2.5 s cap) so
    * the remount that follows cannot abort deletes that are still pending
-   * (P1-APP-1). A timeout is logged and the native wipe continues.
+   * (P1-APP-1).
+   *
+   * P1-1 (fail closed, Omni parity): with `runJs`, the purge must start on a
+   * Muse origin (`"started"` from an in-page origin guard) and confirm
+   * `'done'` before the cap. about:blank, opaque, error and third-party
+   * pages, a missing controller, a throw, a hung IPC and a timeout all return
+   * `false` BEFORE any destructive native call, so the switch is refused and
+   * the outgoing jar stays intact. The page purge is then backed by a native
+   * per-origin `WebStorage.deleteOrigin` sweep; a listing or delete failure
+   * also returns `false`.
    *
    * `onBeforeWipe` is an optional Iter 44B hook: the production coordinator
    * uses it to persist the clean-jar marker as `clean:false` the instant the
@@ -925,29 +1029,19 @@ export class SessionIsolator implements ISessionIsolator {
         this.logger.warn(TAG, 'pre-wipe dirty callback failed');
       }
     }
+    // P1-1: IndexedDB / CacheStorage survive the cookie and WebStorage wipe,
+    // and persist on disk whether or not a WebView is mounted. An
+    // unconfirmed purge aborts here, before any destructive call, so the
+    // outgoing account keeps a usable jar and the caller refuses the switch.
+    // Without `runJs` (the cold-start incognito restore, before any page
+    // exists) the legacy wipe runs unchanged: the incognito host uses an
+    // off-the-record context that cannot read the normal profile's stores.
     if (runJs !== null && runJs !== undefined) {
-      const token: string = newPurgeToken();
-      try {
-        const report: string = await runJs(buildIndexedDbAndCachePurgeScript(token));
-        // P1-4: report WHICH origin the page-context purge ran on. The native
-        // cookie / WebStorage / cache wipe below runs UNCONDITIONALLY — a
-        // non-Muse origin means the page half may have missed the account's
-        // IndexedDB/CacheStorage, so it is logged loudly instead of being
-        // silently assumed clean. about:blank / opaque origins are expected
-        // when a valid account switch happens behind a closed gate.
-        const parsed: PurgeReport = parsePurgeReport(report);
-        if (!isPurgeOriginCovered(parsed.origin)) {
-          this.logger.warn(TAG, 'storage purge ran on a non-Muse origin ('
-            + this.describeOrigin(parsed.origin) + '); page-context caches='
-            + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
-        } else {
-          this.logger.info(TAG, 'storage purge report: origin=' + this.describeOrigin(parsed.origin)
-            + ' caches=' + parsed.caches.toString() + ' dbs=' + parsed.dbs.toString());
-        }
-        await this.awaitPurgeCompletion(runJs, token);
-      } catch (err) {
-        // A hostile/broken page must never block the cookie/WebStorage wipe.
-        this.logger.warn(TAG, 'storage purge failed: ' + JSON.stringify(err));
+      if (!await this.purgePageContextStorage(runJs)) {
+        return false;
+      }
+      if (!await this.purgeOriginStorage()) {
+        return false;
       }
     }
     try {
@@ -1002,18 +1096,82 @@ export class SessionIsolator implements ISessionIsolator {
   }
 
   /**
+   * P1-1: page-context IndexedDB / CacheStorage purge that is credited only
+   * when it provably started on a Muse origin and confirmed completion.
+   * Never throws; every unproven outcome returns `false`.
+   */
+  private async purgePageContextStorage(runJs: (script: string) => Promise<string>): Promise<boolean> {
+    const probe: string | null = await SessionIsolator.settleWithin<string>(
+      (): Promise<string> => runJs(buildPurgeOriginProbeScript()), PURGE_SCRIPT_TIMEOUT_MS);
+    const origin: string = probe === null ? '' : SessionIsolator.normalizePollResult(probe);
+    if (!isPurgeOriginCovered(origin)) {
+      this.logger.warn(TAG, 'storage purge rejected stage=origin reason='
+        + (probe === null ? 'unavailable' : 'uncovered') + ' origin=' + this.describeOrigin(origin));
+      return false;
+    }
+    const token: string = newPurgeToken();
+    const started: string | null = await SessionIsolator.settleWithin<string>(
+      (): Promise<string> => runJs(buildOriginGuardedPurgeScript(origin, token)), PURGE_SCRIPT_TIMEOUT_MS);
+    if (started === null || SessionIsolator.normalizePollResult(started) !== 'started') {
+      this.logger.warn(TAG, 'storage purge rejected stage=start reason=not_started');
+      return false;
+    }
+    if (!await this.awaitPurgeCompletion(runJs, token)) {
+      this.logger.warn(TAG, 'storage purge rejected stage=completion reason=not_confirmed');
+      return false;
+    }
+    this.logger.info(TAG, 'storage purge confirmed origin=' + this.describeOrigin(origin));
+    return true;
+  }
+
+  /**
+   * P1-1 native backstop: deletes the storage of every network origin ArkWeb
+   * reports, independent of which document (if any) is mounted. A listing
+   * failure/timeout or any delete failure returns `false` (fail closed).
+   */
+  private async purgeOriginStorage(): Promise<boolean> {
+    const origins: Array<string> | null = await SessionIsolator.settleWithin<Array<string>>(
+      (): Promise<Array<string>> => this.ops.listStorageOrigins(), ORIGIN_STORAGE_LIST_TIMEOUT_MS);
+    if (origins === null || !Array.isArray(origins)) {
+      this.logger.warn(TAG, 'origin storage purge rejected stage=list reason=unavailable');
+      return false;
+    }
+    let deleted: number = 0;
+    let skipped: number = 0;
+    for (let i = 0; i < origins.length; i++) {
+      const origin: string = origins[i];
+      if (!isNetworkStorageOrigin(origin)) {
+        skipped++;
+        continue;
+      }
+      try {
+        this.ops.deleteStorageOrigin(origin);
+        deleted++;
+      } catch (err) {
+        this.logger.warn(TAG, 'origin storage purge rejected stage=delete origin='
+          + this.describeOrigin(origin));
+        return false;
+      }
+    }
+    this.logger.info(TAG, 'origin storage purge deleted=' + deleted.toString()
+      + ' skipped=' + skipped.toString());
+    return true;
+  }
+
+  /**
    * Polls the page-context purge completion sentinel until it flips to
-   * `'done'` or the timeout expires. Never throws and never blocks forever.
+   * `'done'` or the timeout expires. Never throws and never blocks past the
+   * deadline: each poll IPC is bounded by the remaining time.
    */
   private async awaitPurgeCompletion(runJs: (script: string) => Promise<string>,
     token: string): Promise<boolean> {
     const pollScript: string = buildPurgeCompletionPollScript(token);
     const deadlineMs: number = Date.now() + PURGE_POLL_TIMEOUT_MS;
     while (Date.now() < deadlineMs) {
-      let state: string = '';
-      try {
-        state = await runJs(pollScript);
-      } catch (err) {
+      const state: string | null = await SessionIsolator.settleWithin<string>(
+        (): Promise<string> => runJs(pollScript), Math.max(1, deadlineMs - Date.now()));
+      if (state === null) {
+        this.logger.warn(TAG, 'storage purge completion poll failed; aborting sanitize');
         return false;
       }
       const normalized: string = SessionIsolator.normalizePollResult(state);
@@ -1022,13 +1180,46 @@ export class SessionIsolator implements ISessionIsolator {
       }
       await SessionIsolator.sleep(PURGE_POLL_INTERVAL_MS);
     }
-    this.logger.warn(TAG, 'storage purge completion timed out; continuing');
+    this.logger.warn(TAG, 'storage purge completion timed out; aborting sanitize');
     return false;
+  }
+
+  /**
+   * Resolves with the task's value, or `null` when it throws, rejects or does
+   * not settle within `timeoutMs`. Never rejects.
+   */
+  private static settleWithin<T>(start: () => Promise<T>, timeoutMs: number): Promise<T | null> {
+    return new Promise<T | null>((resolve: (value: T | null) => void): void => {
+      let settled: boolean = false;
+      let timer: number = -1;
+      const finish = (value: T | null): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer >= 0) {
+          clearTimeout(timer);
+        }
+        resolve(value);
+      };
+      timer = setTimeout((): void => {
+        finish(null);
+      }, Math.max(0, timeoutMs));
+      try {
+        start().then((value: T): void => {
+          finish(value);
+        }, (): void => {
+          finish(null);
+        });
+      } catch (err) {
+        finish(null);
+      }
+    });
   }
 
   /** Strips the quotes runJavaScript may wrap around a string result. */
   private static normalizePollResult(raw: string): string {
-    if (raw === null || raw === undefined) {
+    if (raw === null || raw === undefined || typeof raw !== 'string') {
       return '';
     }
     let text: string = raw.trim();

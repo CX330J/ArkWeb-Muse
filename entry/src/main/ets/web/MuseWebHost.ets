@@ -204,6 +204,30 @@ const META_VIEWPORT: MetaViewportModifier = new MetaViewportModifier();
 const TAG: string = 'MuseWebHost';
 let continuityHostSequence: number = 0;
 
+/**
+ * P2-2: AppStorage flag MyAbilityStage publishes after
+ * `enableAdvancedSecurityMode({ disableNonProxyUDP, disableServiceWorker })`.
+ * It must equal MyAbilityStage's `ADVANCED_SECURITY_UDP_DISABLED_KEY` and the
+ * WebEgressGate copy (pinned by tools/test-cold-start-hardening.cjs). The
+ * stage module is not imported here because it would pull the AbilityStage
+ * and AppCoordinator modules into the web host's import graph.
+ */
+export const ARKWEB_HARDENING_READY_KEY: string = 'muse_advanced_security_udp_disabled';
+
+/**
+ * P2-2: fail closed. Only an explicit `true` proves the engine blocks
+ * non-proxy UDP (WebRTC STUN) and Service Workers. A missing value, `false`
+ * (the stage's enable call threw) or an AppStorage failure denies the cold
+ * first document, which then waits for the gate's normal verified route.
+ */
+export function isArkWebHardeningReady(): boolean {
+  try {
+    return AppStorage.get<boolean>(ARKWEB_HARDENING_READY_KEY) === true;
+  } catch (err) {
+    return false;
+  }
+}
+
 function isFingerprintSelfTestUrl(url: string): boolean {
   const normalized: string = url.trim().toLowerCase();
   return normalized.indexOf('fp_selftest.html') >= 0 &&
@@ -729,20 +753,37 @@ export struct MuseWebHost {
   private coldNavigationTicket: number = 0;
   private coldNavigationEnded: boolean = false;
   private coldNavigationPainted: boolean = false;
+  private coldHardeningDenialLogged: boolean = false;
   private releaseColdNavigation: (() => void) | null = null;
 
   private coldTransportAvailable(): boolean {
+    // P2-2: the speculative document is admitted only in a hardened engine.
     return this.coldNavigationTicket > 0 && coldNavigationWarmup.owns(this.coldNavigationTicket) && WebEgressGate.isColdNavigation() &&
-      this.canTouchController();
+      this.canTouchController() && isArkWebHardeningReady();
+  }
+
+  /** P2-2: cold-start readiness gate; logs a fixed marker once per host. */
+  private coldNavigationHardened(): boolean {
+    if (isArkWebHardeningReady()) { return true; }
+    if (!this.coldHardeningDenialLogged) {
+      this.coldHardeningDenialLogged = true;
+      appLogger.warn(TAG, 'cold navigation denied: ArkWeb security hardening unavailable');
+    }
+    return false;
   }
 
   private registerColdNavigation(): void {
     const host: ColdNavigationHost = {
-      available: (): boolean => this.canTouchController() && this.nativeForeground && !this.firstLoadDone &&
+      // P2-2: the readiness check runs FIRST. When it fails the broker reports
+      // unavailable, so ProxyManager never stages the cold route and the first
+      // document waits for WebEgressGate.open(), which applies the same check.
+      available: (): boolean => this.coldNavigationHardened() && this.canTouchController() &&
+        this.nativeForeground && !this.firstLoadDone &&
         !this.proxyGateReady && this.hasReservedNavigation?.() !== true &&
         this.isRetryableDocument(this.initialUrl),
       start: (ticket: number): boolean => {
-        if (!this.canTouchController() || this.firstLoadDone || !WebEgressGate.isColdNavigation()) { return false; }
+        if (!this.coldNavigationHardened() || !this.canTouchController() || this.firstLoadDone ||
+          !WebEgressGate.isColdNavigation()) { return false; }
         this.coldNavigationTicket = ticket;
         this.coldNavigationEnded = false;
         this.coldNavigationPainted = false;
