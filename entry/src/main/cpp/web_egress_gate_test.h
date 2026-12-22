@@ -10,6 +10,7 @@ void SetAllowPrivateDestinationsForTest(bool allow);
 // Native integration-test seam for the socket configuration shared by every
 // accepted client and dialed upstream socket.
 bool ConfigureGateSocketForTest(int fd);
+void ConfigureDirectUpstreamSocketForTest(int fd);
 bool WaitReadableForTest(int fd, int timeoutMs);
 bool DirectNetworkIdIsClearForTest();
 int ConnectForTest(const char *host, int port, int timeoutMs);

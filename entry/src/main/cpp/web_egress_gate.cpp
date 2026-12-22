@@ -51,12 +51,14 @@ constexpr int CONNECT_TIMEOUT_MS = 10000;
 constexpr int HANDOFF_WAIT_MS = MUSE_WEB_EGRESS_HANDOFF_WAIT_MS;
 constexpr int SEND_TIMEOUT_MS = 30000;
 constexpr int ACCEPT_BACKOFF_MS = 50;
+constexpr size_t RELAY_DRAIN_CHUNKS = 16;
 #ifndef MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS
 // Keep quiet streams alive while bounding black-holed tunnel resources.
 #define MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS 300000
 #endif
 constexpr int RELAY_IDLE_TIMEOUT_MS = MUSE_WEB_EGRESS_IDLE_TIMEOUT_MS;
 static_assert(RELAY_IDLE_TIMEOUT_MS > 0, "relay idle timeout must be positive");
+constexpr int CLIENT_DRAIN_TIMEOUT_MS = 1000;
 
 #ifndef MUSE_OHOS_NETWORK_BINDING
 std::atomic<int> testDefaultNetwork{1};
@@ -187,6 +189,30 @@ bool ConfigureSocket(int fd)
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay)) == 0 &&
         flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
         fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
+}
+
+void ConfigureDirectUpstreamSocket(int fd)
+{
+#ifdef SO_KEEPALIVE
+    const int keepAlive = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+#endif
+#ifdef TCP_KEEPIDLE
+    const int keepIdle = 30;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepIdle, sizeof(keepIdle));
+#endif
+#ifdef TCP_KEEPINTVL
+    const int keepInterval = 10;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepInterval, sizeof(keepInterval));
+#endif
+#ifdef TCP_KEEPCNT
+    const int keepCount = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    const int userTimeout = 30000;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeout, sizeof(userTimeout));
+#endif
 }
 
 void CloseSocket(int fd)
@@ -429,6 +455,9 @@ int DialAddresses(const addrinfo *addresses, const Route &route, int64_t operati
             if (!ConfigureSocket(fd)) {
                 close(fd);
                 continue;
+            }
+            if (route.upstreamPort == 0) {
+                ConfigureDirectUpstreamSocket(fd);
             }
 #ifdef MUSE_OHOS_NETWORK_BINDING
             if (route.upstreamPort == 0) {
@@ -1060,10 +1089,8 @@ void Relay(int client, int upstream, const Route &route)
     int64_t idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
     while ((pending[0].fd >= 0 || pending[1].fd >= 0) && Current(route)) {
         const int64_t remaining = idleDeadline - NowMs();
-        if (remaining <= 0) {
-            return;
-        }
-        const int timeout = static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
+        const int timeout = remaining <= 0 ? 0 :
+            static_cast<int>(remaining < INT_MAX ? remaining : INT_MAX);
         const int count = poll(pending, 2, timeout);
         if (count < 0) {
             if (errno == EINTR) {
@@ -1076,6 +1103,9 @@ void Relay(int client, int upstream, const Route &route)
         if (count == 0) {
             return;
         }
+        if (!AllowOutbound(route, true)) {
+            return;
+        }
         for (size_t i = 0; i < 2 && count > 0; i++) {
             const short events = pending[i].revents;
             if ((events & (POLLERR | POLLNVAL)) != 0) {
@@ -1084,33 +1114,75 @@ void Relay(int client, int upstream, const Route &route)
             if ((events & (POLLIN | POLLHUP)) == 0) {
                 continue;
             }
-            // POLLHUP may accompany more than one buffer of queued data.
-            const ssize_t bytes = recv(pending[i].fd, buffer, sizeof(buffer), 0);
-            const bool wouldBlock = bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-            if ((bytes < 0 && errno == EINTR) || (wouldBlock && !(events & POLLHUP))) {
-                continue;
-            }
-            const int peer = sockets[1 - i];
-            if (bytes == 0 || (wouldBlock && (events & POLLHUP))) {
-                // A negative fd suppresses even a sticky HUP. Keep the original
-                // socket available as the destination of the reverse stream.
-                pending[i].fd = -1;
-                Gate &gate = State();
-                std::unique_lock<std::mutex> lock(gate.mutex);
-                if (!AwaitRoute(gate, lock, route) || !ShutdownWrite(peer)) {
+            for (size_t chunk = 0; chunk < RELAY_DRAIN_CHUNKS; chunk++) {
+                const ssize_t bytes = recv(pending[i].fd, buffer, sizeof(buffer), 0);
+                if (bytes < 0 && errno == EINTR) {
+                    continue;
+                }
+                const bool wouldBlock = bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+                if (wouldBlock) {
+                    if ((events & POLLHUP) != 0) {
+                        pending[i].fd = -1;
+                        const int peer = sockets[1 - i];
+                        Gate &gate = State();
+                        std::unique_lock<std::mutex> lock(gate.mutex);
+                        if (!AwaitRoute(gate, lock, route) || !ShutdownWrite(peer)) {
+                            return;
+                        }
+                    }
+                    break;
+                }
+                if (bytes == 0) {
+                    pending[i].fd = -1;
+                    const int peer = sockets[1 - i];
+                    Gate &gate = State();
+                    std::unique_lock<std::mutex> lock(gate.mutex);
+                    if (!AwaitRoute(gate, lock, route) || !ShutdownWrite(peer)) {
+                        return;
+                    }
+                    break;
+                }
+                const int peer = sockets[1 - i];
+                if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes), route, i == 0)) {
                     return;
                 }
+                idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
+                if (i == 1 && !observedReply) {
+                    observedReply = true;
+                    TraceIo(route, IoStage::RECEIVED, 0);
+                }
+            }
+        }
+    }
+}
+
+void DrainClientInput(int client)
+{
+    char buffer[16384];
+    const int64_t deadline = NowMs() + CLIENT_DRAIN_TIMEOUT_MS;
+    while (NowMs() < deadline) {
+        pollfd pending{client, POLLIN, 0};
+        const int timeout = static_cast<int>(std::min<int64_t>(
+            deadline - NowMs(), IO_SLICE_MS));
+        const int count = poll(&pending, 1, timeout);
+        if (count < 0) {
+            if (errno == EINTR) {
                 continue;
             }
-            if (bytes < 0 || !SendAll(peer, buffer, static_cast<size_t>(bytes),
-                route, i == 0, INT64_MAX, true)) {
-                return;
-            }
-            idleDeadline = NowMs() + RELAY_IDLE_TIMEOUT_MS;
-            if (i == 1 && !observedReply) {
-                observedReply = true;
-                TraceIo(route, IoStage::RECEIVED, 0);
-            }
+            return;
+        }
+        if (count == 0 || (pending.revents & (POLLERR | POLLNVAL)) != 0) {
+            return;
+        }
+        if ((pending.revents & (POLLIN | POLLHUP)) == 0) {
+            return;
+        }
+        const ssize_t bytes = recv(client, buffer, sizeof(buffer), 0);
+        if (bytes > 0) {
+            continue;
+        }
+        if (bytes == 0 || errno != EINTR) {
+            return;
         }
     }
 }
@@ -1145,7 +1217,9 @@ void Serve(int client, Route route)
             SendAll(client, response.data(), response.size(), route, false, operationDeadline, true);
         } else if (validRequest && route.upstreamPort > 0) {
             upstream = Connect("127.0.0.1", route.upstreamPort, route, operationDeadline);
-            forward = request;
+            if (tunnel) {
+                forward = request;
+            }
         } else if (validRequest) {
             upstream = Connect(host, port, route, operationDeadline);
             if (upstream >= 0 && tunnel) {
@@ -1163,6 +1237,8 @@ void Serve(int client, Route route)
         if (upstream >= 0 && SendAll(upstream, forward.data(), forward.size(), route,
             true, operationDeadline, true)) {
             Relay(client, upstream, route);
+            ShutdownWrite(client);
+            DrainClientInput(client);
         }
     }
     CloseSocket(upstream);
@@ -1365,6 +1441,11 @@ void *PauseWatchdog(void *)
 bool testing::ConfigureGateSocketForTest(int fd)
 {
     return ConfigureSocket(fd);
+}
+
+void testing::ConfigureDirectUpstreamSocketForTest(int fd)
+{
+    ConfigureDirectUpstreamSocket(fd);
 }
 
 bool testing::WaitReadableForTest(int fd, int timeoutMs)
