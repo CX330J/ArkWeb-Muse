@@ -12,8 +12,24 @@ const prefs = new Map();
 const requests = [];
 let failReceipt = false, nextId = 1, localAllowed = true, failClaim = false, leaseRemainingSeconds = 15,
   sourceEnabled = true, sdkToken = 'T'.repeat(108), installationWriteGate = null,
-  failDecrypt = false, notificationGate = null, notificationGateReached = null;
+  failDecrypt = false, notificationGate = null, notificationGateReached = null,
+  unbindGate = null, unbindGateReached = null, systemBindingGate = null, systemBindingGateReached = null;
 const receiptStatuses = new Map();
+const claimIdentities = [];
+let holdPresenceRelease = null;
+const unbinds = [];
+const serverPresence = new Map();
+function applyPresence(credential, body) {
+  const row = serverPresence.get(credential);
+  if (body.ttlSeconds === 0) {
+    if (row && row.leaseId === body.leaseId) { serverPresence.delete(credential); }
+    return;
+  }
+  if (body.ttlSeconds > 0 && (!row || row.leaseId === body.leaseId || row.expiresAt <= Date.now())) {
+    serverPresence.set(credential, { leaseId: body.leaseId,
+      expiresAt: Date.now() + body.ttlSeconds * 1000 });
+  }
+}
 const bindingId = 'b'.repeat(32), credential = 'c'.repeat(43);
 const logger = { warn() {} };
 const originalLoad = Module._load;
@@ -31,7 +47,16 @@ Module._load = function (name, parent, main) {
   if (name === '@kit.ArkTS') return { util: { generateRandomUUID: () => (nextId++).toString(16).padStart(32, '0'),
     TextDecoder: { create: () => ({ decodeToString: bytes => Buffer.from(bytes).toString() }) } } };
   if (name === '@kit.PushKit') return { pushCommon: { AppProfileType: { PROFILE_TYPE_APPLICATION_ACCOUNT: 1 } },
-    pushService: { getToken: async () => sdkToken, bindAppProfileId: async () => {}, unbindAppProfileId: async () => {} } };
+    pushService: { getToken: async () => sdkToken, bindAppProfileId: async () => {},
+      unbindAppProfileId: async pushProfileId => {
+        unbinds.push(pushProfileId);
+        if (unbindGate !== null) {
+          const gate = unbindGate;
+          unbindGate = null;
+          unbindGateReached?.();
+          await gate;
+        }
+      } } };
   if (name === '@kit.NotificationKit') return { notificationManager: { isNotificationEnabled: async () => {
     if (notificationGate !== null) {
       const gate = notificationGate;
@@ -48,18 +73,33 @@ Module._load = function (name, parent, main) {
       requests.push({ url, method: options.method, body, authorization: options.header.Authorization,
         usingProxy: options.usingProxy, usingCache: options.usingCache,
         reuseConnections: options.reuseConnections });
+      if (url.endsWith('/presence') && body.ttlSeconds === 0 && holdPresenceRelease !== null &&
+        options.header.Authorization === 'Bearer ' + holdPresenceRelease.credential) {
+        const held = holdPresenceRelease;
+        holdPresenceRelease = null;
+        held.reached?.();
+        await held.gate;
+        if (held.reject) {
+          held.finished?.();
+          throw new Error('fixture release offline');
+        }
+        held.finished?.();
+      }
       if (failReceipt && body.handled) { failReceipt = false; throw new Error('fixture offline'); }
       if (body.handled && receiptStatuses.has(body.handled.replyId)) {
         return { responseCode: receiptStatuses.get(body.handled.replyId), result: '{}' };
       }
       if (failClaim && url.endsWith('/local-claims')) { throw new Error('fixture claim offline'); }
       let data = {};
-      if (url.endsWith('/claim')) data = { credential, pushProfileId: bindingId };
+      if (url.endsWith('/claim')) data = claimIdentities.shift() || { credential, pushProfileId: bindingId };
       else if (options.method === 'PUT') data = { state: body.enabled ? 'active' : 'off', scope: 'account', replyEnabled: body.enabled };
       else if (options.method === 'GET') data = { state: 'active', scope: 'account', replyEnabled: sourceEnabled };
       else if (url.endsWith('/local-claims')) data = { localAllowed, leaseExpiresAt: Math.floor(Date.now() / 1000) + leaseRemainingSeconds,
         leaseRemainingSeconds };
       else if (url.includes('/push-links/')) data = { url: 'https://muse.ai/chat/s1', sessionId: 's1', state: 'active', scope: 'account', replyEnabled: true };
+      if (url.endsWith('/presence') && options.method === 'POST') {
+        applyPresence(options.header.Authorization, body);
+      }
       return { responseCode: 200, result: JSON.stringify(data) };
     } }) } };
   if (name === '../CoreServices') return { CoreServices: { logger, prefs: {
@@ -69,6 +109,12 @@ Module._load = function (name, parent, main) {
       if (key === 'cloud_push_installation' && installationWriteGate !== null) {
         const gate = installationWriteGate;
         installationWriteGate = null;
+        await gate;
+      }
+      if (key === 'cloud_push_system_binding' && value === '' && systemBindingGate !== null) {
+        const gate = systemBindingGate;
+        systemBindingGate = null;
+        systemBindingGateReached?.();
         await gate;
       }
       prefs.set(key, value);
@@ -98,6 +144,19 @@ async function waitFor(predicate, label) {
     await new Promise(resolve => setImmediate(resolve));
   }
   assert.ok(predicate(), label);
+}
+async function within(promise, milliseconds, label) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(label + ' timed out')), milliseconds);
+      })
+    ]);
+  } finally {
+    if (timer !== null) { clearTimeout(timer); }
+  }
 }
 (async () => {
   await test('receipts preserve real ids and reject tags, delta previews and non-chat events', () => {
@@ -353,6 +412,228 @@ async function waitFor(predicate, label) {
     assert.equal(prefs.get('cloud_push_system_binding'), '');
     assert.equal(service.receipts.length, 0);
     receiptStatuses.delete('revoked-binding');
+  });
+  await test('parkProfile returns without awaiting a hung presence release and unbinds locally', async () => {
+    prefs.delete('cloud_push_system_binding');
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push({ credential: 'd'.repeat(43), pushProfileId: 'd'.repeat(32) });
+    await isolated.enable({}, 'wave4-park', 'k'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-park', true);
+    assert.equal(isolated.presenceProfile, 'wave4-park');
+    assert.ok(serverPresence.has('Bearer ' + 'd'.repeat(43)), 'park test starts with an active server lease');
+    const gate = deferred(), reached = deferred(), finished = deferred();
+    let releaseFinished = false;
+    holdPresenceRelease = { credential: 'd'.repeat(43), gate: gate.promise,
+      reached: reached.resolve, finished: () => { releaseFinished = true; finished.resolve(); } };
+    const unbindBlock = deferred(), unbindReached = deferred();
+    unbindGate = unbindBlock.promise;
+    unbindGateReached = unbindReached.resolve;
+    const bindingBlock = deferred(), bindingReached = deferred();
+    const unbindsBefore = unbinds.length;
+    let parkResolved = false;
+    const parking = isolated.parkProfile('wave4-park');
+    parking.then(() => { parkResolved = true; }, () => {});
+    await within(unbindReached.promise, 500, 'local PushKit unbind');
+    assert.equal(isolated.presenceProfile, '', 'presence ownership clears before local awaits');
+    assert.equal(isolated.receiverReady, false, 'receiver readiness clears before local awaits');
+    assert.equal(parkResolved, false, 'parkProfile must await local PushKit unbind');
+    assert.equal(unbinds.length, unbindsBefore + 1);
+    assert.equal(unbinds.at(-1), 'd'.repeat(32));
+    systemBindingGate = bindingBlock.promise;
+    systemBindingGateReached = bindingReached.resolve;
+    unbindBlock.resolve();
+    await within(bindingReached.promise, 500, 'durable system binding clear');
+    assert.equal(parkResolved, false, 'parkProfile must await the durable pref clear');
+    assert.equal(prefs.get('cloud_push_system_binding'), 'wave4-park');
+    bindingBlock.resolve();
+    await within(parking, 500, 'parkProfile');
+    assert.equal(parkResolved, true);
+    assert.equal(isolated.installedProfile, '');
+    assert.equal(prefs.get('cloud_push_system_binding'), '');
+    await within(reached.promise, 500, 'background release start');
+    assert.equal(releaseFinished, false, 'release remains paused while parkProfile has returned');
+    gate.resolve();
+    await within(finished.promise, 500, 'background release completion');
+    const release = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'd'.repeat(43) && item.body.ttlSeconds === 0).at(-1);
+    assert.ok(release, 'release used the captured binding credential');
+    assert.ok(release.url.endsWith('/v1/push-bindings/' + prefs.get('cloud_push_installation') + '/presence'),
+      'release used the captured installation id');
+    assert.equal(serverPresence.has('Bearer ' + 'd'.repeat(43)), false,
+      'parked profile leaves no server presence lease behind');
+  });
+  await test('a delayed release from profile A cannot clobber profile B active presence', async () => {
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push(
+      { credential: 'e'.repeat(43), pushProfileId: 'e'.repeat(32) },
+      { credential: 'f'.repeat(43), pushProfileId: 'f'.repeat(32) });
+    await isolated.enable({}, 'wave4-race-b', 'b'.repeat(32), false);
+    await isolated.enable({}, 'wave4-race-a', 'a'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-race-a', true);
+    assert.equal(isolated.presenceProfile, 'wave4-race-a');
+    const gate = deferred(), reached = deferred(), finished = deferred();
+    holdPresenceRelease = { credential: 'f'.repeat(43), gate: gate.promise,
+      reached: reached.resolve, finished: finished.resolve };
+    const unbindsBefore = unbinds.length;
+    await within(isolated.parkProfile('wave4-race-a'), 500, 'parkProfile while switching A to B');
+    assert.equal(unbinds.length, unbindsBefore + 1);
+    await within(reached.promise, 500, 'delayed A release start');
+    await isolated.restoreProfile('wave4-race-b');
+    await isolated.setLocalReceiver('wave4-race-b', true);
+    assert.equal(isolated.presenceProfile, 'wave4-race-b');
+    assert.equal(isolated.receiverReady, true);
+    const bLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'e'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    assert.equal(serverPresence.get('Bearer ' + 'e'.repeat(43))?.leaseId, bLease);
+    gate.resolve();
+    await within(finished.promise, 500, 'delayed A release completion');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(isolated.presenceProfile, 'wave4-race-b',
+      'late A release must not clear B presence ownership');
+    assert.equal(isolated.receiverReady, true);
+    assert.equal(serverPresence.get('Bearer ' + 'e'.repeat(43))?.leaseId, bLease,
+      'late A release must not touch B server presence');
+    const beforeAck = requests.length;
+    await isolated.acknowledgeReply('wave4-race-b', { conversationId: 's1', replyId: 'race-b' });
+    const ack = requests.slice(beforeAck).find(item => item.url.endsWith('/presence') &&
+      item.body.handled?.replyId === 'race-b');
+    assert.ok(ack, 'B acknowledged its local reply');
+    assert.equal(ack.body.ttlSeconds, 90, 'B still advertises an active local receiver');
+    assert.equal(ack.body.leaseId, bLease);
+    assert.equal(ack.authorization, 'Bearer ' + 'e'.repeat(43));
+    assert.equal(serverPresence.get('Bearer ' + 'e'.repeat(43))?.leaseId, bLease);
+    const releaseA = requests.find(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'f'.repeat(43) && item.body.ttlSeconds === 0);
+    assert.ok(releaseA, 'A released its captured lease in the background');
+  });
+  await test('rapid A -> B -> A switching keeps the returning profile presence active', async () => {
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push(
+      { credential: 'g'.repeat(43), pushProfileId: '9'.repeat(32) },
+      { credential: 'h'.repeat(43), pushProfileId: '8'.repeat(32) });
+    await isolated.enable({}, 'wave4-round-b', 'm'.repeat(32), false);
+    await isolated.enable({}, 'wave4-round-a', 'n'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-round-a', true);
+    const firstLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'h'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    assert.equal(serverPresence.get('Bearer ' + 'h'.repeat(43))?.leaseId, firstLease);
+    const gate = deferred(), reached = deferred(), finished = deferred();
+    holdPresenceRelease = { credential: 'h'.repeat(43), gate: gate.promise,
+      reached: reached.resolve, finished: finished.resolve };
+    await within(isolated.parkProfile('wave4-round-a'), 500, 'first A park');
+    await within(reached.promise, 500, 'delayed first A release start');
+    await isolated.restoreProfile('wave4-round-b');
+    await isolated.setLocalReceiver('wave4-round-b', true);
+    assert.equal(isolated.presenceProfile, 'wave4-round-b');
+    await isolated.parkProfile('wave4-round-b');
+    await isolated.restoreProfile('wave4-round-a');
+    await isolated.setLocalReceiver('wave4-round-a', true);
+    assert.equal(isolated.presenceProfile, 'wave4-round-a');
+    const returningLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'h'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    assert.notEqual(returningLease, firstLease, 'returning activation uses a fresh presence generation');
+    gate.resolve();
+    await within(finished.promise, 500, 'delayed first A release completion');
+    await waitFor(() => serverPresence.get('Bearer ' + 'h'.repeat(43))?.leaseId === returningLease,
+      'returning A presence reasserted after the delayed release');
+    assert.equal(isolated.presenceProfile, 'wave4-round-a',
+      'late first A release must not clear the returning A presence');
+    assert.equal(isolated.receiverReady, true);
+    const beforeAck = requests.length;
+    await isolated.acknowledgeReply('wave4-round-a', { conversationId: 's1', replyId: 'round-a' });
+    const ack = requests.slice(beforeAck).find(item => item.body.handled?.replyId === 'round-a');
+    assert.ok(ack, 'returning A acknowledged its local reply');
+    assert.equal(ack.body.ttlSeconds, 90);
+    assert.equal(ack.body.leaseId, returningLease);
+    assert.equal(serverPresence.get('Bearer ' + 'h'.repeat(43))?.leaseId, returningLease);
+  });
+  await test('a stale release arriving after a returning activation keeps the new lease', async () => {
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push({ credential: 'j'.repeat(43), pushProfileId: '7'.repeat(32) });
+    await isolated.enable({}, 'wave4-stale-a', 'q'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-stale-a', true);
+    const firstLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'j'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    assert.equal(serverPresence.get('Bearer ' + 'j'.repeat(43))?.leaseId, firstLease);
+    const gate = deferred(), reached = deferred(), finished = deferred();
+    holdPresenceRelease = { credential: 'j'.repeat(43), gate: gate.promise,
+      reached: reached.resolve, finished: finished.resolve };
+    await within(isolated.parkProfile('wave4-stale-a'), 500, 'stale A park');
+    await within(reached.promise, 500, 'delayed stale A release start');
+    // The previous generation expired while its release was still in transit.
+    serverPresence.delete('Bearer ' + 'j'.repeat(43));
+    await isolated.restoreProfile('wave4-stale-a');
+    await isolated.setLocalReceiver('wave4-stale-a', true);
+    const secondLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'j'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    assert.notEqual(secondLease, firstLease);
+    assert.equal(serverPresence.get('Bearer ' + 'j'.repeat(43))?.leaseId, secondLease);
+    gate.resolve();
+    await within(finished.promise, 500, 'delayed stale A release completion');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(serverPresence.get('Bearer ' + 'j'.repeat(43))?.leaseId, secondLease,
+      'stale release must not delete the newer generation lease');
+    assert.equal(isolated.presenceProfile, 'wave4-stale-a');
+    assert.equal(isolated.receiverReady, true);
+    const beforeAck = requests.length;
+    await isolated.acknowledgeReply('wave4-stale-a', { conversationId: 's1', replyId: 'stale-a' });
+    const ack = requests.slice(beforeAck).find(item => item.body.handled?.replyId === 'stale-a');
+    assert.ok(ack);
+    assert.equal(ack.body.leaseId, secondLease);
+    assert.equal(serverPresence.get('Bearer ' + 'j'.repeat(43))?.leaseId, secondLease);
+  });
+  await test('a failed background release stays contained and still reasserts the active receiver', async () => {
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push({ credential: 'l'.repeat(43), pushProfileId: '5'.repeat(32) });
+    await isolated.enable({}, 'wave4-offline', 's'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-offline', true);
+    const gate = deferred(), reached = deferred(), finished = deferred();
+    holdPresenceRelease = { credential: 'l'.repeat(43), gate: gate.promise,
+      reached: reached.resolve, finished: finished.resolve, reject: true };
+    await within(isolated.parkProfile('wave4-offline'), 500, 'offline park');
+    await within(reached.promise, 500, 'delayed offline release start');
+    await isolated.restoreProfile('wave4-offline');
+    await isolated.setLocalReceiver('wave4-offline', true);
+    const returningLease = requests.filter(item => item.url.endsWith('/presence') &&
+      item.authorization === 'Bearer ' + 'l'.repeat(43) && item.body.ttlSeconds === 90).at(-1).body.leaseId;
+    serverPresence.delete('Bearer ' + 'l'.repeat(43));
+    gate.resolve();
+    await within(finished.promise, 500, 'failed offline release completion');
+    await waitFor(() => serverPresence.get('Bearer ' + 'l'.repeat(43))?.leaseId === returningLease,
+      'active receiver reasserted after failed background release');
+    assert.equal(isolated.presenceProfile, 'wave4-offline');
+    assert.equal(isolated.receiverReady, true);
+  });
+  await test('a transient binding read failure keeps presence ownership for retry', async () => {
+    const isolated = new CloudPushService();
+    isolated.configure({ resourceManager: { getRawFileContentSync: () =>
+      Buffer.from(JSON.stringify({ endpoint: 'https://push.example.test' })) } });
+    claimIdentities.push({ credential: 'k'.repeat(43), pushProfileId: '6'.repeat(32) });
+    await isolated.enable({}, 'wave4-vault', 'r'.repeat(32), false);
+    await isolated.setLocalReceiver('wave4-vault', true);
+    assert.ok(serverPresence.has('Bearer ' + 'k'.repeat(43)));
+    failDecrypt = true;
+    try {
+      await assert.rejects(isolated.setLocalReceiver('wave4-vault', false));
+    } finally {
+      failDecrypt = false;
+    }
+    assert.equal(isolated.presenceProfile, 'wave4-vault');
+    assert.equal(isolated.receiverReady, false);
+    assert.ok(serverPresence.has('Bearer ' + 'k'.repeat(43)));
+    await isolated.setLocalReceiver('wave4-vault', false);
+    assert.equal(isolated.presenceProfile, '');
+    assert.equal(serverPresence.has('Bearer ' + 'k'.repeat(43)), false);
   });
   console.log('Passed ' + count + ' cloud presence checks.');
 })().catch(error => { console.error(error); process.exitCode = 1; });

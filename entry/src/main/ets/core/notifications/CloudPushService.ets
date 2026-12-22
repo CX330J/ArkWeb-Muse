@@ -43,6 +43,7 @@ const NOTIFY_CODE_PATTERN: RegExp = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const ENDPOINT_PATTERN: RegExp = /^https:\/\/[a-z0-9][a-z0-9.-]+\.[a-z0-9]+(?::[0-9]{1,5})?(?:\/[A-Za-z0-9_-]+)*$/;
 const MAX_PENDING_RECEIPTS: number = 64;
 const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
+const PRESENCE_RELEASE_WAIT_MS: number = 250;
 const NOTIFY_STATUS_CACHE_MS: number = 5000;
 const NOTIFY_FORCE_SYNC_WINDOW_MS: number = 60000;
 const NOTIFY_FULL_SYNC_WINDOW_MS: number = 21600000;
@@ -206,6 +207,8 @@ export class CloudPushService {
   private installationIdFlight: Promise<string> | null = null;
   private notifyInstallationIdFlight: Promise<string> | null = null;
   private presenceProfile: string = '';
+  private presenceLeaseId: string = '';
+  private readonly pendingPresenceReleases: Map<string, Promise<void>> = new Map<string, Promise<void>>();
   private readonly processLeaseId: string = util.generateRandomUUID(true).replace(/-/g, '');
   private receiverReady: boolean = false;
   private notifyPresenceState: NotifyPresenceState | null = null;
@@ -747,6 +750,22 @@ export class CloudPushService {
   /** A renewable lease delays cloud delivery while the actual web receiver responds. */
   async setLocalReceiver(profileId: string, ready: boolean): Promise<void> {
     if (!this.isConfigured()) { return; }
+    if (ready) {
+      const pending: Promise<void> | undefined = this.pendingPresenceReleases.get(profileId);
+      if (pending !== undefined) {
+        let timerId: number = -1;
+        try {
+          await Promise.race([
+            pending,
+            new Promise<void>((resolve): void => {
+              timerId = setTimeout((): void => { resolve(); }, PRESENCE_RELEASE_WAIT_MS);
+            })
+          ]);
+        } finally {
+          if (timerId !== -1) { clearTimeout(timerId); }
+        }
+      }
+    }
     await this.serialize(async (): Promise<void> => {
       this.receiverReady = ready;
       if (this.presenceProfile.length > 0 && (!ready || this.presenceProfile !== profileId)) {
@@ -755,10 +774,13 @@ export class CloudPushService {
       if (ready && profileId.length > 0 && this.installedProfile === profileId) {
         const binding: CloudPushStoredBinding | null = await this.read(profileId);
         if (binding !== null && binding.replyEnabled && binding.state === 'active') {
-          if (this.presenceProfile !== profileId) {
+          if (this.presenceProfile !== profileId || this.presenceLeaseId.length === 0) {
             this.presenceProfile = profileId;
+            // Every activation gets a fresh generation so a delayed release
+            // from an earlier activation can never delete this lease.
+            this.presenceLeaseId = util.generateRandomUUID(true).replace(/-/g, '');
           }
-          const update: PushPresenceUpdate = { leaseId: this.processLeaseId,
+          const update: PushPresenceUpdate = { leaseId: this.presenceLeaseId,
             ttlSeconds: PUSH_PRESENCE_TTL_SECONDS };
           await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
             http.RequestMethod.POST, binding.credential, JSON.stringify(update));
@@ -771,16 +793,82 @@ export class CloudPushService {
   private async releasePresence(): Promise<void> {
     const profileId: string = this.presenceProfile;
     if (profileId.length === 0) { return; }
+    const leaseId: string = this.presenceLeaseId.length > 0 ? this.presenceLeaseId : this.processLeaseId;
+    // Read first so a transient vault failure keeps ownership for a retry.
     const binding: CloudPushStoredBinding | null = await this.read(profileId);
-    try {
-      if (binding !== null) {
-        const update: PushPresenceUpdate = { leaseId: this.processLeaseId, ttlSeconds: 0 };
-        await this.request('/v1/push-bindings/' + await this.installationId() + '/presence',
-          http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+    if (binding === null) {
+      if (this.presenceProfile === profileId) {
+        this.presenceProfile = '';
+        this.presenceLeaseId = '';
       }
+      return;
+    }
+    try {
+      await this.releasePresenceLease(binding.credential, await this.installationId(), leaseId);
     } finally {
-      // A failed best-effort release must not retain ownership of a switched account.
-      this.presenceProfile = '';
+      if (this.presenceProfile === profileId) {
+        this.presenceProfile = '';
+        this.presenceLeaseId = '';
+      }
+    }
+  }
+
+  private async releasePresenceLease(credential: string, installationId: string,
+    leaseId: string): Promise<void> {
+    const update: PushPresenceUpdate = { leaseId, ttlSeconds: 0 };
+    await this.request('/v1/push-bindings/' + installationId + '/presence',
+      http.RequestMethod.POST, credential, JSON.stringify(update));
+  }
+
+  /**
+   * Best-effort release from a captured snapshot. It must never touch local
+   * presence ownership: a delayed release from an older account cannot clobber
+   * a newer account's active receiver lease.
+   */
+  private releasePresenceInBackground(profileId: string, credential: string,
+    installationId: string, leaseId: string): void {
+    const release: Promise<void> = this.releasePresenceLease(credential, installationId, leaseId)
+      .catch((): void => {
+        // Unbinding still proceeds; the server lease expires even if release is offline.
+        CoreServices.logger.warn('CloudPush', 'local presence release deferred');
+      })
+      .then((): Promise<void> => this.reassertPresenceIfActive(profileId, installationId))
+      .catch((): void => {
+        CoreServices.logger.warn('CloudPush', 'local presence reassert deferred');
+      });
+    this.pendingPresenceReleases.set(profileId, release);
+    release.then((): void => {
+      if (this.pendingPresenceReleases.get(profileId) === release) {
+        this.pendingPresenceReleases.delete(profileId);
+      }
+    });
+  }
+
+  /**
+   * A returning activation may have been posted before the outgoing release
+   * reached the server. Once the release settles, renew the current generation
+   * if this profile is still the active local receiver.
+   */
+  private async reassertPresenceIfActive(profileId: string, installationId: string): Promise<void> {
+    if (!this.receiverReady || this.presenceProfile !== profileId || this.installedProfile !== profileId ||
+      this.presenceLeaseId.length === 0) {
+      return;
+    }
+    const leaseId: string = this.presenceLeaseId;
+    const binding: CloudPushStoredBinding | null = await this.read(profileId);
+    if (binding === null || !this.receiverReady || this.presenceProfile !== profileId ||
+      this.installedProfile !== profileId || this.presenceLeaseId !== leaseId) {
+      return;
+    }
+    const update: PushPresenceUpdate = { leaseId, ttlSeconds: PUSH_PRESENCE_TTL_SECONDS };
+    await this.request('/v1/push-bindings/' + installationId + '/presence',
+      http.RequestMethod.POST, binding.credential, JSON.stringify(update));
+    if (!this.receiverReady || this.presenceProfile !== profileId || this.presenceLeaseId !== leaseId) {
+      // State moved on while this renew was in flight; undo this generation.
+      await this.releasePresenceLease(binding.credential, installationId, leaseId)
+        .catch((): void => {
+          CoreServices.logger.warn('CloudPush', 'stale presence renew release deferred');
+        });
     }
   }
 
@@ -808,8 +896,10 @@ export class CloudPushService {
         continue;
       }
       const local: boolean = this.receiverReady && this.presenceProfile === item.profileId;
+      const leaseId: string = local && this.presenceLeaseId.length > 0
+        ? this.presenceLeaseId : this.processLeaseId;
       const update: PushPresenceUpdate = {
-        leaseId: this.processLeaseId,
+        leaseId,
         ttlSeconds: local ? PUSH_PRESENCE_TTL_SECONDS : 0, handled: item.handled
       };
       try {
@@ -1053,16 +1143,24 @@ export class CloudPushService {
     if (profileId.length === 0) {
       return;
     }
+    const releasingPresence: boolean = this.presenceProfile.length > 0;
+    const presenceLeaseId: string = this.presenceLeaseId.length > 0
+      ? this.presenceLeaseId : this.processLeaseId;
     this.receiverReady = false;
-    try {
-      await this.releasePresence();
-    } catch (err) {
-      // Unbinding still proceeds; the server lease expires even if release is offline.
-      CoreServices.logger.warn('CloudPush', 'local presence release deferred');
-    }
+    this.presenceProfile = '';
+    this.presenceLeaseId = '';
     const binding: CloudPushStoredBinding | null = await this.read(profileId);
     if (binding === null) {
       throw new Error('后台推送绑定异常，请重新打开应用');
+    }
+    if (releasingPresence) {
+      try {
+        const installationId: string = await this.installationId();
+        // Release from the captured binding credential, never from mutable presence state.
+        this.releasePresenceInBackground(profileId, binding.credential, installationId, presenceLeaseId);
+      } catch (err) {
+        CoreServices.logger.warn('CloudPush', 'local presence release deferred');
+      }
     }
     try {
       await pushService.unbindAppProfileId(binding.pushProfileId);
