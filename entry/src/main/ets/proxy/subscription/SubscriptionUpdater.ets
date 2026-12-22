@@ -26,6 +26,7 @@ const DEFAULT_INTERVAL_HOURS: number = 24;
 /** Persisted idle window between automatic due checks (8 hours). */
 export const SUBSCRIPTION_CHECK_IDLE_TTL_MS: number = 8 * 60 * 60 * 1000;
 const CHECK_THROTTLE_MS: number = SUBSCRIPTION_CHECK_IDLE_TTL_MS;
+const CHECK_RETRY_BACKOFF_MS: number = 10 * 60 * 1000;
 const LAST_CHECKED_AT_KEY: string = 'subscriptions.autoLastCheckedAt';
 
 export interface UpdateOutcome {
@@ -133,51 +134,59 @@ export class SubscriptionUpdater {
     if (isBusy()) {
       return null;
     }
-    await SubscriptionUpdater.recordLastCheck(now, prefs);
-    const activeId: string = subs.getActiveId();
-    let updatedAny: boolean = false;
-    let errorText: string = '';
-    for (let i = 0; i < due.length; i++) {
-      const sub: SubscriptionRecord = due[i];
-      const result = await subs.refreshSubscription(sub.id);
-      if (result.ok) {
-        updatedAny = true;
-        if (result.error !== undefined) {
-          // Fetch failed but the last-known-good cache was kept: surface it
-          // (redacted) without failing the round.
-          appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
+    let freshAny: boolean = false;
+    try {
+      const activeId: string = subs.getActiveId();
+      let updatedAny: boolean = false;
+      let errorText: string = '';
+      for (let i = 0; i < due.length; i++) {
+        const sub: SubscriptionRecord = due[i];
+        const result = await subs.refreshSubscription(sub.id);
+        if (result.ok) {
+          updatedAny = true;
+          if (result.error === undefined) {
+            freshAny = true;
+          }
+          if (result.error !== undefined) {
+            // Fetch failed but the last-known-good cache was kept: surface it
+            // (redacted) without failing the round.
+            appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));
+          }
+        } else {
+          errorText = result.error !== undefined ? result.error : 'subscription update failed';
+          appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
         }
-      } else {
-        errorText = result.error !== undefined ? result.error : 'subscription update failed';
-        appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + errorText));
       }
+      // EVERY saved airport feeds the live merged pool, so a successful update
+      // of ANY subscription (not just the active one) needs a kernel reload —
+      // but ONLY when the real candidate pool actually changed. An identical
+      // node list skips the reload entirely (zero disconnect).
+      if (updatedAny) {
+        const signatureAfter: string = signatureHook !== undefined ? signatureHook() : '';
+        const unchanged: boolean = signatureHook !== undefined && signatureBefore === signatureAfter;
+        if (unchanged) {
+          return {
+            updated: true,
+            subscriptionId: activeId,
+            error: errorText.length > 0 ? errorText : undefined
+          };
+        }
+        const reload: () => Promise<boolean> = hooks !== undefined && hooks.onPoolReload !== undefined
+          ? hooks.onPoolReload : onActiveUpdated;
+        const restarted: boolean = await reload();
+        if (!restarted) {
+          errorText = errorText.length > 0 ? errorText : 'kernel reload after update failed';
+        }
+      }
+      return {
+        updated: updatedAny,
+        subscriptionId: activeId,
+        error: errorText.length > 0 ? errorText : undefined
+      };
+    } finally {
+      const checkAt: number = freshAny ? now : now - CHECK_THROTTLE_MS + CHECK_RETRY_BACKOFF_MS;
+      await SubscriptionUpdater.recordLastCheck(checkAt, prefs);
     }
-    // EVERY saved airport feeds the live merged pool, so a successful update
-    // of ANY subscription (not just the active one) needs a kernel reload —
-    // but ONLY when the real candidate pool actually changed. An identical
-    // node list skips the reload entirely (zero disconnect).
-    if (updatedAny) {
-      const signatureAfter: string = signatureHook !== undefined ? signatureHook() : '';
-      const unchanged: boolean = signatureHook !== undefined && signatureBefore === signatureAfter;
-      if (unchanged) {
-        return {
-          updated: true,
-          subscriptionId: activeId,
-          error: errorText.length > 0 ? errorText : undefined
-        };
-      }
-      const reload: () => Promise<boolean> = hooks !== undefined && hooks.onPoolReload !== undefined
-        ? hooks.onPoolReload : onActiveUpdated;
-      const restarted: boolean = await reload();
-      if (!restarted) {
-        errorText = errorText.length > 0 ? errorText : 'kernel reload after update failed';
-      }
-    }
-    return {
-      updated: updatedAny,
-      subscriptionId: activeId,
-      error: errorText.length > 0 ? errorText : undefined
-    };
   }
 
   private static async recordLastCheck(now: number, prefs?: IPreferencesStore): Promise<void> {
