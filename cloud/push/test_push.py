@@ -359,6 +359,17 @@ class HuaweiPayloadTests(unittest.TestCase):
         without_token = client.notification_size("标题", borderline_body, "", token="x" * 108) - 108
         self.assertLessEqual(without_token, 4096)
         self.assertGreater(client.notification_size("标题", borderline_body, ""), 4096)
+        # A payload inside the real API limits (100-char title, 1000-char body)
+        # that the old empty-token check accepted but send-time rejected: the
+        # reserved-token check now blocks it before enqueue.
+        bug_title = "标" * 100
+        bug_body = "🙂" * 860
+        self.assertLessEqual(client.notification_size(bug_title, bug_body, "", token="x" * 108) - 108, 4096)
+        self.assertGreater(client.notification_size(bug_title, bug_body, "", token="x" * 108), 4096)
+        self.assertGreater(client.notification_size(bug_title, bug_body, ""), 4096)
+        # Exact 4096-byte boundary with the maximum 512-byte token.
+        self.assertEqual(client.notification_size("标题", "x" * 3316, "", token="x" * 512), 4096)
+        self.assertEqual(client.notification_size("标题", "x" * 3317, "", token="x" * 512), 4097)
         # The same payload fits with an actual 108-byte token, proving the old
         # empty-token size check let it pass enqueue but reserved sizing catches it.
         self.assertLessEqual(client.notification_size("标题", borderline_body, "", token="x" * 108), 4096)

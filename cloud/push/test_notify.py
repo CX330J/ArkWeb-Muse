@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from huawei import PushFailure
+from huawei import HuaweiPush, PushFailure
 from index import PushApi
 from notify_store import MAX_NOTIFY_ATTEMPTS, NOTIFY_LEASE_TIMEOUT
 from storage import PushStore
@@ -26,6 +26,11 @@ class FakeNotifyHuawei:
         self.calls.append((token, title, body, thread_id, options))
         if self.failure is not None:
             raise self.failure
+
+    def notification_size(self, title, body, thread_id, *, ttl=600, token=""):
+        push = object.__new__(HuaweiPush)
+        push.category = self.category
+        return push.notification_size(title, body, thread_id, ttl=ttl, token=token)
 
 
 class NotifyTests(unittest.TestCase):
@@ -595,6 +600,25 @@ class NotifyTests(unittest.TestCase):
             log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
         self.assertEqual(row["state"], "sent")
         self.assertEqual(log["result_code"], "sent")
+
+    def test_pre_enqueue_size_check_blocks_payload_over_send_limit(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        # Empty-token sizing would fit (4002 bytes), but the real 108-byte push
+        # token pushes the send-time payload to 4110 bytes.
+        status, error = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "标" * 100, "body": "🙂" * 860})
+        self.assertEqual(status, 400)
+        self.assertEqual(error["error"], "notification_too_large")
+        self.assertEqual(self.push.calls, [])
+        with self.api.store.transaction() as db:
+            outbox = db.execute(
+                "SELECT COUNT(*) AS count FROM notify_outbox WHERE installation_id = ?", (INSTALLATION,),
+            ).fetchone()
+            log = db.execute(
+                "SELECT COUNT(*) AS count FROM notify_log WHERE installation_id = ?", (INSTALLATION,),
+            ).fetchone()
+        self.assertEqual((outbox["count"], log["count"]), (0, 0))
 
     def test_unexpected_dispatch_exception_requeues_with_bounded_retries(self):
         key = self.claim(self.create_pairing())[1]["deviceKey"]
