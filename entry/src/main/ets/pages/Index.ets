@@ -591,7 +591,6 @@ struct Index {
           .bindSheet($$this.hubVisible, this.hubModalBuilder, {
               onWillDismiss: (action: DismissSheetAction): void => {
                 if (action.reason !== DismissReason.PRESS_BACK || !this.dismissCapsuleSettings()) {
-                  this.hubDismissPending = true;
                   action.dismiss();
                 }
               },

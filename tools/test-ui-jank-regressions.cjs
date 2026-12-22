@@ -11,12 +11,15 @@ const index = read('pages/Index.ets');
 assert.match(index, /private hubDismissPending: boolean = false;/);
 assert.match(index, /private hubSheetSize\(\): SheetSize \| undefined \{[\s\S]*?if \(!this\.hubVisible \|\| this\.hubDismissPending\) \{ return undefined; \}/);
 assert.match(index, /private beginHubDismiss\(\): void \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?this\.hubVisible = false;/);
-assert.match(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?this\.hubDismissPending = true;[\s\S]*?action\.dismiss\(\);/);
+const hubDismissOptions = index.slice(index.indexOf('.bindSheet($$this.hubVisible'), index.indexOf('.bindSheet($$this.fpVisible'));
+const hubWillDismiss = hubDismissOptions.match(/onWillDismiss: ([\s\S]*?)\n\s*},/);
+assert.ok(hubWillDismiss);
+assert.doesNotMatch(hubWillDismiss[1], /this\.hubDismissPending\s*=/);
 assert.match(index, /onWillSpringBackWhenDismiss: \(_action: SpringBackAction\): void => \{\}/);
 assert.match(index, /detents: \[SheetSize\.MEDIUM, SheetSize\.LARGE\],[\s\S]*?scrollSizeMode: ScrollSizeMode\.CONTINUOUS,/);
 assert.doesNotMatch(index, /onWillDismiss: \(action: DismissSheetAction\): void => \{[\s\S]*?action\.dismiss\(\);\s*this\.hubVisible = false;/);
 assert.match(index, /onDisappear: \(\): void => \{[\s\S]*?this\.hubDismissPending = false;[\s\S]*?this\.restingHubSize = SheetSize\.MEDIUM;/);
-console.log('PASS Sheet dismissal keeps detent stable until onDisappear cleanup');
+console.log('PASS interactive sheet dismissal does not pre-mutate detent state');
 
 const explorer = read('ui/proxy/NodeExplorerView.ets');
 const widgets = read('ui/proxy/ProxyUiWidgets.ets');
