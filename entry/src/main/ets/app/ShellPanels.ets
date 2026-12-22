@@ -728,6 +728,9 @@ export struct ContextMenuHost {
   };
   onSaved: (ok: boolean) => void = (ok: boolean): void => {
   };
+  /** The menu view finished an action and closed its native result. */
+  onDismiss: () => void = (): void => {
+  };
 
   build() {
     WebContextMenuView({
@@ -746,6 +749,9 @@ export struct ContextMenuHost {
       },
       onSaved: (ok: boolean): void => {
         this.onSaved(ok);
+      },
+      onDismiss: (): void => {
+        this.onDismiss();
       }
     })
   }
@@ -1034,6 +1040,18 @@ export struct MuseWebHostPanel {
     }
   }
 
+  /**
+   * P2-14: a menu action (拷贝, 打开, 保存图片…) finished. The menu view closes
+   * the native result itself, so only the shell state is cleared here: the
+   * popup hides and the page's overlay flag drops, and the next Back press
+   * goes to the page instead of a menu that already looks closed.
+   */
+  private onContextMenuActionDone(): void {
+    this.menuResult = null;
+    this.menuVisible = false;
+    this.onOverlayChange(false);
+  }
+
   private openDownloadDialog(): void {
     this.downloadDialog = new CustomDialogController({
       builder: DownloadConfirmDialog({
@@ -1146,6 +1164,9 @@ export struct MuseWebHostPanel {
       },
       onSaved: (ok: boolean): void => {
         this.toast(ok ? '图片已保存到相册' : '图片保存失败');
+      },
+      onDismiss: (): void => {
+        this.onContextMenuActionDone();
       }
     })
   }
