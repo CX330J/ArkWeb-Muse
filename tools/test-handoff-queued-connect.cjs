@@ -19,10 +19,14 @@ const output = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
 const compiled = {};
-new Function('require', 'exports', output)(name => {
+// c711263: proxy routes open only after MyAbilityStage enabled ArkWeb
+// advanced security; the flag is toggled below to prove the deny path.
+let advancedSecurity = true;
+const AppStorage = { get: key => key === 'muse_advanced_security_udp_disabled' ? advancedSecurity : undefined };
+new Function('require', 'exports', 'AppStorage', output)(name => {
   assert.ok(Object.hasOwn(stub, name), `unexpected dependency ${name}`);
   return stub[name];
-}, compiled);
+}, compiled, AppStorage);
 const gate = compiled.WebEgressGate;
 const events = [];
 let active = -1, queued = 0, forwarded = 0, dropped = 0, paused = false, deny = false;
@@ -77,7 +81,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     assert.equal(dropped - beforeDropped, expected.includes('block') ? 1 : 0);
   }
   console.log('PASS only an identical paused proxy route resumes; changed identity, missing identity and DIRECT hard-block');
-  for (const kind of ['invalid', 'empty', 'denied', 'stopped', 'direct']) {
+  for (const kind of ['invalid', 'empty', 'denied', 'unhardened', 'stopped', 'direct']) {
     gate.open(false, 0, 31);
     const before = forwarded;
     events.length = 0; gate.beginHandoff(); enqueue();
@@ -86,6 +90,10 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     if (kind === 'denied') {
       deny = true; assert.equal(gate.open(true, 17890, 0, 'valid'), false); deny = false;
     }
+    if (kind === 'unhardened') {
+      advancedSecurity = false; assert.equal(gate.open(true, 17890, 0, 'valid'), false); advancedSecurity = true;
+      assert.equal(events.includes('proxy'), false, 'an unhardened process never routes through the proxy');
+    }
     if (kind === 'stopped') gate.block();
     if (kind === 'direct') assert.equal(gate.open(false, 0, 33), true);
     assert.equal(queued, 0); assert.equal(forwarded, before);
@@ -93,7 +101,7 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     if (!['empty', 'direct'].includes(kind)) assert.equal(gate.isOpen(), false);
     gate.block();
   }
-  console.log('PASS invalid ports, missing identity, native rejection, hard stop and direct replacement discard the queue');
+  console.log('PASS invalid ports, missing identity, native rejection, missing hardening, hard stop and direct replacement discard the queue');
   gate.open(false, 0, 29);
   gate.beginHandoff(); enqueue(); gate.block();
   events.length = 0;

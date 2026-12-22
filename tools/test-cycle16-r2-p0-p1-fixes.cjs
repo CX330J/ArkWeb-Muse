@@ -49,9 +49,13 @@ test('override errors, throws, timeout and late callbacks keep ingress closed un
     callbacks.push(callback);
     if (failSync) throw Error('IPC failure');
   } };
+  // c711263: a proxy route opens only after MyAbilityStage has enabled the
+  // ArkWeb advanced-security backstops; this fixture models that process.
+  let advancedSecurity = true;
+  const AppStorage = { get: key => key === 'muse_advanced_security_udp_disabled' ? advancedSecurity : undefined };
   const { WebEgressGate: gate } = load('proxy/core/WebEgressGate', {
     '@kit.ArkWeb': { webview: { ProxyConfig, ProxyController } }, 'libmihomo.so': { default: native }
-  }, { setTimeout(fn) { timers.set(++seq, fn); return seq; }, clearTimeout(id) { timers.delete(id); } });
+  }, { AppStorage, setTimeout(fn) { timers.set(++seq, fn); return seq; }, clearTimeout(id) { timers.delete(id); } });
   function closed() {
     assert.equal(gate.isProtected(), false);
     assert.equal(gate.open(true, 31000, 1), false);
@@ -80,6 +84,10 @@ test('override errors, throws, timeout and late callbacks keep ingress closed un
   callbacks[3]();
   await retry;
   assert.equal(gate.isProtected(), true);
+  advancedSecurity = false;
+  assert.equal(gate.open(true, 31000, 1), false, 'protected ingress still needs advanced security');
+  assert.equal(routes, 0);
+  advancedSecurity = true;
   assert.equal(gate.open(true, 31000, 1), true);
   assert.equal(routes, 1);
 });

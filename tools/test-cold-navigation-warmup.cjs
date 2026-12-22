@@ -5,19 +5,21 @@ const path = require('node:path');
 const ts = require('D:/DevEco Studio/tools/ohpm/node_modules/typescript/lib/typescript.js');
 const root = path.resolve(__dirname, '../entry/src/main/ets');
 
-function compile(file, requireLocal = () => { throw Error('unexpected import'); }) {
+function compile(file, requireLocal = () => { throw Error('unexpected import'); }, globals = {}) {
   const output = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText;
   const result = {};
-  Function('exports', 'require', output)(result, requireLocal);
+  Function('exports', 'require', ...Object.keys(globals), output)(result, requireLocal, ...Object.values(globals));
   return result;
 }
 
 const { ColdNavigationWarmup } = compile(path.join(root, 'proxy/core/ColdNavigationWarmup.ets'));
 
-function gateFixture(routeSucceeds = true) {
+function gateFixture(routeSucceeds = true, advancedSecurity = true) {
   const events = [];
+  // c711263: proxy ingress requires the MyAbilityStage advanced-security flag.
+  const AppStorage = { get: key => key === 'muse_advanced_security_udp_disabled' ? advancedSecurity : undefined };
   let routeCalls = 0;
   const native = {
     webEgressPort: () => 31999,
@@ -37,7 +39,7 @@ function gateFixture(routeSucceeds = true) {
     if (id === 'libmihomo.so') return { default: native };
     if (id.endsWith('/SafeLogger')) return { appLogger: { info() {}, error() {} } };
     throw Error(id);
-  });
+  }, { AppStorage });
   return { gate: mod.WebEgressGate, events, key: mod.stableProxyIngressKey(31001, 1, 2, true) };
 }
 
@@ -112,6 +114,19 @@ async function gateTests() {
   assert.equal(revoked, true, 'failed native promotion cancels the staged page');
   assert.equal(failedPromotion.gate.isColdNavigation(), false);
 
+  const unhardened = gateFixture(true, false);
+  await unhardened.gate.initialize();
+  unhardened.gate.beginHandoff();
+  let unhardenedCancelled = 0;
+  assert.equal(unhardened.gate.beginColdNavigation(31001, unhardened.key, () => unhardenedCancelled++), true);
+  assert.equal(unhardened.gate.approveColdNavigation(unhardened.key), true);
+  assert.equal(unhardened.gate.open(true, 31001, 0, unhardened.key), false,
+    'an approved warmup cannot promote without ArkWeb advanced security');
+  assert.equal(unhardened.gate.isOpen(), false);
+  assert.equal(unhardened.events.at(-1), 'block');
+  assert.equal(unhardenedCancelled, 1, 'the denied promotion revokes the staged page');
+  assert.equal(unhardened.gate.isColdNavigation(), false);
+
   for (const action of ['handoff', 'direct', 'different-proxy']) {
     const sample = gateFixture();
     await sample.gate.initialize();
@@ -138,7 +153,9 @@ async function gateTests() {
   const host = fs.readFileSync(path.join(root, 'web/MuseWebHost.ets'), 'utf8');
   assert.doesNotMatch(host, /performance\.getEntriesByType|cold document sample/,
     'page-controlled performance data cannot certify egress');
-  assert.match(host, /onNativeForegroundChanged\(\): void \{\s*if \(!this\.nativeForeground\) \{\s*if \(this\.coldNavigationTicket > 0\) \{ coldNavigationWarmup\.abort\(\); \}/);
+  // 5d1e68c releases the touch frame booster first; the warmup abort must
+  // still be the first teardown step that touches navigation state.
+  assert.match(host, /onNativeForegroundChanged\(\): void \{\s*if \(!this\.nativeForeground\) \{\s*(?:this\.frameBooster\.stop\(\);\s*)?if \(this\.coldNavigationTicket > 0\) \{ coldNavigationWarmup\.abort\(\); \}/);
   assert.match(host, /onRenderExited\(\(event: OnRenderExitedEvent\) => \{\s*if \(this\.coldNavigationTicket > 0\) \{ coldNavigationWarmup\.abort\(\); \}/);
   console.log('PASS speculative cold navigation, independent HTTPS proof, selected-proxy promotion and lifecycle cancellation');
 })().catch(error => { console.error(error.stack); process.exitCode = 1; });
