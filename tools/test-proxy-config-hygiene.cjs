@@ -160,7 +160,7 @@ async function test(name, body) {
     );
   });
 
-  await test('filterRealProxyNodes avoids copying clean lists and keeps safe fallback', () => {
+  await test('filterRealProxyNodes avoids copying clean lists and removes info-only pools', () => {
     const a = makeNode('Node A', 'vless', '203.0.113.1', 443, nodeLines('Node A', 'vless', '203.0.113.1', 443));
     const b = makeNode('Node B', 'vless', '203.0.113.2', 443, nodeLines('Node B', 'vless', '203.0.113.2', 443));
     const clean = [a, b];
@@ -178,7 +178,7 @@ async function test(name, body) {
       makeNode('公告', 'vless', '', 0, [])
     ];
     const fallback = filterRealProxyNodes(allJunk);
-    assert.deepEqual(fallback.map((n) => n.name), ['剩余流量']);
+    assert.deepEqual(fallback, []);
   });
 
   await test('standard config sanitizes dialer-proxy, groups, and quoted rules', () => {

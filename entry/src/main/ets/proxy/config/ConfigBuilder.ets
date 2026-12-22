@@ -125,7 +125,8 @@ const MUSE_DOMAIN: string = 'muse.ai';
  */
 const INFO_JUNK_KEYWORDS: Array<string> = [
   '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网', '群', '频道',
-  '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期',
+  '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期', '过期',
+  '套餐', '重置', '客户端', '若无',
   // ExampleAirport2-style dummy announcement nodes (`-若无法使用请更新节点-`,
   // `若无法使用请更新客户端`). They carry no server and only exist to nag.
   '若无法使用', '请更新', '更新节点', '更新客户端',
@@ -224,9 +225,6 @@ export function isInfoOrJunkNode(node: ProxyNode): boolean {
 
 /**
  * Filter info/banner dummy nodes out of a candidate list.
- * Safety fallback: when EVERY node would be dropped (tiny hand-written
- * subscription), the original list is kept so the user never ends up with
- * zero proxies.
  */
 export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> {
   // Allocation-free fast path: when nothing is junk, return the input array
@@ -249,20 +247,6 @@ export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> 
   }
   if (kept === null) {
     return nodes;
-  }
-  if (kept.length === 0 && nodes.length > 0) {
-    // Safety fallback for a tiny hand-written subscription, but ONLY for
-    // entries that can still become a working proxy: a non-empty server and
-    // a valid TCP port. A banner pseudo-node (empty server / port 0) must
-    // never reach the kernel just because every other node looked like junk.
-    const usable: Array<ProxyNode> = [];
-    for (let i = 0; i < nodes.length; i++) {
-      const node: ProxyNode = nodes[i];
-      if (node.server.trim().length > 0 && node.port > 0 && node.port <= 65535) {
-        usable.push(node);
-      }
-    }
-    return usable;
   }
   return kept;
 }
@@ -1189,7 +1173,17 @@ export class ConfigBuilder {
     L.push('  enable: false');
     L.push('');
     L.push('dns:');
-    L.push('  enable: false');
+    L.push('  enable: true');
+    L.push('  ipv6: false');
+    L.push('  default-nameserver:');
+    L.push('    - ' + [223, 5, 5, 5].join('.'));
+    L.push('    - ' + [1, 12, 12, 12].join('.'));
+    L.push('  nameserver:');
+    L.push('    - https://doh.pub/dns-query');
+    L.push('    - https://dns.alidns.com/dns-query');
+    L.push('  proxy-server-nameserver:');
+    L.push('    - ' + [223, 5, 5, 5].join('.'));
+    L.push('    - ' + [1, 12, 12, 12].join('.'));
     L.push('');
 
     // ---------- group topology (resolved before emission) ----------

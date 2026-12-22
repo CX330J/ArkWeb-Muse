@@ -33,7 +33,7 @@ import {
   parseIspTag,
   parseMultiplier
 } from '../filter/FilterEngine';
-import { q } from '../config/ConfigBuilder';
+import { isInfoOrJunkText, q } from '../config/ConfigBuilder';
 
 interface ProviderPayload {
   name: string;
@@ -2201,6 +2201,9 @@ export class SubscriptionLoader {
         }
       }
       if (name.length === 0) {
+        continue;
+      }
+      if (isInfoOrJunkText(name) || isInfoOrJunkText(server)) {
         continue;
       }
       // A node without a `type:` can never be a working mihomo outbound and
