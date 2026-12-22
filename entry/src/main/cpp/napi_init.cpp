@@ -32,15 +32,14 @@
  * ===========================================================================
  * Threading model (iter38b)
  * ===========================================================================
- * `loadCore` is the legacy SYNCHRONOUS entry point: it performs
- * setenv/dlopen/dlsym/MihomoVersion on the calling (ArkUI main JS) thread.
- * `loadCoreAsync` runs the exact same work on a libuv worker thread and
- * resolves a Promise on the JS thread, so a 68 MB dlopen never blocks the
- * first frame while EntryAbility/Index are mounting.
+ * `loadCore` is the legacy SYNCHRONOUS entry point: it configures
+ * SAFE_PATHS/HOME and performs dlopen/dlsym/MihomoVersion on the calling JS
+ * thread. `loadCoreAsync` configures the environment on the JS thread, then
+ * runs dlopen/dlsym/MihomoVersion on a libuv worker and resolves on JS.
  *
  * Shared state:
- *   - g_loadMutex: one load path at a time (sync + async); setenv/dlopen/
- *     dlsym/version all execute under it;
+ *   - g_loadMutex: one load path at a time (sync + async); one-time environment
+ *     setup happens on JS and dlopen/dlsym/version run under it;
  *   - g_coreMutex: guards the CoreHandle (library handle, bound symbols,
  *     libPath, loadError); every reader copies a snapshot under it and then
  *     releases the lock before calling into the kernel;
@@ -61,6 +60,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
@@ -99,8 +99,10 @@ struct CoreHandle {
 };
 
 CoreHandle g_core;
-/** Serializes load paths (sync + async): setenv/dlopen/dlsym/version. */
+/** Serializes load paths (sync + async): environment setup/dlopen/dlsym/version. */
 std::mutex g_loadMutex;
+/** SAFE_PATHS/HOME are configured once on the JS thread before async load. */
+bool g_environmentConfigured = false;
 /** Guards g_core: handle, bound symbols, libPath, loadError. */
 std::mutex g_coreMutex;
 enum class KernelOp { IDLE, STARTING, STOPPING };
@@ -112,7 +114,11 @@ bool g_startPending = false;
 bool g_stopRequested = false;
 bool g_startEntered = false;
 unsigned g_stopQueuedCount = 0;
-std::vector<napi_deferred> g_stopWaiters;
+struct StopWaiter {
+    napi_threadsafe_function dispatch = nullptr;
+    napi_deferred deferred = nullptr;
+};
+std::vector<StopWaiter> g_stopWaiters;
 std::shared_timed_mutex g_kernelMutex;
 
 /** Consistent copy of the bound kernel symbols (taken under g_coreMutex). */
@@ -150,6 +156,7 @@ CoreSnapshot SnapshotCore() {
 constexpr size_t MAX_NAPI_STRING_BYTES = 8 * 1024 * 1024;
 
 bool GetStringArg(napi_env env, napi_value value, std::string &out) {
+    out.clear();
     size_t len = 0;
     if (napi_get_value_string_utf8(env, value, nullptr, 0, &len) != napi_ok ||
         len == 0 || len > MAX_NAPI_STRING_BYTES) {
@@ -157,7 +164,8 @@ bool GetStringArg(napi_env env, napi_value value, std::string &out) {
     }
     out.resize(len + 1);
     size_t copied = 0;
-    if (napi_get_value_string_utf8(env, value, &out[0], len + 1, &copied) != napi_ok) {
+    if (napi_get_value_string_utf8(env, value, &out[0], len + 1, &copied) != napi_ok ||
+        copied != len) {
         out.clear();
         return false;
     }
@@ -172,31 +180,53 @@ bool GetStringArg(napi_env env, napi_value value, std::string &out) {
 
 napi_value MakeString(napi_env env, const std::string &s) {
     napi_value v = nullptr;
-    napi_create_string_utf8(env, s.c_str(), s.size(), &v);
+    if (napi_create_string_utf8(env, s.c_str(), s.size(), &v) != napi_ok) {
+        return nullptr;
+    }
     return v;
 }
 
 struct ResultBuilder {
     napi_env env;
-    napi_value obj;
+    napi_value obj = nullptr;
+    bool ok = true;
     explicit ResultBuilder(napi_env e) : env(e) {
-        napi_create_object(env, &obj);
+        ok = napi_create_object(env, &obj) == napi_ok;
     }
     void SetBool(const char *k, bool v) {
+        if (!ok) return;
         napi_value n = nullptr;
-        napi_get_boolean(env, v, &n);
-        napi_set_named_property(env, obj, k, n);
+        ok = napi_get_boolean(env, v, &n) == napi_ok &&
+            napi_set_named_property(env, obj, k, n) == napi_ok;
     }
     void SetInt(const char *k, int32_t v) {
+        if (!ok) return;
         napi_value n = nullptr;
-        napi_create_int32(env, v, &n);
-        napi_set_named_property(env, obj, k, n);
+        ok = napi_create_int32(env, v, &n) == napi_ok &&
+            napi_set_named_property(env, obj, k, n) == napi_ok;
     }
     void SetStr(const char *k, const std::string &v) {
-        napi_set_named_property(env, obj, k, MakeString(env, v));
+        if (!ok) return;
+        napi_value n = MakeString(env, v);
+        ok = n != nullptr && napi_set_named_property(env, obj, k, n) == napi_ok;
     }
-    napi_value Value() const { return obj; }
+    napi_value Value() const { return ok ? obj : nullptr; }
 };
+
+bool ResolveDeferred(napi_env env, napi_deferred deferred, napi_value value)
+{
+    if (deferred == nullptr || value == nullptr) {
+        return false;
+    }
+    return napi_resolve_deferred(env, deferred, value) == napi_ok;
+}
+
+void DeleteAsyncWork(napi_env env, napi_async_work work)
+{
+    if (work != nullptr && napi_delete_async_work(env, work) != napi_ok) {
+        OH_LOG_WARN(LOG_APP, "failed to delete native async work");
+    }
+}
 
 /**
  * Read a kernel-returned string and free it immediately.
@@ -229,45 +259,29 @@ struct LoadOutcome {
     int symbols = 0;
 };
 
-class ScopedEnvironment {
-public:
-    ScopedEnvironment() : safePaths_(Capture("SAFE_PATHS")), home_(Capture("HOME")) {}
-
-    ~ScopedEnvironment()
-    {
-        Restore("SAFE_PATHS", safePaths_);
-        Restore("HOME", home_);
+bool PrepareCoreEnvironment(const std::string &safeDir, std::string &error) {
+    std::lock_guard<std::mutex> loadLock(g_loadMutex);
+    if (g_environmentConfigured) {
+        return true;
     }
-
-    bool Set(const char *name, const std::string &value)
-    {
-        return setenv(name, value.c_str(), 1) == 0;
+    if (safeDir.empty()) {
+        // Keep the legacy no-safeDir behavior, but do not let a worker thread
+        // mutate the process environment later in the load path.
+        OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
+        return true;
     }
-
-private:
-    struct Value {
-        bool present;
-        std::string text;
-    };
-
-    static Value Capture(const char *name)
-    {
-        const char *value = std::getenv(name);
-        return {value != nullptr, value == nullptr ? std::string() : std::string(value)};
+    if (setenv("SAFE_PATHS", safeDir.c_str(), 1) != 0) {
+        error = "failed to set SAFE_PATHS";
+        return false;
     }
-
-    static void Restore(const char *name, const Value &value)
-    {
-        if (value.present) {
-            setenv(name, value.text.c_str(), 1);
-        } else {
-            unsetenv(name);
-        }
+    if (setenv("HOME", safeDir.c_str(), 1) != 0) {
+        error = "failed to set HOME";
+        return false;
     }
-
-    Value safePaths_;
-    Value home_;
-};
+    g_environmentConfigured = true;
+    OH_LOG_INFO(LOG_APP, "pre-dlopen SAFE_PATHS=%{public}s", safeDir.c_str());
+    return true;
+}
 
 /**
  * Load the kernel. Runs on the caller's thread; `loadCoreAsync` invokes the
@@ -316,26 +330,9 @@ void PerformLoad(const std::string &bundleCodeDir, const std::string &safeDir,
         return;
     }
 
-    ScopedEnvironment environment;
-    // [KEY] environment is restored after dlopen initializes Go globals.
-    // safeDir is the app private directory (filesDir); the kernel writes
-    // rule-set caches under it.
-    if (!safeDir.empty()) {
-        if (!environment.Set("SAFE_PATHS", safeDir)) {
-            out.error = "failed to set SAFE_PATHS";
-            return;
-        }
-        // HOME too: mihomo's homeDir logic prefers HOME, and some path
-        // validation falls back to the home directory, so setting both
-        // removes edge cases.
-        if (!environment.Set("HOME", safeDir)) {
-            out.error = "failed to set HOME";
-            return;
-        }
-        OH_LOG_INFO(LOG_APP, "pre-dlopen SAFE_PATHS=%{public}s", safeDir.c_str());
-    } else {
-        OH_LOG_WARN(LOG_APP, "LoadCore missing safeDir, rule-set path validation may fail");
-    }
+    // SAFE_PATHS/HOME are prepared once by the JS-thread entry point before
+    // this worker is queued. No worker-thread setenv/unsetenv is permitted.
+    (void)safeDir;
 
     // Bare library name load is the normal path. Test modules can run in a
     // separate linker namespace, though, where the sibling HAP library is not
@@ -466,11 +463,13 @@ napi_value BuildLoadResult(napi_env env, const LoadOutcome &out) {
 napi_value LoadCore(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2] = {nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) {
+        return nullptr;
+    }
 
     ResultBuilder r(env);
     std::string dir;
-    if (!GetStringArg(env, args[0], dir)) {
+    if (argc < 1 || !GetStringArg(env, args[0], dir)) {
         r.SetBool("ok", false);
         r.SetStr("error", std::string("missing bundleCodeDir argument"));
         return r.Value();
@@ -484,6 +483,9 @@ napi_value LoadCore(napi_env env, napi_callback_info info) {
     }
 
     LoadOutcome out;
+    if (!PrepareCoreEnvironment(safeDir, out.error)) {
+        return BuildLoadResult(env, out);
+    }
     PerformLoad(dir, safeDir, out);
     return BuildLoadResult(env, out);
 }
@@ -520,11 +522,11 @@ void CompleteLoad(napi_env env, napi_status status, void *data) {
     }
     napi_value result = BuildLoadResult(env, load->outcome);
     if (load->deferred != nullptr) {
-        napi_resolve_deferred(env, load->deferred, result);
+        ResolveDeferred(env, load->deferred, result);
     }
     // Zero leaks on BOTH paths: every queued async work is deleted here.
     if (load->work != nullptr) {
-        napi_delete_async_work(env, load->work);
+        DeleteAsyncWork(env, load->work);
         load->work = nullptr;
     }
 }
@@ -532,15 +534,17 @@ void CompleteLoad(napi_env env, napi_status status, void *data) {
 /**
  * JS-THREAD ENTRY: asynchronous single-flight-friendly load.
  *
- * setenv/dlopen/dlsym/MihomoVersion all execute inside ExecuteLoad on a
- * libuv worker thread, so the ArkUI main JS thread is never blocked by the
- * 68 MB kernel load. An already-loaded kernel resolves immediately on the
- * JS thread without touching dlopen again.
+ * SAFE_PATHS/HOME are prepared on the JS thread before ExecuteLoad is queued.
+ * dlopen/dlsym/MihomoVersion execute on a libuv worker, so the ArkUI main JS
+ * thread is never blocked by the 68 MB kernel load. An already-loaded kernel
+ * resolves immediately on JS without touching dlopen again.
  */
 napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2] = {nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) {
+        return nullptr;
+    }
 
     auto load = std::make_unique<LoadWork>();
     napi_value promise = nullptr;
@@ -554,12 +558,21 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
         ResultBuilder result(env);
         result.SetBool("ok", false);
         result.SetStr("error", std::string("missing bundleCodeDir argument"));
-        napi_resolve_deferred(env, load->deferred, result.Value());
+        ResolveDeferred(env, load->deferred, result.Value());
         return promise;
     }
     std::string safeDir;
     if (argc >= 2) {
         GetStringArg(env, args[1], safeDir);
+    }
+
+    std::string environmentError;
+    if (!PrepareCoreEnvironment(safeDir, environmentError)) {
+        ResultBuilder result(env);
+        result.SetBool("ok", false);
+        result.SetStr("error", environmentError);
+        ResolveDeferred(env, load->deferred, result.Value());
+        return promise;
     }
 
     // Fast path: already loaded -> resolve immediately, never re-dlopen.
@@ -571,7 +584,7 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
     if (alreadyLoaded) {
         LoadOutcome loaded;
         PerformLoad(dir, safeDir, loaded);
-        napi_resolve_deferred(env, load->deferred, BuildLoadResult(env, loaded));
+        ResolveDeferred(env, load->deferred, BuildLoadResult(env, loaded));
         return promise;
     }
 
@@ -588,13 +601,13 @@ napi_value LoadCoreAsync(napi_env env, napi_callback_info info) {
         return promise;
     }
     if (load->work != nullptr) {
-        napi_delete_async_work(env, load->work);
+        DeleteAsyncWork(env, load->work);
         load->work = nullptr;
     }
     ResultBuilder result(env);
     result.SetBool("ok", false);
     result.SetStr("error", std::string("failed to schedule core load task"));
-    napi_resolve_deferred(env, load->deferred, result.Value());
+    ResolveDeferred(env, load->deferred, result.Value());
     return promise;
 }
 
@@ -721,7 +734,7 @@ void ResolveStart(napi_env env, StartWork &startup) {
     result.SetBool("ok", startup.ret == 0);
     result.SetInt("ret", startup.ret);
     result.SetStr("lastError", startup.error);
-    napi_resolve_deferred(env, startup.deferred, result.Value());
+    ResolveDeferred(env, startup.deferred, result.Value());
 }
 
 void ExecuteStartCleanup(napi_env, void *data) {
@@ -742,7 +755,7 @@ void CompleteStartCleanup(napi_env env, napi_status status, void *data) {
     }
     ResolveStart(env, *startup);
     if (startup->work != nullptr) {
-        napi_delete_async_work(env, startup->work);
+        DeleteAsyncWork(env, startup->work);
     }
 }
 
@@ -775,7 +788,7 @@ void CompleteStart(napi_env env, napi_status status, void *data) {
         g_opChanged.notify_all();
     }
     if (startup->work != nullptr) {
-        napi_delete_async_work(env, startup->work);
+        DeleteAsyncWork(env, startup->work);
         startup->work = nullptr;
     }
     if (cleanup) {
@@ -790,7 +803,7 @@ void CompleteStart(napi_env env, napi_status status, void *data) {
             return;
         }
         if (startup->work != nullptr) {
-            napi_delete_async_work(env, startup->work);
+            DeleteAsyncWork(env, startup->work);
             startup->work = nullptr;
         }
         {
@@ -801,7 +814,7 @@ void CompleteStart(napi_env env, napi_status status, void *data) {
     }
     ResolveStart(env, *startup);
     if (startup->work != nullptr) {
-        napi_delete_async_work(env, startup->work);
+        DeleteAsyncWork(env, startup->work);
     }
 }
 
@@ -809,7 +822,9 @@ void CompleteStart(napi_env env, napi_status status, void *data) {
 napi_value CoreStart(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) {
+        return nullptr;
+    }
     auto startup = std::make_unique<StartWork>();
     napi_value promise = nullptr;
     if (napi_create_promise(env, &startup->deferred, &promise) != napi_ok) {
@@ -836,7 +851,7 @@ napi_value CoreStart(napi_env env, napi_callback_info info) {
             startup.release();
             return promise;
         }
-        if (startup->work != nullptr) { napi_delete_async_work(env, startup->work); }
+        if (startup->work != nullptr) { DeleteAsyncWork(env, startup->work); }
         std::lock_guard<std::mutex> lock(g_opMutex);
         if (CurrentStartLocked(startup->generation)) {
             AbandonStartLocked();
@@ -849,7 +864,7 @@ napi_value CoreStart(napi_env env, napi_callback_info info) {
     ResultBuilder result(env);
     result.SetBool("ok", false);
     result.SetStr("error", error);
-    napi_resolve_deferred(env, startup->deferred, result.Value());
+    ResolveDeferred(env, startup->deferred, result.Value());
     return promise;
 }
 
@@ -862,6 +877,30 @@ napi_value BuildStopResult(napi_env env, int ret, const std::string &error = {})
         r.SetStr("error", error);
     }
     return r.Value();
+}
+
+struct StopWaiterResolution {
+    napi_deferred deferred = nullptr;
+    int ret = 0;
+    std::string error;
+};
+
+void ResolveStopWaiter(napi_env env, napi_value, void *, void *data)
+{
+    std::unique_ptr<StopWaiterResolution> resolution(static_cast<StopWaiterResolution *>(data));
+    if (env == nullptr || resolution == nullptr || resolution->deferred == nullptr) {
+        return;
+    }
+    napi_value result = BuildStopResult(env, resolution->ret, resolution->error);
+    ResolveDeferred(env, resolution->deferred, result);
+}
+
+void ReleaseStopDispatch(napi_threadsafe_function dispatch,
+    napi_threadsafe_function_release_mode mode)
+{
+    if (dispatch != nullptr && napi_release_threadsafe_function(dispatch, mode) != napi_ok) {
+        OH_LOG_WARN(LOG_APP, "failed to release stop waiter dispatch");
+    }
 }
 
 struct StatusOutcome {
@@ -923,7 +962,9 @@ napi_value CoreStatus(napi_env env, napi_callback_info) {
 std::string SubscriptionInput(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value arg = nullptr;
-    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok) {
+        return {};
+    }
     std::string input;
     if (argc == 0 || !GetStringArg(env, arg, input)) {
         return {};
@@ -948,6 +989,7 @@ napi_value NormalizeSubscription(napi_env env, napi_callback_info info) {
 }
 
 enum class Task { STOP, STATUS, NORMALIZE };
+constexpr int STOP_OPERATION_WAIT_TIMEOUT_MS = 10000;
 
 struct CoreWork {
     napi_async_work work = nullptr;
@@ -967,7 +1009,12 @@ void ExecuteCoreWork(napi_env, void *data) {
         case Task::STOP: {
             {
                 std::unique_lock<std::mutex> lock(g_opMutex);
-                g_opChanged.wait(lock, [] { return g_operation == KernelOp::IDLE; });
+                if (!g_opChanged.wait_for(lock,
+                    std::chrono::milliseconds(STOP_OPERATION_WAIT_TIMEOUT_MS),
+                    [] { return g_operation == KernelOp::IDLE; })) {
+                    job.status.error = "kernel stop wait timed out";
+                    break;
+                }
                 g_operation = KernelOp::STOPPING;
             }
             {
@@ -1014,14 +1061,32 @@ void CompleteCoreWork(napi_env env, napi_status status, void *data) {
         case Task::STOP:
             result = BuildStopResult(env, job->ret, job->status.error);
             {
-                std::vector<napi_deferred> waiters;
+                std::vector<StopWaiter> waiters;
                 if (ownsStop) {
                     std::lock_guard<std::mutex> lock(g_opMutex);
                     waiters.swap(g_stopWaiters);
                 }
-                napi_resolve_deferred(env, job->deferred, result);
-                for (napi_deferred waiter : waiters) {
-                    napi_resolve_deferred(env, waiter, result);
+                ResolveDeferred(env, job->deferred, result);
+                for (const StopWaiter &waiter : waiters) {
+                    StopWaiterResolution *resolution = nullptr;
+                    try {
+                        resolution = new StopWaiterResolution{
+                            waiter.deferred, job->ret, job->status.error};
+                    } catch (const std::bad_alloc &) {
+                        resolution = nullptr;
+                    }
+                    if (resolution == nullptr) {
+                        ReleaseStopDispatch(waiter.dispatch, napi_tsfn_abort);
+                        continue;
+                    }
+                    const napi_status dispatched = napi_call_threadsafe_function(
+                        waiter.dispatch, resolution, napi_tsfn_nonblocking);
+                    if (dispatched != napi_ok) {
+                        delete resolution;
+                        ReleaseStopDispatch(waiter.dispatch, napi_tsfn_abort);
+                    } else {
+                        ReleaseStopDispatch(waiter.dispatch, napi_tsfn_release);
+                    }
                 }
             }
             break;
@@ -1033,9 +1098,9 @@ void CompleteCoreWork(napi_env env, napi_status status, void *data) {
             break;
     }
     if (job->task != Task::STOP) {
-        napi_resolve_deferred(env, job->deferred, result);
+        ResolveDeferred(env, job->deferred, result);
     }
-    if (job->work) { napi_delete_async_work(env, job->work); }
+    DeleteAsyncWork(env, job->work);
 }
 
 napi_value QueueCoreWork(napi_env env, Task task, const char *name, std::string input = {},
@@ -1052,24 +1117,42 @@ napi_value QueueCoreWork(napi_env env, Task task, const char *name, std::string 
         napi_throw_error(env, nullptr, "failed to create native core promise");
         return nullptr;
     }
+    if (task == Task::STOP && (!job->core.handle || !job->core.fnStop)) {
+        if (wasQueued != nullptr) {
+            *wasQueued = true;
+        }
+        CompleteCoreWork(env, napi_ok, job.release());
+        return promise;
+    }
     napi_status queued = napi_create_async_work(env, nullptr, MakeString(env, name),
         ExecuteCoreWork, CompleteCoreWork, job.get(), &job->work);
     if (task == Task::STOP) {
         std::lock_guard<std::mutex> lock(g_opMutex);
-        if (!job->core.handle || !job->core.fnStop) {
-            job->status.error = "kernel not loaded";
-            queued = napi_ok;
-        } else if (g_stopQueuedCount > 0) {
-            g_stopWaiters.push_back(job->deferred);
-            job->deferred = nullptr;
-            if (job->work != nullptr) {
-                napi_delete_async_work(env, job->work);
-                job->work = nullptr;
+        if (g_stopQueuedCount > 0) {
+            napi_value resource = MakeString(env, "MihomoStopWaiter");
+            napi_threadsafe_function dispatch = nullptr;
+            if (resource == nullptr || napi_create_threadsafe_function(env, nullptr, nullptr,
+                resource, 1, 1, nullptr, nullptr, nullptr, ResolveStopWaiter, &dispatch) != napi_ok) {
+                job->status.error = "failed to create stop waiter dispatch";
+            } else {
+                try {
+                    g_stopWaiters.push_back({dispatch, job->deferred});
+                } catch (const std::bad_alloc &) {
+                    ReleaseStopDispatch(dispatch, napi_tsfn_abort);
+                    job->status.error = "failed to queue stop waiter";
+                    dispatch = nullptr;
+                }
+                if (dispatch != nullptr) {
+                    job->deferred = nullptr;
+                    DeleteAsyncWork(env, job->work);
+                    job->work = nullptr;
+                    if (wasQueued != nullptr) {
+                        *wasQueued = true;
+                    }
+                    return promise;
+                }
             }
-            if (wasQueued != nullptr) {
-                *wasQueued = true;
-            }
-            return promise;
+            queued = napi_generic_failure;
         } else if (queued == napi_ok) {
             ++g_stopQueuedCount;
             g_stopRequested = true;
@@ -1125,6 +1208,10 @@ napi_value CoreCancelStart(napi_env env, napi_callback_info) {
 }
 
 napi_value CoreStop(napi_env env, napi_callback_info) {
+    const CoreSnapshot core = SnapshotCore();
+    if (!core.handle || !core.fnStop) {
+        return BuildStopResult(env, 0);
+    }
     bool queued = false;
     QueueCoreWork(env, Task::STOP, "MihomoStop", {}, &queued);
     return BuildStopResult(env, queued ? 0 : -1,
@@ -1146,7 +1233,9 @@ napi_value NormalizeSubscriptionAsync(napi_env env, napi_callback_info info) {
 napi_value WebEgressPort(napi_env env, napi_callback_info info) {
     (void)info;
     napi_value result = nullptr;
-    napi_create_int32(env, muse::EnsureWebEgressGate(), &result);
+    if (napi_create_int32(env, muse::EnsureWebEgressGate(), &result) != napi_ok) {
+        return nullptr;
+    }
     return result;
 }
 
@@ -1154,13 +1243,17 @@ napi_value WebEgressBlock(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value arg = nullptr;
     bool handoff = false;
-    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
-    if (argc == 1) {
-        napi_get_value_bool(env, arg, &handoff);
+    if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok) {
+        return nullptr;
+    }
+    if (argc == 1 && napi_get_value_bool(env, arg, &handoff) != napi_ok) {
+        handoff = false;
     }
     muse::BlockWebEgressGate(handoff);
     napi_value result = nullptr;
-    napi_get_undefined(env, &result);
+    if (napi_get_undefined(env, &result) != napi_ok) {
+        return nullptr;
+    }
     return result;
 }
 
@@ -1169,12 +1262,16 @@ napi_value WebEgressRoute(napi_env env, napi_callback_info info) {
     napi_value args[2] = {nullptr, nullptr};
     int32_t port = -1;
     int32_t networkId = 0;
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok) {
+        return nullptr;
+    }
     const bool valid = argc == 2 && napi_get_value_int32(env, args[0], &port) == napi_ok &&
         napi_get_value_int32(env, args[1], &networkId) == napi_ok;
     const bool opened = muse::OpenWebEgressGate(valid ? port : -1, networkId);
     napi_value result = nullptr;
-    napi_get_boolean(env, opened, &result);
+    if (napi_get_boolean(env, opened, &result) != napi_ok) {
+        return nullptr;
+    }
     return result;
 }
 
@@ -1197,7 +1294,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"webEgressBlock", nullptr, WebEgressBlock, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"webEgressRoute", nullptr, WebEgressRoute, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
-    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    if (napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc) != napi_ok) {
+        return nullptr;
+    }
     return exports;
 }
 EXTERN_C_END

@@ -274,13 +274,17 @@ test('settings placement, rendering and native route ownership stay guarded', ()
   const napi = read('cpp/napi_init.cpp');
   assert.match(napi, /MAX_NAPI_STRING_BYTES = 8 \* 1024 \* 1024/);
   assert.match(napi, /memchr\(out\.data\(\), '\\0', copied\)/);
-  assert.match(napi, /class ScopedEnvironment[^]*?Restore\("SAFE_PATHS"[^]*?Restore\("HOME"/);
+  assert.match(napi, /PrepareCoreEnvironment\([^]*?setenv\("SAFE_PATHS"[^]*?setenv\("HOME"/);
+  assert.doesNotMatch(napi, /ExecuteLoad[^]*?setenv\(/);
   assert.match(napi, /wait_for\(lock, std::chrono::milliseconds\(1000\)/);
   const status = section(napi, 'StatusOutcome ReadStatus(', 'napi_value BuildStatusResult(');
   assert.match(status, /g_opMutex[^]*?out\.busy = true[^]*?lock\.unlock\(\)[^]*?fnIsRunning/);
   assert.match(status, /g_kernelMutex, std::try_to_lock/);
   assert.match(napi, /napi_value CoreStop\([^]*?QueueCoreWork\(env, Task::STOP/);
-  assert.match(napi, /g_opChanged\.wait\(lock, \[\] \{ return g_operation == KernelOp::IDLE; \}\)/);
+  assert.match(napi, /STOP_OPERATION_WAIT_TIMEOUT_MS = 10000/);
+  assert.match(napi, /g_opChanged\.wait_for\(lock,\s*std::chrono::milliseconds\(STOP_OPERATION_WAIT_TIMEOUT_MS\)/);
+  assert.match(napi, /napi_create_threadsafe_function/);
+  assert.match(napi, /napi_call_threadsafe_function/);
   assert.match(napi, /g_stopQueuedCount > 0[^]*?g_stopRequested = false/);
   const core = read('ets/proxy/core/MihomoCore.ets');
   for (const method of ['loadCore', 'loadCoreAsync', 'coreStart', 'coreStop', 'coreStopAsync',

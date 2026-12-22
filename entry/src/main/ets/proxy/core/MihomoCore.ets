@@ -10,8 +10,9 @@
  * - `load(bundleCodeDir, safeDir)` must be called BEFORE any start: safeDir is
  *   forwarded to the kernel's SAFE_PATHS during Go package init, which runs at
  *   dlopen time; setting it afterwards has no effect.
- * - `loadAsync(bundleCodeDir, safeDir)` is the non-blocking variant: the same
- *   load runs on a native worker thread (single-flight, so concurrent callers
+ * - `loadAsync(bundleCodeDir, safeDir)` is the non-blocking variant: the
+ *   environment is prepared on JS, then the native load runs on a worker
+ *   thread (single-flight, so concurrent callers
  *   share one in-flight Promise), and it falls back to the synchronous native
  *   call on a legacy binary / test stub that lacks `loadCoreAsync`.
  * - `start(configPath)` parses config on a worker pool and resolves back on
@@ -129,9 +130,9 @@ export class MihomoCore {
   /**
    * Non-blocking, single-flight dlopen.
    *
-   * The native `loadCoreAsync` performs setenv/dlopen/dlsym/MihomoVersion on
-   * a libuv worker thread, so the ArkUI main JS thread is never blocked by
-   * the kernel load. Concurrent calls (MyAbilityStage preload, AppCoordinator
+   * The native `loadCoreAsync` prepares SAFE_PATHS/HOME on JS, then performs
+   * dlopen/dlsym/MihomoVersion on a libuv worker, so the ArkUI main JS thread is
+   * never blocked by the kernel load. Concurrent calls (MyAbilityStage preload, AppCoordinator
    * wiring, ProxyManager.startCore) all join the SAME in-flight Promise, so
    * exactly one native load ever runs.
    *

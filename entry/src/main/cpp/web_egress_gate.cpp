@@ -685,6 +685,12 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
     int connected = -1;
     try {
         std::vector<addrinfo> filtered;
+        size_t candidateCount = 0;
+        for (addrinfo *candidate = resolvedAddresses; candidate != nullptr;
+            candidate = candidate->ai_next) {
+            ++candidateCount;
+        }
+        filtered.reserve(candidateCount);
         const bool allowCustomFakeIp = route.upstreamPort == 0;
         for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
             if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowCustomFakeIp)) {
