@@ -16,9 +16,12 @@ const root = path.resolve(__dirname, '../entry/src/main/ets');
 const subscriptionsPath = path.join(root, 'proxy/subscription/Subscriptions.ets');
 const originalLoad = Module._load;
 const fileIo = {};
+let nextFetchResult;
 const loader = {
   SUBSCRIPTION_PARSE_OFFLOAD_CHARS: 100000,
-  SubscriptionLoader: class {},
+  SubscriptionLoader: class {
+    static async fetchAndParse() { return nextFetchResult; }
+  },
   async parseSubscriptionYamlAsync() {
     return { proxies: [], groups: [], ruleProviders: [], rules: [] };
   }
@@ -34,7 +37,13 @@ Module._load = function (name, parent, main) {
       };
     }
     if (name === '../config/ConfigBuilder') {
-      return { AUTO_GROUP: 'auto', q: value => value, STANDARD_EXIT_GROUP: 'exit' };
+      return {
+        AUTO_GROUP: 'auto',
+        isInfoOrJunkNode: node => /套餐到期|剩余流量|traffic|expire/i.test(node.name) ||
+          !node.server || node.port <= 0 || node.port > 65535,
+        q: value => value,
+        STANDARD_EXIT_GROUP: 'exit'
+      };
     }
     if (name === '../../core/logging/SafeLogger') {
       return { appLogger: { warn() {}, error() {}, info() {} } };
@@ -133,6 +142,85 @@ async function test(name, body) {
     assert.equal(subscriptions.dataCache.has('removed'), true);
     assert.equal(subscriptions.encryptedUrls.has('removed'), true);
     assert.equal(events.some(event => event.startsWith('unlink:')), false);
+  });
+
+  await test('stores without durable writes still persist before cache deletion', async () => {
+    const events = [];
+    const prefs = {
+      async putString(key) { events.push('persist:' + key); }
+    };
+    const subscriptions = makeSubscriptions(prefs, events);
+
+    await subscriptions.remove('removed');
+
+    const firstUnlink = events.findIndex(event => event.startsWith('unlink:'));
+    assert.ok(firstUnlink >= 0);
+    assert.ok(events.indexOf('persist:' + KEY_REGISTRY) < firstUnlink);
+    assert.ok(events.indexOf('persist:' + KEY_ACTIVE_ID) < firstUnlink);
+  });
+
+  await test('info-only refresh preserves the last-known-good cache and metadata', async () => {
+    const events = [];
+    const goodData = {
+      proxies: [{ name: 'working node', server: 'edge.example', port: 443 }],
+      groups: [], rules: [], ruleProviders: []
+    };
+    const record = makeRecord('cached', { updatedAt: 123, nodeCount: 5 });
+    const subscriptions = new Subscriptions({ putString: async () => {} }, '/cache', null);
+    subscriptions.initialized = true;
+    subscriptions.records = [record];
+    subscriptions.activeId = record.id;
+    subscriptions.dataCache.set(record.id, goodData);
+    subscriptions.resolveRecordUrl = async () => 'https://provider.example/sub';
+    subscriptions.writeRawYaml = async () => { events.push('write-yaml'); return true; };
+    nextFetchResult = {
+      ok: true,
+      rawYaml: 'proxies:\n  - {name: 套餐到期, type: ss, server: 1.1.1.1, port: 443}',
+      updateIntervalHours: 1,
+      data: {
+        proxies: [{ name: '套餐到期', server: '1.1.1.1', port: 443 }],
+        groups: [], rules: [], ruleProviders: []
+      }
+    };
+
+    const result = await subscriptions.fetchInto(record);
+
+    assert.equal(result.ok, true);
+    assert.match(result.error, /no usable proxy nodes; using local cache/);
+    assert.equal(result.data, goodData);
+    assert.equal(subscriptions.dataCache.get(record.id), goodData);
+    assert.equal(record.updatedAt, 123);
+    assert.equal(record.nodeCount, 5);
+    assert.deepEqual(events, []);
+  });
+
+  await test('info-only refresh without a usable cache is rejected without writing YAML', async () => {
+    const events = [];
+    const record = makeRecord('empty-cache');
+    const subscriptions = new Subscriptions({ putString: async () => {} }, '/cache', null);
+    subscriptions.initialized = true;
+    subscriptions.records = [record];
+    subscriptions.activeId = record.id;
+    subscriptions.resolveRecordUrl = async () => 'https://provider.example/sub';
+    subscriptions.writeRawYaml = async () => { events.push('write-yaml'); return true; };
+    nextFetchResult = {
+      ok: true,
+      rawYaml: 'proxies:\n  - {name: 套餐到期, type: ss, server: 1.1.1.1, port: 443}',
+      updateIntervalHours: 1,
+      data: {
+        proxies: [{ name: '套餐到期', server: '1.1.1.1', port: 443 }],
+        groups: [], rules: [], ruleProviders: []
+      }
+    };
+
+    const result = await subscriptions.fetchInto(record);
+
+    assert.equal(result.ok, false);
+    assert.match(result.error, /contained no usable proxy nodes/);
+    assert.equal(subscriptions.dataCache.has(record.id), false);
+    assert.equal(record.updatedAt, 10);
+    assert.equal(record.nodeCount, 2);
+    assert.deepEqual(events, []);
   });
 })().catch(error => {
   console.error(error);

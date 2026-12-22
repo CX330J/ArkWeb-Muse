@@ -36,7 +36,7 @@ import {
   GROUP_REMOTE,
   GROUP_PROBE_ONLY
 } from '../chain/ChainBuilder';
-import { AUTO_GROUP, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
+import { AUTO_GROUP, isInfoOrJunkNode, q, STANDARD_EXIT_GROUP } from '../config/ConfigBuilder';
 import { appLogger } from '../../core/logging/SafeLogger';
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
@@ -1657,6 +1657,19 @@ export class Subscriptions {
       }
       return { ok: false, error: parsed.error !== undefined ? parsed.error : 'fetch failed' };
     }
+    if (!hasUsableSubscriptionProxyNodes(parsed.data.proxies)) {
+      const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
+      if (!current()) { return stale; }
+      if (cached !== null && hasUsableSubscriptionProxyNodes(cached.proxies)) {
+        return {
+          ok: true,
+          record: record,
+          data: cached,
+          error: 'subscription response had no usable proxy nodes; using local cache'
+        };
+      }
+      return { ok: false, error: 'subscription response contained no usable proxy nodes' };
+    }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
     if (!current()) { return stale; }
     if (!cacheWritten && this.records.indexOf(record) < 0) {
@@ -1878,7 +1891,7 @@ export class Subscriptions {
     this.invalidatePoolCache();
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
-      return false;
+      return true;
     }
     try {
       // Registry entries carry the encrypted URL separately so the persisted
@@ -1912,10 +1925,7 @@ export class Subscriptions {
       // Registry + active id are one logical snapshot; issue them together so
       // the preferences facade performs a single coalesced flush.
       const registryJson: string = JSON.stringify(entries);
-      if (requireDurable) {
-        if (prefs.putStringDurable === undefined) {
-          throw new Error('Durable subscription registry persistence is unavailable');
-        }
+      if (requireDurable && prefs.putStringDurable !== undefined) {
         await Promise.all([
           prefs.putStringDurable(KEY_REGISTRY, registryJson),
           prefs.putStringDurable(KEY_ACTIVE_ID, activeId)
@@ -1948,6 +1958,15 @@ export class Subscriptions {
 function strField(obj: Object, key: string): string {
   const v: Object | undefined = (obj as Record<string, Object>)[key];
   return typeof v === 'string' ? v as string : '';
+}
+
+function hasUsableSubscriptionProxyNodes(nodes: Array<ProxyNode>): boolean {
+  for (let i = 0; i < nodes.length; i++) {
+    if (!isInfoOrJunkNode(nodes[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function numField(obj: Object, key: string): number {
