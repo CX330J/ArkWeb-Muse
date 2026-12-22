@@ -28,6 +28,7 @@ function notificationProxy(): connection.HttpProxy {
 }
 
 const INSTALLATION_KEY: string = 'cloud_push_installation';
+const NOTIFY_INSTALLATION_KEY: string = 'cloud_push_notify_installation';
 const SYSTEM_BINDING_KEY: string = 'cloud_push_system_binding';
 const NOTIFY_INSTALL_CREDENTIAL_KEY: string = 'cloud_push_notify_install_credential';
 const ID_PATTERN: RegExp = /^[0-9a-f]{32}$/;
@@ -39,6 +40,8 @@ const ENDPOINT_PATTERN: RegExp = /^https:\/\/[a-z0-9][a-z0-9.-]+\.[a-z0-9]+(?::[
 const MAX_PENDING_RECEIPTS: number = 64;
 const LOCAL_CLAIM_MINIMUM_WINDOW_MS: number = 5000;
 const NOTIFY_STATUS_CACHE_MS: number = 5000;
+const NOTIFY_FORCE_SYNC_WINDOW_MS: number = 60000;
+const NOTIFY_FULL_SYNC_WINDOW_MS: number = 21600000;
 
 interface CloudPushConfig {
   endpoint?: string;
@@ -174,6 +177,7 @@ export class CloudPushService {
   private pendingRefreshToken: boolean = false;
   private pendingProfileId: string = '';
   private installationIdFlight: Promise<string> | null = null;
+  private notifyInstallationIdFlight: Promise<string> | null = null;
   private presenceProfile: string = '';
   private readonly processLeaseId: string = util.generateRandomUUID(true).replace(/-/g, '');
   private receiverReady: boolean = false;
@@ -183,6 +187,8 @@ export class CloudPushService {
   private lastNotifySyncAt: number = 0;
   private notifyRegisterFlight: Promise<void> | null = null;
   private notifyForcePending: boolean = false;
+  private notifyStatusFlight: Promise<CloudNotifyStatus> | null = null;
+  private notifyStateGeneration: number = 0;
   private notifyStatusCache: CloudNotifyStatus | null = null;
   private notifyStatusCachedAt: number = 0;
 
@@ -215,7 +221,11 @@ export class CloudPushService {
   }
 
   hasSavedSystemBinding(): boolean {
-    return CoreServices.prefs.getString(SYSTEM_BINDING_KEY, '').length > 0;
+    return CoreServices.prefs.getString(SYSTEM_BINDING_KEY, '').length > 0 || this.hasSavedNotifyCredential();
+  }
+
+  hasSavedNotifyCredential(): boolean {
+    return CoreServices.prefs.getString(NOTIFY_INSTALL_CREDENTIAL_KEY, '').length > 0;
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -276,33 +286,58 @@ export class CloudPushService {
       Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
       return this.copyNotifyStatus(this.notifyStatusCache);
     }
-    return this.serialize(async (): Promise<CloudNotifyStatus> => {
-      if (this.notifyStatusCache !== null &&
-        Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
+    const active: Promise<CloudNotifyStatus> | null = this.notifyStatusFlight;
+    if (active !== null) {
+      return await active;
+    }
+    const operation: Promise<CloudNotifyStatus> = this.readNotifyStatus(local);
+    this.notifyStatusFlight = operation;
+    try {
+      return await operation;
+    } finally {
+      if (this.notifyStatusFlight === operation) { this.notifyStatusFlight = null; }
+    }
+  }
+
+  private async readNotifyStatus(local: CloudNotifyStatus): Promise<CloudNotifyStatus> {
+    if (this.notifyStatusCache !== null &&
+      Date.now() - this.notifyStatusCachedAt < NOTIFY_STATUS_CACHE_MS) {
+      return this.copyNotifyStatus(this.notifyStatusCache);
+    }
+    const credential: string = await this.notifyInstallCredential(false);
+    if (credential.length === 0) { return local; }
+    const generation: number = this.notifyStateGeneration;
+    try {
+      const status: CloudPushGatewayReply = await this.request(
+        '/v1/notify-devices/' + await this.notifyInstallationId(), http.RequestMethod.GET, credential);
+      if (generation !== this.notifyStateGeneration) {
+        return this.notifyStatusCache === null ? local : this.copyNotifyStatus(this.notifyStatusCache);
+      }
+      local.registered = status.registered === true;
+      local.paired = status.paired === true;
+      local.enabled = true;
+      local.showBody = true;
+      local.lastNotificationAt = status.lastNotificationAt ?? 0;
+      this.cacheNotifyStatus(local);
+    } catch (err) {
+      if (generation !== this.notifyStateGeneration) {
+        return this.notifyStatusCache === null ? local : this.copyNotifyStatus(this.notifyStatusCache);
+      }
+      if (this.notifyRegisterFlight !== null) {
+        return this.notifyStatusCache === null ? local : this.copyNotifyStatus(this.notifyStatusCache);
+      }
+      if (err instanceof CloudPushHttpError && (err.status === 401 || err.status === 404)) {
+        try {
+          await this.resetNotifyRegistrationState(true);
+          await this.notifyInstallCredential(true);
+        } catch (resetError) {
+          CoreServices.logger.warn('CloudPush', 'notify registration reset deferred');
+        }
+      } else if (this.notifyStatusCache !== null) {
         return this.copyNotifyStatus(this.notifyStatusCache);
       }
-      const credential: string = await this.notifyInstallCredential(false);
-      if (credential.length === 0) { return local; }
-      try {
-        const status: CloudPushGatewayReply = await this.request(
-          '/v1/notify-devices/' + await this.installationId(), http.RequestMethod.GET, credential);
-        local.registered = status.registered === true;
-        local.paired = status.paired === true;
-        local.enabled = true;
-        local.showBody = true;
-        local.lastNotificationAt = status.lastNotificationAt ?? 0;
-        this.cacheNotifyStatus(local);
-      } catch (err) {
-        if (err instanceof CloudPushHttpError && err.status === 404) {
-          await CoreServices.prefs.putStringDurable(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
-          this.lastNotifyToken = '';
-          this.lastNotifySyncAt = 0;
-          this.notifyStatusCache = null;
-          this.notifyStatusCachedAt = 0;
-        }
-      }
-      return local;
-    });
+    }
+    return local;
   }
 
   async syncNotifyDevice(force: boolean = false): Promise<void> {
@@ -341,20 +376,18 @@ export class CloudPushService {
 
   async createNotifyPairing(context: common.UIAbilityContext): Promise<CloudNotifyPairing> {
     if (!this.isConfigured()) { throw new Error('后台推送暂不可用'); }
-    return this.serialize(async (): Promise<CloudNotifyPairing> => {
-      await this.requirePermission(context);
-      await this.registerNotifyDeviceIfNeeded(false);
-      const credential: string = await this.notifyInstallCredential(true);
-      const pairing: CloudPushGatewayReply = await this.request('/v1/pairings', http.RequestMethod.POST,
-        credential, '{}');
-      const code: string = pairing.code ?? '';
-      const expiresAt: number = pairing.expiresAt ?? 0;
-      if (!NOTIFY_CODE_PATTERN.test(code) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000) {
-        throw new Error('连接码返回格式无效');
-      }
-      const prompt: string = this.buildNotifyPrompt(code);
-      return { code: code, expiresAt: expiresAt, prompt: prompt };
-    });
+    await this.requirePermission(context);
+    await this.syncNotifyDevice(false);
+    const credential: string = await this.notifyInstallCredential(true);
+    const pairing: CloudPushGatewayReply = await this.request('/v1/pairings', http.RequestMethod.POST,
+      credential, '{}');
+    const code: string = pairing.code ?? '';
+    const expiresAt: number = pairing.expiresAt ?? 0;
+    if (!NOTIFY_CODE_PATTERN.test(code) || !Number.isFinite(expiresAt) || expiresAt <= Date.now() / 1000) {
+      throw new Error('连接码返回格式无效');
+    }
+    const prompt: string = this.buildNotifyPrompt(code);
+    return { code: code, expiresAt: expiresAt, prompt: prompt };
   }
 
   async revokeNotifyDeviceKey(): Promise<void> {
@@ -371,9 +404,14 @@ export class CloudPushService {
   private async notifyInstallCredential(create: boolean): Promise<string> {
     const stored: string = CoreServices.prefs.getString(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
     if (stored.length > 0) {
-      const credential: string = await CoreServices.vault.decryptString(stored);
-      if (INSTALL_CREDENTIAL_PATTERN.test(credential)) { return credential; }
-      if (!create) { return ''; }
+      let validCredential: string = '';
+      try {
+        validCredential = await CoreServices.vault.decryptString(stored);
+      } catch (err) {
+        validCredential = '';
+      }
+      if (INSTALL_CREDENTIAL_PATTERN.test(validCredential)) { return validCredential; }
+      await this.resetNotifyRegistrationState(true);
     } else if (!create) {
       return '';
     }
@@ -404,19 +442,33 @@ export class CloudPushService {
         throw new Error('华为推送令牌获取失败');
       }
     }
-    if (!force && token === this.lastNotifyToken && Date.now() - this.lastNotifySyncAt < 21600000) {
+    const elapsed: number = Date.now() - this.lastNotifySyncAt;
+    const withinFullSyncWindow: boolean = token === this.lastNotifyToken && elapsed < NOTIFY_FULL_SYNC_WINDOW_MS;
+    const withinForceSyncWindow: boolean = token === this.lastNotifyToken && elapsed < NOTIFY_FORCE_SYNC_WINDOW_MS;
+    if (withinFullSyncWindow && (!force || withinForceSyncWindow)) {
       return;
     }
-    await this.registerNotifyDevice(credential, token);
+    try {
+      await this.registerNotifyDevice(credential, token);
+    } catch (err) {
+      if (!(err instanceof CloudPushHttpError) || err.status !== 401) {
+        if (err instanceof Error) { throw err; }
+        throw new Error('通知设备注册失败');
+      }
+      await this.resetNotifyRegistrationState(true);
+      const rotatedCredential: string = await this.notifyInstallCredential(true);
+      await this.registerNotifyDevice(rotatedCredential, token);
+    }
   }
 
   private async registerNotifyDevice(credential: string, token: string): Promise<void> {
-    const installation: string = await this.installationId();
+    const installation: string = await this.notifyInstallationId();
     const status: CloudPushGatewayReply = await this.request('/v1/notify-devices/' + installation,
       http.RequestMethod.PUT, credential,
       JSON.stringify({ pushToken: token, enabled: true, showBody: true }));
     this.lastNotifyToken = token;
     this.lastNotifySyncAt = Date.now();
+    this.notifyStateGeneration++;
     this.cacheNotifyStatus({
       registered: status.registered === true,
       paired: status.paired === true,
@@ -429,6 +481,19 @@ export class CloudPushService {
   private cacheNotifyStatus(status: CloudNotifyStatus): void {
     this.notifyStatusCache = this.copyNotifyStatus(status);
     this.notifyStatusCachedAt = Date.now();
+  }
+
+  private async resetNotifyRegistrationState(rotateInstallation: boolean): Promise<void> {
+    this.notifyStateGeneration++;
+    this.lastNotifyToken = '';
+    this.lastNotifySyncAt = 0;
+    this.notifyStatusCache = null;
+    this.notifyStatusCachedAt = 0;
+    await CoreServices.prefs.putStringDurable(NOTIFY_INSTALL_CREDENTIAL_KEY, '');
+    if (rotateInstallation) {
+      const replacement: string = util.generateRandomUUID(true).replace(/-/g, '');
+      await CoreServices.prefs.putStringDurable(NOTIFY_INSTALLATION_KEY, replacement);
+    }
   }
 
   private copyNotifyStatus(status: CloudNotifyStatus): CloudNotifyStatus {
@@ -661,6 +726,24 @@ export class CloudPushService {
       return await flight;
     } finally {
       if (this.installationIdFlight === flight) { this.installationIdFlight = null; }
+    }
+  }
+
+  private async notifyInstallationId(): Promise<string> {
+    const current: string = CoreServices.prefs.getString(NOTIFY_INSTALLATION_KEY, '');
+    if (ID_PATTERN.test(current)) { return current; }
+    if (this.notifyInstallationIdFlight !== null) { return await this.notifyInstallationIdFlight; }
+    const flight: Promise<string> = this.installationId().then(async (legacyId: string): Promise<string> => {
+      const existing: string = CoreServices.prefs.getString(NOTIFY_INSTALLATION_KEY, '');
+      if (ID_PATTERN.test(existing)) { return existing; }
+      await CoreServices.prefs.putStringDurable(NOTIFY_INSTALLATION_KEY, legacyId);
+      return legacyId;
+    });
+    this.notifyInstallationIdFlight = flight;
+    try {
+      return await flight;
+    } finally {
+      if (this.notifyInstallationIdFlight === flight) { this.notifyInstallationIdFlight = null; }
     }
   }
 
