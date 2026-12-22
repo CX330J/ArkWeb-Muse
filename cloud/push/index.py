@@ -619,6 +619,12 @@ class PushApi:
         except (AttributeError, ValueError):
             self.notify.finish(delivery_id, job, int(self.clock()), retryable=False)
             return
+        except Exception as error:
+            # Unexpected transport/provider errors must not strand a claimed
+            # row in 'sending'; requeue with the bounded retry budget.
+            LOG.error("Notify dispatch failure: %s", type(error).__name__)
+            self.notify.finish(delivery_id, job, int(self.clock()), retryable=True)
+            return
         self.notify.finish(delivery_id, job, int(self.clock()), accepted=True)
 
 

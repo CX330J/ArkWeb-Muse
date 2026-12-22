@@ -13,6 +13,7 @@ PAIRING_ATTEMPT_LIMIT = 8
 PAIRING_LOCK_SECONDS = 300
 NOTIFY_LOG_RETENTION = 7 * 86400
 MAX_NOTIFY_ATTEMPTS = 4
+NOTIFY_LEASE_TIMEOUT = 60
 GENERIC_BODY = "你有一条新的 Muse 通知。"
 FOREGROUND_TTL_MAX = 300
 LOCAL_READY_TTL_MAX = 180
@@ -20,21 +21,33 @@ PRESENCE_COLUMNS = (
     ("foreground_until", "BIGINT NOT NULL DEFAULT 0"),
     ("local_ready_until", "BIGINT NOT NULL DEFAULT 0"),
 )
+OUTBOX_COLUMNS = (
+    ("leased_at", "BIGINT NOT NULL DEFAULT 0"),
+)
+
+
+def _ensure_columns(db, postgres, table, columns):
+    if postgres:
+        # IF NOT EXISTS is idempotent, survives concurrent setup, and follows
+        # the search_path resolution used by the unqualified ALTER TABLE.
+        for name, definition in columns:
+            db.execute("ALTER TABLE " + table + " ADD COLUMN IF NOT EXISTS " + name + " " + definition)
+        return
+    rows = db.execute("PRAGMA table_info(" + table + ")").fetchall()
+    existing = {row["name"] for row in rows}
+    for name, definition in columns:
+        if name not in existing:
+            db.execute("ALTER TABLE " + table + " ADD COLUMN " + name + " " + definition)
 
 
 def ensure_notify_presence_columns(db, postgres):
     """Ensure presence leases exist on a pre-existing notify_devices table."""
-    if postgres:
-        # IF NOT EXISTS is idempotent, survives concurrent setup, and follows
-        # the search_path resolution used by the unqualified ALTER TABLE.
-        for name, definition in PRESENCE_COLUMNS:
-            db.execute("ALTER TABLE notify_devices ADD COLUMN IF NOT EXISTS " + name + " " + definition)
-        return
-    rows = db.execute("PRAGMA table_info(notify_devices)").fetchall()
-    existing = {row["name"] for row in rows}
-    for name, definition in PRESENCE_COLUMNS:
-        if name not in existing:
-            db.execute("ALTER TABLE notify_devices ADD COLUMN " + name + " " + definition)
+    _ensure_columns(db, postgres, "notify_devices", PRESENCE_COLUMNS)
+
+
+def ensure_notify_outbox_columns(db, postgres):
+    """Ensure crash-recovery lease timestamps exist on a pre-existing outbox."""
+    _ensure_columns(db, postgres, "notify_outbox", OUTBOX_COLUMNS)
 
 
 def clamp_presence_ttl(value, maximum):
@@ -55,6 +68,7 @@ class NotifyStore:
                 if statement.strip():
                     db.execute(statement)
             ensure_notify_presence_columns(db, self.store.postgres)
+            ensure_notify_outbox_columns(db, self.store.postgres)
 
     @staticmethod
     def _locked(query, postgres):
@@ -368,6 +382,31 @@ class NotifyStore:
                    WHERE state IN ('queued', 'sending') AND expires_at <= ?""",
                 (now,),
             )
+            # A worker that claimed a row and then crashed or raised leaves it in
+            # 'sending'. Reclaim those leases once the timeout elapses so the row
+            # is retried instead of staying stuck until its TTL expires.
+            stale = now - NOTIFY_LEASE_TIMEOUT
+            stale_rows = db.execute(
+                """SELECT id, attempts FROM notify_outbox
+                   WHERE state = 'sending' AND leased_at <= ? AND expires_at > ?""",
+                (stale, now),
+            ).fetchall()
+            for row in stale_rows:
+                if row["attempts"] >= MAX_NOTIFY_ATTEMPTS:
+                    db.execute(
+                        """UPDATE notify_outbox SET state = 'failed', title = '', body = '',
+                           thread_id = '', leased_at = 0
+                           WHERE id = ? AND state = 'sending'""",
+                        (row["id"],),
+                    )
+                    db.execute("UPDATE notify_log SET result_code = 'send_failed' WHERE id = ?", (row["id"],))
+                else:
+                    db.execute(
+                        """UPDATE notify_outbox SET state = 'queued', next_at = ?, leased_at = 0
+                           WHERE id = ? AND state = 'sending'""",
+                        (now, row["id"]),
+                    )
+                    db.execute("UPDATE notify_log SET result_code = 'retrying' WHERE id = ?", (row["id"],))
             rows = db.execute(
                 """SELECT o.id FROM notify_outbox o
                    WHERE o.state = 'queued' AND o.next_at <= ? AND o.expires_at > ?
@@ -384,7 +423,7 @@ class NotifyStore:
     def lease(self, delivery_id, now):
         with self.store.transaction() as db:
             row = db.execute(
-                """UPDATE notify_outbox SET state = 'sending', attempts = attempts + 1
+                """UPDATE notify_outbox SET state = 'sending', attempts = attempts + 1, leased_at = ?
                    WHERE id = ? AND state = 'queued' AND next_at <= ? AND expires_at > ?
                      AND NOT EXISTS (
                        SELECT 1 FROM notify_devices d
@@ -392,7 +431,7 @@ class NotifyStore:
                          AND (d.foreground_until > ? OR d.local_ready_until > ?)
                      )
                    RETURNING id, installation_id, title, body, thread_id, expires_at, attempts""",
-                (delivery_id, now, now, now, now),
+                (now, delivery_id, now, now, now, now),
             ).fetchone()
             if row is None:
                 return None
@@ -424,7 +463,7 @@ class NotifyStore:
                 state, result = "queued", provider_code or "retrying"
                 delay = min(300, 2 ** min(job["attempts"], 8))
                 db.execute(
-                    """UPDATE notify_outbox SET state = ?, next_at = ?
+                    """UPDATE notify_outbox SET state = ?, next_at = ?, leased_at = 0
                        WHERE id = ? AND state = 'sending'""",
                     (state, now + delay, delivery_id),
                 )
@@ -433,7 +472,8 @@ class NotifyStore:
             else:
                 state, result = "failed", provider_code or "send_failed"
             db.execute(
-                """UPDATE notify_outbox SET state = ?, title = '', body = '', thread_id = ''
+                """UPDATE notify_outbox SET state = ?, title = '', body = '', thread_id = '',
+                   leased_at = 0
                    WHERE id = ? AND state = 'sending'""",
                 (state, delivery_id),
             )

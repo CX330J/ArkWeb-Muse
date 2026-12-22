@@ -6,6 +6,7 @@ import unittest
 
 from huawei import PushFailure
 from index import PushApi
+from notify_store import MAX_NOTIFY_ATTEMPTS, NOTIFY_LEASE_TIMEOUT
 from storage import PushStore
 
 INSTALLATION = "a" * 32
@@ -491,6 +492,107 @@ class NotifyTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row["state"], "sent")
 
+    def test_crashed_sending_lease_is_recovered_after_timeout(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.push.failure = PushFailure("transport timeout", retryable=True)
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "crash recovery", "body": "queue"})
+        self.assertEqual(status, 202)
+        delivery_id = result["deliveryId"]
+        self.now += 2
+        leased = self.api.notify.lease(delivery_id, self.now)
+        self.assertIsNotNone(leased)
+        self.assertEqual(leased["attempts"], 2)
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state, attempts, leased_at FROM notify_outbox WHERE id = ?", (delivery_id,),
+            ).fetchone()
+        self.assertEqual(row["state"], "sending")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["leased_at"], self.now)
+
+        # Still inside the crash-recovery window: no duplicate delivery.
+        self.assertEqual(self.api.notify.due(self.now + NOTIFY_LEASE_TIMEOUT - 1), [])
+        due = self.api.notify.due(self.now + NOTIFY_LEASE_TIMEOUT)
+        self.assertEqual(due, [delivery_id])
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state, attempts, leased_at, next_at FROM notify_outbox WHERE id = ?", (delivery_id,),
+            ).fetchone()
+            log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual(row["state"], "queued")
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["leased_at"], 0)
+        self.assertEqual(row["next_at"], self.now + NOTIFY_LEASE_TIMEOUT)
+        self.assertEqual(log["result_code"], "retrying")
+
+        self.now += NOTIFY_LEASE_TIMEOUT
+        self.push.failure = None
+        self.api.send_notify_jobs(self.api.notify.due(self.now))
+        self.assertEqual(len(self.push.calls), 2)
+        self.assertEqual(self.push.calls[-1][1:3], ("crash recovery", "queue"))
+        with self.api.store.transaction() as db:
+            row = db.execute("SELECT state FROM notify_outbox WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual(row["state"], "sent")
+
+    def test_stale_sending_row_at_attempt_limit_fails_instead_of_retrying_forever(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "exhausted", "body": "lease"})
+        self.assertEqual(status, 202)
+        delivery_id = result["deliveryId"]
+        with self.api.store.transaction() as db:
+            db.execute(
+                """UPDATE notify_outbox SET state = 'sending', attempts = ?, leased_at = ?
+                   WHERE id = ?""",
+                (MAX_NOTIFY_ATTEMPTS, self.now, delivery_id),
+            )
+        self.assertEqual(self.api.notify.due(self.now + NOTIFY_LEASE_TIMEOUT - 1), [])
+        self.assertEqual(self.api.notify.due(self.now + NOTIFY_LEASE_TIMEOUT), [])
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state, title, body, thread_id, leased_at FROM notify_outbox WHERE id = ?", (delivery_id,),
+            ).fetchone()
+            log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual(row["state"], "failed")
+        self.assertEqual(row["title"], "")
+        self.assertEqual(row["body"], "")
+        self.assertEqual(row["leased_at"], 0)
+        self.assertEqual(log["result_code"], "send_failed")
+
+    def test_unexpected_dispatch_exception_requeues_with_bounded_retries(self):
+        key = self.claim(self.create_pairing())[1]["deviceKey"]
+        self.push.failure = RuntimeError("unexpected provider failure")
+        status, result = self.call(
+            "POST", "/v1/notify", credential=key,
+            data={"title": "worker error", "body": "bounded"})
+        self.assertEqual(status, 202)
+        delivery_id = result["deliveryId"]
+        with self.api.store.transaction() as db:
+            row = db.execute(
+                "SELECT state, attempts, next_at FROM notify_outbox WHERE id = ?", (delivery_id,),
+            ).fetchone()
+        self.assertEqual((row["state"], row["attempts"], row["next_at"]),
+                         ("queued", 1, self.now + 2))
+
+        for attempt in range(2, MAX_NOTIFY_ATTEMPTS + 1):
+            self.now += 10
+            due = self.api.notify.due(self.now)
+            self.assertEqual(due, [delivery_id], attempt)
+            self.api.send_notify_jobs(due)
+            with self.api.store.transaction() as db:
+                row = db.execute(
+                    "SELECT state, attempts FROM notify_outbox WHERE id = ?", (delivery_id,),
+                ).fetchone()
+            expected_state = "failed" if attempt == MAX_NOTIFY_ATTEMPTS else "queued"
+            self.assertEqual((row["state"], row["attempts"]), (expected_state, attempt))
+        self.assertEqual(len(self.push.calls), MAX_NOTIFY_ATTEMPTS)
+        with self.api.store.transaction() as db:
+            log = db.execute("SELECT result_code FROM notify_log WHERE id = ?", (delivery_id,)).fetchone()
+        self.assertEqual(log["result_code"], "send_failed")
+
     def test_mcp_suppressed_result_is_not_an_error_and_uses_active_reason(self):
         key = self.claim(self.create_pairing())[1]["deviceKey"]
         self.assertEqual(self.patch_device({"foregroundTtlSeconds": 300, "localReadyTtlSeconds": 120})[0], 200)
@@ -548,6 +650,25 @@ class NotifyMigrationTests(unittest.TestCase):
                 "INSERT INTO notify_devices VALUES (?, 'legacy-hash', 'legacy-token', 1, 1, 1, 1, 1)",
                 (INSTALLATION,),
             )
+            connection.execute(
+                """CREATE TABLE notify_outbox (
+                     id TEXT PRIMARY KEY,
+                     installation_id TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     body TEXT NOT NULL,
+                     thread_id TEXT NOT NULL DEFAULT '',
+                     state TEXT NOT NULL DEFAULT 'queued',
+                     created_at BIGINT NOT NULL,
+                     expires_at BIGINT NOT NULL,
+                     next_at BIGINT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0)"""
+            )
+            connection.execute(
+                """INSERT INTO notify_outbox
+                   (id, installation_id, title, body, thread_id, state, created_at, expires_at, next_at, attempts)
+                   VALUES ('legacy-delivery', ?, 'title', 'body', '', 'sending', 1, 2, 1, 1)""",
+                (INSTALLATION,),
+            )
             connection.commit()
             connection.close()
 
@@ -556,15 +677,21 @@ class NotifyMigrationTests(unittest.TestCase):
             NotifyStore(store).initialize()
             with store.transaction() as db:
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(notify_devices)")}
+                outbox_columns = {row["name"] for row in db.execute("PRAGMA table_info(notify_outbox)")}
                 row = db.execute(
                     """SELECT foreground_until, local_ready_until FROM notify_devices
                        WHERE installation_id = ?""",
                     (INSTALLATION,),
                 ).fetchone()
+                outbox = db.execute(
+                    "SELECT leased_at FROM notify_outbox WHERE id = 'legacy-delivery'",
+                ).fetchone()
             self.assertIn("foreground_until", columns)
             self.assertIn("local_ready_until", columns)
             self.assertEqual(row["foreground_until"], 0)
             self.assertEqual(row["local_ready_until"], 0)
+            self.assertIn("leased_at", outbox_columns)
+            self.assertEqual(outbox["leased_at"], 0)
 
     def test_postgres_migration_uses_idempotent_add_column_if_not_exists(self):
         from notify_store import ensure_notify_presence_columns
@@ -583,6 +710,56 @@ class NotifyMigrationTests(unittest.TestCase):
         self.assertTrue(all("ADD COLUMN IF NOT EXISTS" in sql for sql in db.statements))
         self.assertTrue(any("foreground_until BIGINT NOT NULL DEFAULT 0" in sql for sql in db.statements))
         self.assertTrue(any("local_ready_until BIGINT NOT NULL DEFAULT 0" in sql for sql in db.statements))
+
+    def test_postgres_outbox_migration_uses_idempotent_add_column_if_not_exists(self):
+        from notify_store import ensure_notify_outbox_columns
+
+        class FakeConnection:
+            def __init__(self):
+                self.statements = []
+
+            def execute(self, sql, args=()):
+                self.statements.append(sql)
+                return self
+
+        db = FakeConnection()
+        ensure_notify_outbox_columns(db, True)
+        self.assertEqual(len(db.statements), 1)
+        self.assertIn("ALTER TABLE notify_outbox ADD COLUMN IF NOT EXISTS leased_at BIGINT NOT NULL DEFAULT 0",
+                      db.statements[0])
+
+    def test_sqlite_outbox_migration_is_idempotent(self):
+        import sqlite3
+        from notify_store import ensure_notify_outbox_columns
+
+        with TemporaryDirectory() as directory:
+            connection = sqlite3.connect(Path(directory) / "outbox.db")
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                """CREATE TABLE notify_outbox (
+                     id TEXT PRIMARY KEY,
+                     installation_id TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     body TEXT NOT NULL,
+                     thread_id TEXT NOT NULL DEFAULT '',
+                     state TEXT NOT NULL DEFAULT 'queued',
+                     created_at BIGINT NOT NULL,
+                     expires_at BIGINT NOT NULL,
+                     next_at BIGINT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0)"""
+            )
+            connection.execute(
+                """INSERT INTO notify_outbox
+                   (id, installation_id, title, body, thread_id, state, created_at, expires_at, next_at, attempts)
+                   VALUES ('legacy', 'install', 'title', 'body', '', 'sending', 1, 2, 1, 1)"""
+            )
+            ensure_notify_outbox_columns(connection, False)
+            ensure_notify_outbox_columns(connection, False)
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(notify_outbox)")}
+            row = connection.execute("SELECT leased_at FROM notify_outbox WHERE id = 'legacy'").fetchone()
+            connection.close()
+        self.assertIn("leased_at", columns)
+        self.assertEqual(row["leased_at"], 0)
 
 
 if __name__ == "__main__":

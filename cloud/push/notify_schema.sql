@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS notify_outbox (
     created_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL,
     next_at BIGINT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0
+    attempts INTEGER NOT NULL DEFAULT 0,
+    leased_at BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS notify_outbox_due ON notify_outbox(state, next_at);
 
