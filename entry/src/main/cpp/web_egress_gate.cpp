@@ -530,6 +530,18 @@ bool IsCoreForbiddenDirectDnsIpv4(uint32_t ip)
     return a == 0 || a == 127 || (a == 169 && b == 254) || (a >= 224 && a <= 239);
 }
 
+uint32_t ReadIpv4(const unsigned char *bytes)
+{
+    return (static_cast<uint32_t>(bytes[0]) << 24) |
+        (static_cast<uint32_t>(bytes[1]) << 16) |
+        (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+}
+
+bool IsForbiddenEmbeddedDirectDnsIpv4(uint32_t ip)
+{
+    return IsCoreForbiddenDirectDnsIpv4(ip);
+}
+
 bool IsAllowedDirectDnsSockaddr(const sockaddr *address, socklen_t length)
 {
     if (address == nullptr) {
@@ -545,13 +557,24 @@ bool IsAllowedDirectDnsSockaddr(const sockaddr *address, socklen_t length)
         const bool allZero12 = std::all_of(b, b + 12, [](uint8_t x) { return x == 0; });
         const bool unspecifiedOrLoopback = allZero12 &&
             b[12] == 0 && b[13] == 0 && b[14] == 0 && (b[15] == 0 || b[15] == 1);
+        const bool compat = allZero12;
         const bool mapped = std::all_of(b, b + 10, [](uint8_t x) { return x == 0; }) &&
             b[10] == 0xff && b[11] == 0xff;
-        if (mapped) {
-            const uint32_t ip = (static_cast<uint32_t>(b[12]) << 24) |
-                (static_cast<uint32_t>(b[13]) << 16) |
-                (static_cast<uint32_t>(b[14]) << 8) | b[15];
-            return !IsCoreForbiddenDirectDnsIpv4(ip);
+        const bool nat64 = b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b;
+        const bool sixToFour = b[0] == 0x20 && b[1] == 0x02;
+        const bool teredo = b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00;
+        if (mapped || compat || nat64) {
+            const uint32_t ip = ReadIpv4(b + 12);
+            return !IsForbiddenEmbeddedDirectDnsIpv4(ip);
+        }
+        if (sixToFour) {
+            return !IsForbiddenEmbeddedDirectDnsIpv4(ReadIpv4(b + 2));
+        }
+        if (teredo) {
+            const uint32_t server = ReadIpv4(b + 4);
+            const uint32_t client = ~ReadIpv4(b + 12);
+            return !IsForbiddenEmbeddedDirectDnsIpv4(server) &&
+                !IsForbiddenEmbeddedDirectDnsIpv4(client);
         }
         const bool linkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80;
         const bool multicast = b[0] == 0xff;
@@ -648,32 +671,48 @@ int Connect(const std::string &host, int port, const Route &route, int64_t opera
         TraceIo(route, IoStage::SLOW_DNS_MS, static_cast<int>(std::min<int64_t>(dnsElapsed, INT_MAX)));
     }
     addrinfo *resolvedAddresses = addresses;
-    std::vector<addrinfo> filtered;
-    const bool allowCustomFakeIp = route.upstreamPort == 0;
-    for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
-        if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowCustomFakeIp)) {
-            continue;
-        }
-        filtered.push_back(*candidate);
-    }
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        filtered[i].ai_next = i + 1 < filtered.size() ? &filtered[i + 1] : nullptr;
-    }
-    addresses = filtered.empty() ? nullptr : &filtered[0];
-    if (addresses == nullptr) {
-        TraceIo(route, IoStage::DNS, EACCES);
-    }
-    const int connected = addresses != nullptr && Current(route, operationDeadline) && NowMs() < operationDeadline ?
-        DialAddresses(addresses, route, operationDeadline) : -1;
+    auto freeResolved = [&]() {
 #ifdef MUSE_OHOS_NETWORK_BINDING
-    if (route.upstreamPort == 0) {
-        OH_NetConn_FreeDnsResult(resolvedAddresses);
-    } else {
-        freeaddrinfo(resolvedAddresses);
-    }
+        if (route.upstreamPort == 0) {
+            OH_NetConn_FreeDnsResult(resolvedAddresses);
+        } else {
+            freeaddrinfo(resolvedAddresses);
+        }
 #else
-    freeaddrinfo(resolvedAddresses);
+        freeaddrinfo(resolvedAddresses);
 #endif
+    };
+    int connected = -1;
+    try {
+        std::vector<addrinfo> filtered;
+        size_t candidateCount = 0;
+        for (addrinfo *candidate = resolvedAddresses; candidate != nullptr;
+            candidate = candidate->ai_next) {
+            ++candidateCount;
+        }
+        filtered.reserve(candidateCount);
+        const bool allowCustomFakeIp = route.upstreamPort == 0;
+        for (addrinfo *candidate = resolvedAddresses; candidate != nullptr; candidate = candidate->ai_next) {
+            if (candidate->ai_addr == nullptr || NonPublicSockaddr(candidate->ai_addr, candidate->ai_addrlen, allowCustomFakeIp)) {
+                continue;
+            }
+            filtered.push_back(*candidate);
+        }
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            filtered[i].ai_next = i + 1 < filtered.size() ? &filtered[i + 1] : nullptr;
+        }
+        addresses = filtered.empty() ? nullptr : &filtered[0];
+        if (addresses == nullptr) {
+            TraceIo(route, IoStage::DNS, EACCES);
+        }
+        connected = addresses != nullptr && Current(route, operationDeadline) && NowMs() < operationDeadline ?
+            DialAddresses(addresses, route, operationDeadline) : -1;
+    } catch (const std::bad_alloc &) {
+        TraceIo(route, IoStage::DNS, ENOMEM);
+        freeResolved();
+        return -1;
+    }
+    freeResolved();
     return connected;
 }
 
@@ -759,14 +798,22 @@ bool ForbiddenDestination(std::string host)
     const bool documentation = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8;
     const bool discard = bytes[0] == 0x01 && bytes[1] == 0x00 &&
         std::all_of(bytes + 2, bytes + 8, [](unsigned char byte) { return byte == 0; });
+    const auto embeddedPrivate = [&](uint32_t ip) {
+        in_addr embedded{};
+        embedded.s_addr = htonl(ip);
+        return PrivateIpv4(embedded);
+    };
     if (zero || (std::all_of(bytes, bytes + 15, [](unsigned char byte) { return byte == 0; }) && bytes[15] == 1) ||
         (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) || bytes[0] == 0xff ||
-        compat || translated || nat64 || sixToFour || teredo || documentation || discard) return true;
-    const bool mapped = translated;
-    if (mapped) {
-        in_addr mapped4{};
-        std::memcpy(&mapped4.s_addr, bytes + 12, sizeof(mapped4.s_addr));
-        return PrivateIpv4(mapped4);
+        documentation || discard) return true;
+    if (compat || translated || nat64) {
+        return embeddedPrivate(ReadIpv4(bytes + 12));
+    }
+    if (sixToFour) {
+        return embeddedPrivate(ReadIpv4(bytes + 2));
+    }
+    if (teredo) {
+        return embeddedPrivate(ReadIpv4(bytes + 4)) || embeddedPrivate(~ReadIpv4(bytes + 12));
     }
     return false;
 }
@@ -1425,6 +1472,15 @@ void BlockWebEgressGate(bool handoff)
         gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
         gate.route.upstreamPort = -1;
         gate.waitingForRoute = true;
+        gate.routeChanged.notify_all();
+        return;
+    }
+    if (handoff && gate.waitingForRoute && gate.pausedProxyPort <= 0) {
+        // A repeated handoff while waiting for a direct route only extends the
+        // bounded pause. Re-blocking would advance the epoch and cut queued
+        // clients that are still eligible for the same direct route.
+        gate.waitingForRoute = true;
+        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
         gate.routeChanged.notify_all();
         return;
     }

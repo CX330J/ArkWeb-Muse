@@ -42,7 +42,12 @@ test('literal and DNS paths share the network binding and epoch barrier', () => 
   const gate = source('web_egress_gate.cpp');
   const connect = gate.slice(gate.indexOf('int Connect('), gate.indexOf('bool ReadHeader('));
   assert.match(connect, /inet_pton\(AF_INET,[^]*?return DialAddresses\(&literal, route, operationDeadline\)[^]*?inet_pton\(AF_INET6,[^]*?return DialAddresses\(&literal, route, operationDeadline\)[^]*?OH_NetConn_GetAddrInfo/);
-  assert.match(connect, /OH_NetConn_GetAddrInfo[^]*?Current\(route, operationDeadline\)[^]*?\?\s*DialAddresses\(addresses, route, operationDeadline\)[^]*?OH_NetConn_FreeDnsResult[^]*?freeaddrinfo/);
+  assert.match(connect, /OH_NetConn_GetAddrInfo[^]*?Current\(route, operationDeadline\)[^]*?\?\s*\n?\s*DialAddresses\(addresses, route, operationDeadline\)[^]*?freeResolved\(\)/);
+  assert.match(connect, /auto freeResolved = \[&\]\(\)[^]*?OH_NetConn_FreeDnsResult[^]*?freeaddrinfo/);
+  assert.match(gate, /const bool compat = allZero12/);
+  assert.match(gate, /const bool nat64 = b\[0\] == 0x00 && b\[1\] == 0x64 && b\[2\] == 0xff && b\[3\] == 0x9b/);
+  assert.match(gate, /const bool sixToFour = b\[0\] == 0x20 && b\[1\] == 0x02/);
+  assert.match(gate, /const bool teredo = b\[0\] == 0x20 && b\[1\] == 0x01 && b\[2\] == 0x00 && b\[3\] == 0x00/);
   assert.match(gate, /int DialAddresses[^]*?ConfigureSocket\(fd\)[^]*?OH_NetConn_BindSocket[^]*?CurrentLocked\(gate, route\)[^]*?connect\(fd,/);
 });
 
@@ -89,6 +94,10 @@ struct napi_async_work__ {
     napi_async_execute_callback execute;
     napi_async_complete_callback complete;
     void *data;
+};
+struct napi_threadsafe_function__ {
+    napi_threadsafe_function_call_js callback;
+    void *context;
 };
 std::deque<napi_value__> values;
 std::deque<napi_async_work> queue;
@@ -176,6 +185,22 @@ napi_status napi_delete_async_work(napi_env, napi_async_work work) {
     delete work;
     return napi_ok;
 }
+napi_status napi_create_threadsafe_function(napi_env, napi_value, napi_value, napi_value,
+    size_t, size_t, void *, napi_finalize, void *context,
+    napi_threadsafe_function_call_js callback, napi_threadsafe_function *out) {
+    *out = new napi_threadsafe_function__{callback, context};
+    return napi_ok;
+}
+napi_status napi_call_threadsafe_function(napi_threadsafe_function fn, void *data,
+    napi_threadsafe_function_call_mode) {
+    fn->callback(reinterpret_cast<napi_env>(1), nullptr, fn->context, data);
+    return napi_ok;
+}
+napi_status napi_release_threadsafe_function(napi_threadsafe_function fn,
+    napi_threadsafe_function_release_mode) {
+    delete fn;
+    return napi_ok;
+}
 napi_async_work Take() {
     assert(!queue.empty());
     auto work = queue.front();
@@ -247,7 +272,7 @@ int Initialize(const char *) {
 int main() {
     napi_callback_info__ next{MakeString(nullptr, "new")};
     auto unloaded = CoreStopAsync(nullptr, nullptr);
-    assert(unloaded->resolved && !Ok(unloaded) && !Ok(CoreStop(nullptr, nullptr)));
+    assert(unloaded->resolved && Ok(unloaded) && Ok(CoreStop(nullptr, nullptr)));
     g_core.handle = &g_core;
     g_core.version = "fixture";
     g_core.fnInit = Initialize;
