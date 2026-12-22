@@ -317,9 +317,12 @@ async function gcmEncrypt(nonce: Uint8Array, plain: Uint8Array): Promise<Uint8Ar
     properties: makeSessionProperties(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_ENCRYPT, nonce),
     inData: workingPlain
   };
+  let sessionHandle: huks.HuksSessionHandle | null = null;
+  let finishCompleted: boolean = false;
   try {
-    const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
+    sessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
     const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
+    finishCompleted = true;
     const outData: Uint8Array | undefined = result.outData;
     if (outData === undefined || outData.length === 0) {
       throw new Error('HuksVault: HUKS encrypt produced no output data');
@@ -330,6 +333,13 @@ async function gcmEncrypt(nonce: Uint8Array, plain: Uint8Array): Promise<Uint8Ar
     // vault stays fail-closed. Swallowing here would return bogus ciphertext.
     throw err as Error;
   } finally {
+    if (sessionHandle !== null && !finishCompleted) {
+      try {
+        await huks.abortSession(sessionHandle.handle, options);
+      } catch (err) {
+        appLogger.warn(TAG, 'HUKS encrypt session abort failed');
+      }
+    }
     workingPlain.fill(0);
   }
 }
@@ -350,9 +360,12 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
     properties: props,
     inData: cipherOnly
   };
+  let sessionHandle: huks.HuksSessionHandle | null = null;
+  let finishCompleted: boolean = false;
   try {
-    const sessionHandle: huks.HuksSessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
+    sessionHandle = await huks.initSession(VAULT_KEY_ALIAS, options);
     const result: huks.HuksReturnResult = await huks.finishSession(sessionHandle.handle, options);
+    finishCompleted = true;
     const outData: Uint8Array | undefined = result.outData;
     if (outData === undefined || outData.length === 0) {
       throw new Error('HuksVault: HUKS decrypt produced no output data');
@@ -363,6 +376,13 @@ async function gcmDecrypt(nonce: Uint8Array, combined: Uint8Array): Promise<Uint
     // plaintext (that would silently drop an account session).
     throw err as Error;
   } finally {
+    if (sessionHandle !== null && !finishCompleted) {
+      try {
+        await huks.abortSession(sessionHandle.handle, options);
+      } catch (err) {
+        appLogger.warn(TAG, 'HUKS decrypt session abort failed');
+      }
+    }
     aeadTag.fill(0);
     cipherOnly.fill(0);
   }
