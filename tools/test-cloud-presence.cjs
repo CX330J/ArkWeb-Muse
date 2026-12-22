@@ -245,6 +245,17 @@ async function waitFor(predicate, label) {
     assert.equal(await unconfigured.shouldPublishUnidentifiedReply('p1'), true);
     assert.equal(await unconfigured.claimLocalReply('p1', handled), true);
   });
+  await test('unconfirmed cloud reply status falls back to local publication', async () => {
+    gateOpen = false;
+    try {
+      assert.equal(await service.shouldPublishUnidentifiedReply('p1'), true);
+    } finally {
+      gateOpen = true;
+    }
+    const before = requests.length;
+    assert.equal(await service.shouldPublishUnidentifiedReply('p1'), false);
+    assert.equal(requests.length, before + 1);
+  });
   await test('a later enabled account source cannot bypass claims or lose the successful local ACK', async () => {
     sourceEnabled = false;
     await service.refreshStatus('p1');

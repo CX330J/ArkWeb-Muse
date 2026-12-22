@@ -734,8 +734,10 @@ export class CloudPushService {
         http.RequestMethod.GET, binding.credential);
       return status.replyEnabled !== true;
     } catch (err) {
-      CoreServices.logger.warn('CloudPush', 'reply source status unavailable; cloud delivery retained');
-      return false;
+      // Cloud delivery is not confirmed when the status query fails; suppress
+      // local publication only when the gateway explicitly confirms replyEnabled.
+      CoreServices.logger.warn('CloudPush', 'reply source status unavailable; local publication retained');
+      return true;
     }
   }
 
