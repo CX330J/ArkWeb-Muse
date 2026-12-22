@@ -54,6 +54,7 @@ interface WebThemeReport {
   epoch: number;
 }
 const TRANSIENT_REMAINING_QUERY_TIMEOUT_MS: number = 1000;
+const LOAD_CONTENT_RETRY_DELAYS_MS: Array<number> = [100, 400];
 
 /** Default for US_LOCALE_FORCE_ENABLED before preferences exist. */
 const US_LOCALE_DEFAULT: boolean = true;
@@ -204,6 +205,9 @@ export default class EntryAbility extends UIAbility {
   private bottomInsetMeasured: boolean = false;
   /** True once loadContent succeeded — window APIs are safe to re-apply. */
   private contentLoaded: boolean = false;
+  private contentLoadAttempt: number = 0;
+  private contentLoadRetryTimer: number = -1;
+  private activeLoadContentStage: window.WindowStage | null = null;
   private pushTokenSubscribed: boolean = false;
   private pushTokenRequestInFlight: boolean = false;
   private pushTokenRequestStarted: boolean = false;
@@ -312,33 +316,98 @@ export default class EntryAbility extends UIAbility {
       this.applyWindowChrome(windowClass);
     }
 
-    windowStage.loadContent('pages/Index', (err: BusinessError) => {
-      if (err && err.code !== 0) {
-        appLogger.errorObject(TAG, 'loadContent failed', err);
-        return;
-      }
-      appLogger.info(TAG, 'loadContent ok');
-      // A stage destroyed or replaced before the async callback settles must
-      // never re-apply chrome or republish metrics for a dead window.
-      if (windowClass === null || this.mainWindow !== windowClass) {
-        return;
-      }
-      this.contentLoaded = true;
-      // The window is fully alive only now: re-publish metrics/insets (the
-      // early UIContext px2vp can fail with 1300002) and re-assert the
-      // immersive chrome / window background that failed pre-first-frame.
-      this.publishWindowMetrics(windowClass);
-      this.publishAvoidAreaInsets(windowClass);
-      this.reapplyWindowChrome();
-      // Keyboard avoidance is a UIContext call; after content load is the
-      // safe point and does not block first frame.
-      this.applyKeyboardAvoidMode(windowClass);
-      windowClass.getUIContext().postFrameCallback(new PushTokenFrameCallback((): void => {
-        if (this.mainWindow === windowClass && this.contentLoaded) {
-          this.startPushTokenInitialization();
+    this.cancelLoadContentRetry();
+    this.activeLoadContentStage = windowStage;
+    this.loadContentWithRetry(windowStage, windowClass);
+  }
+
+  private loadContentWithRetry(windowStage: window.WindowStage, windowClass: window.Window | null): void {
+    if (this.activeLoadContentStage !== windowStage) {
+      return;
+    }
+    this.contentLoadAttempt++;
+    let callbackHandled: boolean = false;
+    try {
+      windowStage.loadContent('pages/Index', (err: BusinessError) => {
+        if (callbackHandled) {
+          return;
         }
-      }));
-    });
+        callbackHandled = true;
+        if (this.activeLoadContentStage !== windowStage) {
+          return;
+        }
+        if (err && err.code !== 0) {
+          appLogger.errorObject(TAG, 'loadContent failed on attempt ' + this.contentLoadAttempt.toString(), err);
+          this.scheduleLoadContentRetry(windowStage, windowClass);
+          return;
+        }
+        appLogger.info(TAG, 'loadContent ok');
+        this.activeLoadContentStage = null;
+        this.contentLoadAttempt = 0;
+        // A stage destroyed or replaced before the async callback settles must
+        // never re-apply chrome or republish metrics for a dead window.
+        if (windowClass === null || this.mainWindow !== windowClass) {
+          return;
+        }
+        this.contentLoaded = true;
+        // The window is fully alive only now: re-publish metrics/insets (the
+        // early UIContext px2vp can fail with 1300002) and re-assert the
+        // immersive chrome / window background that failed pre-first-frame.
+        this.publishWindowMetrics(windowClass);
+        this.publishAvoidAreaInsets(windowClass);
+        this.reapplyWindowChrome();
+        // Keyboard avoidance is a UIContext call; after content load is the
+        // safe point and does not block first frame.
+        this.applyKeyboardAvoidMode(windowClass);
+        windowClass.getUIContext().postFrameCallback(new PushTokenFrameCallback((): void => {
+          if (this.mainWindow === windowClass && this.contentLoaded) {
+            this.startPushTokenInitialization();
+          }
+        }));
+      });
+    } catch (err) {
+      if (!callbackHandled && this.activeLoadContentStage === windowStage) {
+        callbackHandled = true;
+        appLogger.errorObject(TAG, 'loadContent threw on attempt ' + this.contentLoadAttempt.toString(), err as Object);
+        this.scheduleLoadContentRetry(windowStage, windowClass);
+      }
+    }
+  }
+
+  private scheduleLoadContentRetry(windowStage: window.WindowStage, windowClass: window.Window | null): void {
+    if (this.contentLoadRetryTimer >= 0) {
+      clearTimeout(this.contentLoadRetryTimer);
+      this.contentLoadRetryTimer = -1;
+    }
+    const retryIndex: number = this.contentLoadAttempt - 1;
+    if (retryIndex >= LOAD_CONTENT_RETRY_DELAYS_MS.length) {
+      this.activeLoadContentStage = null;
+      appLogger.error(TAG, 'loadContent exhausted bounded retries; terminating ability');
+      try {
+        this.context.terminateSelf().catch((err: Object): void => {
+          appLogger.errorObject(TAG, 'terminateSelf after loadContent failure failed', err);
+        });
+      } catch (err) {
+        appLogger.errorObject(TAG, 'terminateSelf after loadContent failure threw', err as Object);
+      }
+      return;
+    }
+    const retryDelayMs: number = LOAD_CONTENT_RETRY_DELAYS_MS[retryIndex];
+    this.contentLoadRetryTimer = setTimeout((): void => {
+      this.contentLoadRetryTimer = -1;
+      if (this.activeLoadContentStage === windowStage) {
+        this.loadContentWithRetry(windowStage, windowClass);
+      }
+    }, retryDelayMs);
+  }
+
+  private cancelLoadContentRetry(): void {
+    if (this.contentLoadRetryTimer >= 0) {
+      clearTimeout(this.contentLoadRetryTimer);
+      this.contentLoadRetryTimer = -1;
+    }
+    this.activeLoadContentStage = null;
+    this.contentLoadAttempt = 0;
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
@@ -502,6 +571,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    this.cancelLoadContentRetry();
     this.detachWindowListeners();
     this.mainWindow = null;
     this.contentLoaded = false;
@@ -513,6 +583,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.cancelLoadContentRetry();
     releaseDevicePushTokenContext(this.context);
     this.abilityVisible = false;
     this.cancelBackgroundTailDelay();

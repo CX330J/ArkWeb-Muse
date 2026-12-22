@@ -83,6 +83,8 @@ function portCases() {
       const api = compile(section(service, 'export async function applyPendingCapsuleRestore('), {
         PENDING_RESTORE: '/restore', SUB_DIR: 'subs', KEY_AUTO_SCHEDULE: 'schedule', KEY_REGISTRY: 'registry', KEY_ACTIVE_ID: 'active',
         fileExists: async () => true, readText: async () => '{}', readCapsuleSnapshot: () => snapshot,
+        parsePendingRestoreText: () => snapshot,
+        quarantinePendingRestore: async () => {},
         resolveListenerPorts: settings.resolveListenerPorts,
         CAPSULE_FIELDS: [{ id: 'mixedPort', key: 'mixed' }, { id: 'controllerPort', key: 'controller' }],
         getStore: () => ({ putSync: (k, v) => writes.set(k, v), deleteSync: k => writes.delete(k),
