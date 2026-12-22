@@ -21,8 +21,8 @@ const TAG: string = 'PrefsStore';
 /** Preferences file name (appears as `arkweb_muse_prefs` under app data). */
 export const PREFS_FILE_NAME: string = 'arkweb_muse_prefs';
 
-interface DurableStringWrite {
-  previous: string | null;
+interface DurableWrite {
+  previous: string | number | null;
   flushed: Promise<number>;
 }
 
@@ -42,7 +42,7 @@ export class PreferencesStore implements IPreferencesStore {
    */
   private flushInFlight: Promise<number> | null = null;
   private writeRevision: number = 0;
-  private readonly durableWrites: Map<string, DurableStringWrite> = new Map();
+  private readonly durableWrites: Map<string, DurableWrite> = new Map();
 
   /**
    * Idempotent async init. Accepts the broad `common.Context` contract type
@@ -81,7 +81,7 @@ export class PreferencesStore implements IPreferencesStore {
   async putStringDurable(key: string, value: string): Promise<void> {
     const store: preferences.Preferences | null = this.store;
     if (store === null) { throw new Error('存储尚未就绪，已中止操作，请重试'); }
-    let pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    let pending: DurableWrite | undefined = this.durableWrites.get(key);
     while (pending !== undefined) {
       await pending.flushed;
       pending = this.durableWrites.get(key);
@@ -93,7 +93,7 @@ export class PreferencesStore implements IPreferencesStore {
       const previous: string | null = typeof prior === 'string' &&
         (prior.length > 0 || store.hasSync?.(key) === true) ? prior : null;
       store.putSync(key, value);
-      const write: DurableStringWrite = { previous: previous, flushed: this.scheduleFlush() };
+      const write: DurableWrite = { previous: previous, flushed: this.scheduleFlush() };
       const revision: number = this.writeRevision;
       this.durableWrites.set(key, write);
       if ((await write.flushed) < revision) {
@@ -116,12 +116,32 @@ export class PreferencesStore implements IPreferencesStore {
 
   async putNumberDurable(key: string, value: number): Promise<void> {
     const store: preferences.Preferences = this.requireReadyStore();
+    let pending: DurableWrite | undefined = this.durableWrites.get(key);
+    while (pending !== undefined) {
+      await pending.flushed;
+      pending = this.durableWrites.get(key);
+    }
     try {
+      const prior: preferences.ValueType | undefined = store.getSync?.(key, 0);
+      const previous: number | null = typeof prior === 'number' &&
+        (prior !== 0 || store.hasSync?.(key) === true) ? prior : null;
       store.putSync(key, value);
-      await this.flushDurable();
+      const write: DurableWrite = { previous: previous, flushed: this.scheduleFlush() };
+      const revision: number = this.writeRevision;
+      this.durableWrites.set(key, write);
+      if ((await write.flushed) < revision) {
+        if (previous === null) {
+          store.deleteSync(key);
+        } else {
+          store.putSync(key, previous);
+        }
+        throw new Error('Preferences flush failed');
+      }
     } catch (err) {
       appLogger.error(TAG, 'durable number write failed; key=' + key);
       throw new Error('关键状态保存失败，已中止操作，请重试');
+    } finally {
+      this.durableWrites.delete(key);
     }
   }
 
@@ -133,9 +153,9 @@ export class PreferencesStore implements IPreferencesStore {
   }
 
   getString(key: string, fallback: string): string {
-    const pending: DurableStringWrite | undefined = this.durableWrites.get(key);
+    const pending: DurableWrite | undefined = this.durableWrites.get(key);
     if (pending !== undefined) {
-      return pending.previous !== null ? pending.previous : fallback;
+      return typeof pending.previous === 'string' ? pending.previous : fallback;
     }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
@@ -156,16 +176,14 @@ export class PreferencesStore implements IPreferencesStore {
       this.warnNotReady('putString', key);
       return;
     }
-    try {
-      store.putSync(key, value);
-    } catch (err) {
-      appLogger.errorObject(TAG, 'putString failed for ' + key, err as Object);
-      return;
-    }
-    await this.scheduleFlush();
+    await this.putStringDurable(key, value);
   }
 
   getNumber(key: string, fallback: number): number {
+    const pending: DurableWrite | undefined = this.durableWrites.get(key);
+    if (pending !== undefined) {
+      return typeof pending.previous === 'number' ? pending.previous : fallback;
+    }
     const store: preferences.Preferences | null = this.store;
     if (store === null) {
       this.warnNotReady('getNumber', key);

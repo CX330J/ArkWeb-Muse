@@ -124,7 +124,72 @@ const SessionIsolator = createClass(
   assert.equal(missingRestore.restoreHealthy, true, 'a real missing vault is a healthy fresh session');
 
   assert.match(repositorySource, /loadVaultLocked\(profileId: string\)[\s\S]*?return this\.loadVaultStrictLocked\(profileId\);/);
-  console.log('PASS Muse vault durability regressions');
+  const prefsFile = path.join(root, 'core/storage/PreferencesStore.ets');
+  const prefsMethods = [
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'putString'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'getString'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'putStringDurable'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'getNumber'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'putNumber'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'putNumberDurable'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'requireReadyStore'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'scheduleFlush'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'drainFlush'),
+    methodSource('core/storage/PreferencesStore.ets', 'PreferencesStore', 'flushDurable')
+  ].join('\n');
+  const PreferencesStore = createClass(
+    'class PreferencesStore {\n' +
+      'constructor() { this.store = null; this.flushInFlight = null; this.writeRevision = 0; this.durableWrites = new Map(); }\n' +
+      prefsMethods +
+      '\n}\nmodule.exports = PreferencesStore;',
+    prefsFile,
+    { TAG: 'PrefsStore', appLogger: { error() {}, errorObject() {}, warn() {} } }
+  );
+  const memory = new Map([['epoch', 7], ['registry', 'before']]);
+  let disk = new Map(memory);
+  let failFlush = true;
+  const preferences = new PreferencesStore();
+  preferences.store = {
+    putSync(key, value) { memory.set(key, value); },
+    deleteSync(key) { memory.delete(key); },
+    getSync(key, fallback) { return memory.has(key) ? memory.get(key) : fallback; },
+    hasSync(key) { return memory.has(key); },
+    async flush() {
+      if (failFlush) throw new Error('synthetic disk failure');
+      disk = new Map(memory);
+    }
+  };
+  await assert.rejects(preferences.putNumberDurable('epoch', 8), /关键状态保存失败/,
+    'putNumberDurable reports a failed disk flush');
+  assert.equal(memory.get('epoch'), 7,
+    'putNumberDurable restores the prior number in memory when the flush fails');
+  failFlush = false;
+  await preferences.putNumber('unrelated', 1);
+  assert.equal(disk.get('epoch'), 7,
+    'a later unrelated flush cannot commit a rejected number draft');
+
+  failFlush = true;
+  await assert.rejects(preferences.putNumberDurable('newEpoch', 9), /关键状态保存失败/,
+    'putNumberDurable reports a failed first write');
+  assert.equal(memory.has('newEpoch'), false,
+    'a failed number write for an absent key is removed from memory');
+
+  failFlush = true;
+  await assert.rejects(preferences.putString('registry', 'after'), /关键状态保存失败/,
+    'putString observes a failed durable flush');
+  assert.equal(memory.get('registry'), 'before',
+    'putString restores the prior string in memory when the flush fails');
+
+  memory.set('counter', 1);
+  disk = new Map(memory);
+  const first = preferences.putNumberDurable('counter', 2);
+  const second = preferences.putNumberDurable('counter', 3);
+  await assert.rejects(first, /关键状态保存失败/);
+  await assert.rejects(second, /关键状态保存失败/);
+  assert.equal(memory.get('counter'), 1,
+    'same-key durable number writes roll back serially to the last committed value');
+
+  console.log('PASS Muse vault and preference durability regressions');
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
