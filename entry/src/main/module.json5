@@ -91,8 +91,7 @@
             "uris": [
               {
                 "scheme": "musearkweb",
-                "host": "conversation",
-                "pathStartWith": "/v1/"
+                "host": "conversation"
               }
             ]
           },
@@ -126,8 +125,7 @@
             "uris": [
               {
                 "scheme": "musearkweb",
-                "host": "push",
-                "pathStartWith": "/"
+                "host": "push"
               }
             ]
           },
@@ -142,8 +140,7 @@
             "uris": [
               {
                 "scheme": "musearkweb",
-                "host": "thread",
-                "pathStartWith": "/"
+                "host": "thread"
               },
               {
                 "scheme": "musearkweb",
