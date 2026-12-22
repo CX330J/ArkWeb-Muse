@@ -169,15 +169,25 @@ function stripTrailingComment(value: string): string {
 
 /** Extract a scalar `key: value` from YAML lines (empty when absent). */
 export function yamlScalar(lines: Array<string>, key: string): string {
+  let blockScalarColumn: number = -1;
   for (const line of lines) {
-    let trimmed = line.trim();
+    const trimmed: string = line.trim();
+    const indent: number = line.length - line.trimStart().length;
+    if (blockScalarColumn >= 0) {
+      if (trimmed.length === 0 || indent > blockScalarColumn) {
+        continue;
+      }
+      blockScalarColumn = -1;
+    }
+    const scalarColumn: number = blockScalarKeyColumn(trimmed, indent);
+    let entry: string = trimmed;
     // ChainBuilder transit/landing blocks are YAML list items (`- name: ...`);
     // strip the dash so the same scalar reader works for both styles.
-    if (trimmed.startsWith('- ')) {
-      trimmed = trimmed.substring(2).trim();
+    if (entry.startsWith('- ')) {
+      entry = entry.substring(2).trim();
     }
-    if (trimmed.startsWith(key + ':')) {
-      const raw: string = stripTrailingComment(trimmed.substring(key.length + 1).trim()).trim();
+    if (entry.startsWith(key + ':')) {
+      const raw: string = stripTrailingComment(entry.substring(key.length + 1).trim()).trim();
       if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
         return unescapeDoubleQuoted(raw.substring(1, raw.length - 1));
       }
@@ -187,8 +197,64 @@ export function yamlScalar(lines: Array<string>, key: string): string {
       }
       return raw;
     }
+    if (scalarColumn >= 0) {
+      blockScalarColumn = scalarColumn;
+    }
   }
   return '';
+}
+
+export function hasBlockScalarField(lines: Array<string>, key: string): boolean {
+  let blockScalarColumn: number = -1;
+  for (const line of lines) {
+    const trimmed: string = line.trim();
+    const indent: number = line.length - line.trimStart().length;
+    if (blockScalarColumn >= 0) {
+      if (trimmed.length === 0 || indent > blockScalarColumn) {
+        continue;
+      }
+      blockScalarColumn = -1;
+    }
+    let entry: string = trimmed;
+    if (entry.startsWith('- ')) {
+      entry = entry.substring(2).trim();
+    }
+    if (entry.startsWith(key + ':')) {
+      const raw: string = stripTrailingComment(entry.substring(key.length + 1).trim()).trim();
+      return YAML_BLOCK_SCALAR_HEADER_RE.test(raw);
+    }
+    const scalarColumn: number = blockScalarKeyColumn(trimmed, indent);
+    if (scalarColumn >= 0) {
+      blockScalarColumn = scalarColumn;
+    }
+  }
+  return false;
+}
+
+const YAML_BLOCK_SCALAR_HEADER_RE: RegExp =
+  /^(?:[!&][^ \t]*[ \t]+)*[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$/;
+const YAML_KEY_SEPARATOR_RE: RegExp = /:[ \t]/;
+
+function blockScalarKeyColumn(trimmed: string, indent: number): number {
+  let body: string = trimmed;
+  let column: number = indent;
+  while (body.startsWith('- ')) {
+    const rest: string = body.substring(1);
+    const entry: string = rest.trimStart();
+    if (YAML_BLOCK_SCALAR_HEADER_RE.test(entry)) {
+      return column;
+    }
+    column += 1 + rest.length - entry.length;
+    body = entry;
+  }
+  if (body.startsWith('#')) {
+    return -1;
+  }
+  const separator: RegExpExecArray | null = YAML_KEY_SEPARATOR_RE.exec(body);
+  if (separator === null) {
+    return -1;
+  }
+  return YAML_BLOCK_SCALAR_HEADER_RE.test(body.substring(separator.index + 1).trim()) ? column : -1;
 }
 
 /** Does the proxy have a non-empty `dialer-proxy:`? */
@@ -296,7 +362,7 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
   for (const pair of ctx.pairs) {
     // 2. dialer-proxy resolves to an emitted transit (dangling-ref check).
     const target = yamlScalar(pair.landingYamlLines, 'dialer-proxy');
-    if (target.length === 0) {
+    if (target.length === 0 || target === pair.chainName) {
       issues.push(issue(ISSUE_DANGLING_DIALER_PROXY, pair.chainName, 'chain is missing dialer-proxy'));
     } else if (!transitNames.has(target)) {
       issues.push(issue(ISSUE_DANGLING_DIALER_PROXY, pair.chainName,
@@ -306,8 +372,10 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
     if (hasDialerProxy(pair.transitYamlLines)) {
       issues.push(issue(ISSUE_DEPTH_3, pair.transitName, 'transit proxy is itself chained'));
     }
-    // 4. Optional strict protocol gate.
-    if (ctx.strictProtocolGate && !passesProtocolGate(pair.transitYamlLines)) {
+    const transitType: string = yamlScalar(pair.transitYamlLines, 'type').trim().toLowerCase();
+    if (hasBlockScalarField(pair.transitYamlLines, 'type') ||
+      transitType === 'direct' || transitType === 'relay' ||
+      (ctx.strictProtocolGate && !passesProtocolGate(pair.transitYamlLines))) {
       issues.push(issue(ISSUE_PROTOCOL_GATE, pair.transitName, 'transit protocol not chain-compatible'));
     }
   }
