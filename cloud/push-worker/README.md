@@ -40,14 +40,14 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 
 The `installationId` is exactly 32 lowercase hexadecimal characters. Install credentials are exactly 64 lowercase hexadecimal characters. Pairing codes are eight characters in the form `XXXX-XXXX` using `[A-HJ-NP-Z2-9]`. Notification titles are limited to 100 characters, bodies to 1000 characters, and `threadId` must match `^[A-Za-z0-9_-]{1,128}$`.
 
-`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited`. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
+`showBody: false` replaces the body sent to Huawei with `你有一条新的 Muse 通知。`. `enabled: false` returns `409 notifications_disabled`. Minute or daily quota exhaustion returns `429 rate_limited` with numeric `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset` headers. Pairing claims use a 60-token bucket per client key that refills at one failed claim per second; over-limit responses use the same headers and do not impose a longer lock. The Huawei click action is `musearkweb://thread/<threadId>` when a thread is supplied and `musearkweb://main` otherwise; every notification uses `foregroundShow: false`, the configured category, and `ttl: 600`.
 
 ## Security model
 
 - D1 stores SHA-256 hashes of install credentials, pairing codes, and device keys; plaintext credentials are returned only at their intended client handoff.
 - Push tokens, notification titles, and notification bodies are AES-256-GCM encrypted with `TOKEN_ENCRYPTION_KEY` and authenticated with field-specific associated data.
 - A claim revokes the previous active device key for the installation. Device-key authorization is installation-scoped, and a revoked key cannot send notifications.
-- Pairing claims are locked after eight failed attempts from the same client key within 60 seconds, with a five-minute lockout.
+- Pairing-claim failure counts are scoped to the client key and use a 60-token bucket with one token refilled per second, without a five-minute lockout.
 - `/mcp` never reads credentials from URL query strings or paths. It requires a device-key Bearer header and validates an optional same-origin `Origin` header.
 - Error responses contain stable error codes or sanitized Huawei provider codes only. Logs and responses never include tokens, credentials, private keys, pairing codes, or device keys.
 

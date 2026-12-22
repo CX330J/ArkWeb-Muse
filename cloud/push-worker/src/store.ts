@@ -2,8 +2,7 @@ import { randomBytes, randomHex, sha256Hex, TokenCipher, encodeBase64Url } from 
 
 export const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const PAIRING_ATTEMPT_WINDOW = 60;
-export const PAIRING_ATTEMPT_LIMIT = 8;
-export const PAIRING_LOCK_SECONDS = 300;
+export const PAIRING_ATTEMPT_LIMIT = 60;
 export const NOTIFY_TTL = 600;
 export const NOTIFY_LOG_RETENTION = 7 * 86400;
 export const GENERIC_BODY = '你有一条新的 Muse 通知。';
@@ -36,6 +35,8 @@ interface PairingAttemptRow extends D1Record {
 interface CountRow extends D1Record {
   daily: number | null;
   minute: number | null;
+  daily_oldest: number | null;
+  minute_oldest: number | null;
 }
 
 export interface NotifyStatus {
@@ -59,8 +60,12 @@ export interface NotificationJob {
 }
 
 export type PairingClaim = { outcome: 'ok'; deviceKey: string } | {
-  outcome: 'invalid_pairing' | 'rate_limited';
+  outcome: 'invalid_pairing';
   deviceKey: '';
+} | {
+  outcome: 'rate_limited';
+  deviceKey: '';
+  retryAfterSeconds: number;
 };
 
 export class NotifyStore {
@@ -265,50 +270,67 @@ export class NotifyStore {
     return { code, expiresAt };
   }
 
-  private async pairingRateLimited(clientHash: string, now: number): Promise<boolean> {
+  private async pairingRateLimited(
+    clientHash: string,
+    now: number,
+  ): Promise<{ limited: boolean; retryAfterSeconds: number }> {
     const row = await this.db.prepare(
       `SELECT window_started_at, attempts, locked_until
        FROM notify_pairing_attempts WHERE client_hash = ?`,
     ).bind(clientHash).first<PairingAttemptRow>();
-    if (!row) {
-      return false;
+    let tokens = PAIRING_ATTEMPT_LIMIT;
+    if (row && row.window_started_at > now - PAIRING_ATTEMPT_WINDOW) {
+      if (row.locked_until > 0 && row.locked_until <= now) {
+        tokens = Math.min(PAIRING_ATTEMPT_LIMIT, row.attempts + Math.max(0, now - row.locked_until));
+      } else if (row.locked_until === 0) {
+        tokens = Math.min(
+          PAIRING_ATTEMPT_LIMIT,
+          PAIRING_ATTEMPT_LIMIT - row.attempts + Math.max(0, now - row.window_started_at),
+        );
+      }
     }
-    if (row.locked_until > now) {
-      return true;
-    }
-    return row.window_started_at > now - PAIRING_ATTEMPT_WINDOW
-      && row.attempts >= PAIRING_ATTEMPT_LIMIT;
+    const limited = tokens < 1;
+    return {
+      limited,
+      retryAfterSeconds: limited ? Math.max(1, Math.ceil(1 - tokens)) : 0,
+    };
   }
 
   private async recordPairingFailure(clientHash: string, now: number): Promise<void> {
-    const row = await this.db.prepare(
-      `SELECT window_started_at, attempts FROM notify_pairing_attempts
-       WHERE client_hash = ?`,
-    ).bind(clientHash).first<Pick<PairingAttemptRow, 'window_started_at' | 'attempts'>>();
-    if (!row || row.window_started_at <= now - PAIRING_ATTEMPT_WINDOW) {
-      await this.db.prepare(
-        `INSERT INTO notify_pairing_attempts
-         (client_hash, window_started_at, attempts, locked_until)
-         VALUES (?, ?, 1, 0)
-         ON CONFLICT (client_hash) DO UPDATE SET
-           window_started_at = excluded.window_started_at,
-           attempts = 1,
-           locked_until = 0`,
-      ).bind(clientHash, now).run();
-      return;
-    }
-    const attempts = row.attempts + 1;
-    const lockedUntil = attempts >= PAIRING_ATTEMPT_LIMIT ? now + PAIRING_LOCK_SECONDS : 0;
     await this.db.prepare(
-      `UPDATE notify_pairing_attempts SET attempts = ?, locked_until = ?
-       WHERE client_hash = ?`,
-    ).bind(attempts, lockedUntil, clientHash).run();
+      `INSERT INTO notify_pairing_attempts
+       (client_hash, window_started_at, attempts, locked_until)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (client_hash) DO UPDATE SET
+         attempts = MAX(0, MIN(?, CASE
+           WHEN notify_pairing_attempts.window_started_at <= excluded.window_started_at - ? THEN ?
+           WHEN notify_pairing_attempts.locked_until > excluded.window_started_at THEN ?
+           WHEN notify_pairing_attempts.locked_until > 0 THEN
+             notify_pairing_attempts.attempts + MAX(0, excluded.window_started_at - notify_pairing_attempts.locked_until)
+           ELSE
+             ? - notify_pairing_attempts.attempts
+             + MAX(0, excluded.window_started_at - notify_pairing_attempts.window_started_at)
+         END) - 1),
+         window_started_at = excluded.window_started_at,
+         locked_until = excluded.locked_until`,
+    ).bind(
+      clientHash,
+      now,
+      PAIRING_ATTEMPT_LIMIT - 1,
+      now,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_WINDOW,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_LIMIT,
+      PAIRING_ATTEMPT_LIMIT,
+    ).run();
   }
 
   public async claimPairing(code: string, now: number, clientKey: string): Promise<PairingClaim> {
     const clientHash = await this.clientHash(clientKey);
-    if (await this.pairingRateLimited(clientHash, now)) {
-      return { outcome: 'rate_limited', deviceKey: '' };
+    const rateLimit = await this.pairingRateLimited(clientHash, now);
+    if (rateLimit.limited) {
+      return { outcome: 'rate_limited', deviceKey: '', retryAfterSeconds: rateLimit.retryAfterSeconds };
     }
     const codeHash = await this.hash(code);
     const pairing = await this.db.prepare(
@@ -380,7 +402,14 @@ export class NotifyStore {
     now: number,
     dailyLimit: number,
     minuteLimit: number,
-  ): Promise<{ status: 'ok' | 'invalid_credential' | 'notifications_disabled' | 'rate_limited'; job?: NotificationJob }> {
+  ): Promise<{
+    status: 'ok' | 'invalid_credential' | 'notifications_disabled';
+    job?: NotificationJob;
+  } | {
+    status: 'rate_limited';
+    limit: number;
+    retryAfterSeconds: number;
+  }> {
     const keyHash = await this.hash(deviceKey);
     const key = await this.db.prepare(
       `SELECT installation_id FROM notify_device_keys
@@ -407,11 +436,23 @@ export class NotifyStore {
     const counts = await this.db.prepare(
       `SELECT
          SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS daily,
-         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute
+         SUM(CASE WHEN created_at > ? THEN 1 ELSE 0 END) AS minute,
+         MIN(CASE WHEN created_at > ? THEN created_at END) AS daily_oldest,
+         MIN(CASE WHEN created_at > ? THEN created_at END) AS minute_oldest
        FROM notify_log WHERE installation_id = ?`,
-    ).bind(now - 86400, now - 60, key.installation_id).first<CountRow>();
-    if ((counts?.daily ?? 0) >= dailyLimit || (counts?.minute ?? 0) >= minuteLimit) {
-      return { status: 'rate_limited' };
+    ).bind(now - 86400, now - 60, now - 86400, now - 60, key.installation_id).first<CountRow>();
+    const daily = counts?.daily ?? 0;
+    const minute = counts?.minute ?? 0;
+    const dailyReset = daily >= dailyLimit
+      ? Math.max(1, (counts?.daily_oldest ?? now) + 86400 - now)
+      : 0;
+    const minuteReset = minute >= minuteLimit
+      ? Math.max(1, (counts?.minute_oldest ?? now) + 60 - now)
+      : 0;
+    if (dailyReset || minuteReset) {
+      return dailyReset >= minuteReset
+        ? { status: 'rate_limited', limit: dailyLimit, retryAfterSeconds: dailyReset }
+        : { status: 'rate_limited', limit: minuteLimit, retryAfterSeconds: minuteReset };
     }
     const deliveryId = randomHex(16);
     const safeBody = device.show_body === 1 ? body : GENERIC_BODY;
