@@ -193,6 +193,8 @@ export struct SubscriptionSheet {
   private refreshTimer: number = -1;
   /** Safety timeout that retires the optimistic 普通 selection. */
   private optimisticTimer: number = -1;
+  /** Safety timeout that restores the host chained-pool selection. */
+  private poolOptimisticTimer: number = -1;
   /** Holds the vsync pump at 120 Hz while the subscription list scrolls. */
   private scrollBooster: DisplaySync120HzBooster = new DisplaySync120HzBooster();
   /** True after unmount — async continuations must not mutate state. */
@@ -223,12 +225,20 @@ export struct SubscriptionSheet {
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
+    this.clearPoolOptimisticTimer();
   }
 
   private clearOptimisticTimer(): void {
     if (this.optimisticTimer !== -1) {
       clearTimeout(this.optimisticTimer);
       this.optimisticTimer = -1;
+    }
+  }
+
+  private clearPoolOptimisticTimer(): void {
+    if (this.poolOptimisticTimer !== -1) {
+      clearTimeout(this.poolOptimisticTimer);
+      this.poolOptimisticTimer = -1;
     }
   }
 
@@ -430,6 +440,7 @@ export struct SubscriptionSheet {
       return;
     }
     this.poolEpoch++;
+    this.clearPoolOptimisticTimer();
     if (this.poolSelectionLocal) {
       this.poolSelectionLocal = false;
     }
@@ -570,6 +581,7 @@ export struct SubscriptionSheet {
     // Visual flip first (tap frame), host notification after.
     const epoch: number = this.lifecycleEpoch;
     const operation: number = ++this.poolEpoch;
+    this.clearPoolOptimisticTimer();
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
         if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.poolEpoch) {
@@ -582,6 +594,15 @@ export struct SubscriptionSheet {
           this.poolSelectionLocal = true;
         }
       });
+    const timer: number = setTimeout((): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.poolEpoch ||
+        this.poolOptimisticTimer !== timer) { return; }
+      this.poolOptimisticTimer = -1;
+      this.poolEpoch++;
+      if (this.poolSelectionLocal) { this.poolSelectionLocal = false; }
+      if (this.poolEnabledIds.length > 0) { this.poolEnabledIds = []; }
+    }, STANDARD_OPTIMISTIC_TIMEOUT_MS);
+    this.poolOptimisticTimer = timer;
     this.onToggleSubscriptionEnabled(record.id, isOn);
   }
 

@@ -5033,6 +5033,12 @@ export class AppCoordinator {
     } else if (errorText.length > 0) {
       this.toast(toUserFacingProxyError(errorText));
     }
+    if (completion.result.outcome === ProxyTransitionOutcome.BUSY || failed ||
+      completion.result.outcome === ProxyTransitionOutcome.FAILED) {
+      // @Prop observes array identity. A rejected optimistic toggle still
+      // needs a host echo even though the authoritative IDs did not change.
+      this.enabledSubscriptionIds = this.enabledSubscriptionIds.slice();
+    }
     this.publish();
   }
 
