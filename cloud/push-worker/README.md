@@ -32,7 +32,7 @@ All JSON responses use `Content-Type: application/json; charset=utf-8` and `Cach
 | `PUT` | `/v1/notify-devices/:installationId` | Install credential | `200` registration status; body uses `pushToken`, `enabled`, `showBody` |
 | `GET` | `/v1/notify-devices/:installationId` | Install credential | `200` status without token or key material |
 | `PATCH` | `/v1/notify-devices/:installationId` | Install credential | `200` updated status |
-| `POST` | `/v1/pairings` | Install credential | `201 {code,expiresAt}` |
+| `POST` | `/v1/pairings` | Install credential | `201 {code,expiresAt}`; optional body `{pushToken}` refreshes the token in the same request |
 | `POST` | `/v1/pairings/claim` | None | `201 {deviceKey,scope}`; the code is one-time and expires |
 | `DELETE` | `/v1/device-keys/current` | Install credential | `200 {revoked:true}` |
 | `POST` | `/v1/notify` | Device key | `202 {accepted:true,deliveryId}` after synchronous Huawei acceptance |

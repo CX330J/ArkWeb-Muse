@@ -22,13 +22,15 @@ let providerCalls = [];
 let originalFetch;
 
 class D1StatementMock {
-  constructor(database, sql) { this.database = database; this.sql = sql; this.values = []; }
+  constructor(database, sql, owner) { this.database = database; this.owner = owner; this.sql = sql; this.values = []; }
   bind(...values) { this.values = values; return this; }
   async run() {
+    this.owner.runCalls += 1;
     const result = this.database.prepare(this.sql).run(...this.values);
     return { success: true, meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) } };
   }
   async first(columnName) {
+    this.owner.firstCalls += 1;
     const row = this.database.prepare(this.sql).get(...this.values);
     if (row === undefined) return null;
     return columnName ? row[columnName] ?? null : row;
@@ -37,10 +39,21 @@ class D1StatementMock {
 }
 
 class D1Mock {
-  constructor() { this.database = new DatabaseSync(':memory:'); this.database.exec('PRAGMA foreign_keys = ON'); }
+  constructor() {
+    this.database = new DatabaseSync(':memory:');
+    this.database.exec('PRAGMA foreign_keys = ON');
+    this.firstCalls = 0;
+    this.runCalls = 0;
+    this.batchCalls = 0;
+  }
   exec(sql) { this.database.exec(sql); }
-  prepare(sql) { return new D1StatementMock(this.database, sql); }
-  async batch(statements) { const results = []; for (const statement of statements) results.push(await statement.run()); return results; }
+  prepare(sql) { return new D1StatementMock(this.database, sql, this); }
+  async batch(statements) {
+    this.batchCalls += 1;
+    const results = [];
+    for (const statement of statements) results.push(await statement.run());
+    return results;
+  }
 }
 
 function toBase64(bytes) {
@@ -150,6 +163,25 @@ test('health, registration, preferences, and AES-GCM token round trip', async ()
   });
   assert.equal(patched.status, 200);
   assert.equal((await json(patched)).showBody, false);
+});
+
+test('pairing can refresh the push token in one D1 batch', async () => {
+  const fixture = createFixture();
+  await register(fixture);
+  fixture.database.firstCalls = 0;
+  fixture.database.batchCalls = 0;
+  const createdResponse = await request(fixture, '/v1/pairings', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${installCredentialA}` },
+    data: { pushToken: pushTokenB },
+  });
+  assert.equal(createdResponse.status, 201);
+  assert.equal(fixture.database.firstCalls, 1);
+  assert.equal(fixture.database.batchCalls, 1);
+  const raw = fixture.database.database.prepare('SELECT push_token FROM notify_devices WHERE installation_id = ?').get(installationA);
+  assert.equal(raw.push_token.includes(pushTokenB), false);
+  const cipher = new TokenCipher(fixture.env.TOKEN_ENCRYPTION_KEY);
+  assert.equal(await cipher.decrypt('notify_token', installationA, raw.push_token), pushTokenB);
 });
 
 test('pairing is one-time, expires, rotates keys, and locks brute force', async () => {

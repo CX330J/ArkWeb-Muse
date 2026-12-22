@@ -239,18 +239,21 @@ async function routeRequest(request: Request, env: Env): Promise<Response> {
   }
   if (request.method === 'POST' && path === '/v1/pairings') {
     const credential = bearer(request, installCredentialPattern);
-    const installationId = await store.installationForCredential(credential);
-    if (!installationId) {
-      throw new ApiError(401, 'invalid_credential');
+    let token: string | undefined;
+    if (request.body) {
+      const data = await jsonBody(request);
+      if (data.pushToken !== undefined) {
+        token = textField(data, 'pushToken', tokenPattern);
+      }
     }
     const pairing = await store.createPairing(
-      installationId,
       credential,
       Math.floor(Date.now() / 1000),
       parsePositiveInt(env.PAIRING_CODE_TTL_SECONDS, 600),
+      token,
     );
     if (!pairing) {
-      throw new ApiError(404, 'not_found');
+      throw new ApiError(401, 'invalid_credential');
     }
     return jsonResponse(201, pairing);
   }

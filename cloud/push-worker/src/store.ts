@@ -110,15 +110,17 @@ export class NotifyStore {
     now: number,
   ): Promise<boolean> {
     const credentialHash = await this.credentialHash(credential);
-    const current = await this.db.prepare(
-      'SELECT credential_hash FROM notify_devices WHERE installation_id = ?',
-    ).bind(installationId).first<{ credential_hash: string }>();
+    const [current, credentialOwner] = await Promise.all([
+      this.db.prepare(
+        'SELECT credential_hash FROM notify_devices WHERE installation_id = ?',
+      ).bind(installationId).first<{ credential_hash: string }>(),
+      this.db.prepare(
+        'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
+      ).bind(credentialHash).first<{ installation_id: string }>(),
+    ]);
     if (current && current.credential_hash !== credentialHash) {
       return false;
     }
-    const credentialOwner = await this.db.prepare(
-      'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
-    ).bind(credentialHash).first<{ installation_id: string }>();
     if (credentialOwner && credentialOwner.installation_id !== installationId) {
       return false;
     }
@@ -163,27 +165,31 @@ export class NotifyStore {
   ): Promise<NotifyStatus | null> {
     const credentialHash = await this.credentialHash(credential);
     const row = await this.db.prepare(
-      `SELECT enabled, show_body, created_at, token_updated_at, last_active_at
-       FROM notify_devices WHERE installation_id = ? AND credential_hash = ?`,
+      `SELECT d.enabled, d.show_body, d.created_at, d.token_updated_at, d.last_active_at,
+        EXISTS (
+          SELECT 1 FROM notify_device_keys k
+          WHERE k.installation_id = d.installation_id AND k.revoked_at IS NULL
+        ) AS paired,
+        COALESCE((
+          SELECT MAX(l.created_at) FROM notify_log l
+          WHERE l.installation_id = d.installation_id AND l.result_code = 'sent'
+        ), 0) AS last_notification_at
+       FROM notify_devices d
+       WHERE d.installation_id = ? AND d.credential_hash = ?`,
     ).bind(installationId, credentialHash).first<Pick<DeviceRow,
-      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'>>();
+      'enabled' | 'show_body' | 'created_at' | 'token_updated_at' | 'last_active_at'> & {
+        paired: number;
+        last_notification_at: number;
+      }>();
     if (!row) {
       return null;
     }
-    const paired = await this.db.prepare(
-      `SELECT 1 AS paired FROM notify_device_keys
-       WHERE installation_id = ? AND revoked_at IS NULL LIMIT 1`,
-    ).bind(installationId).first<{ paired: number }>();
-    const latest = await this.db.prepare(
-      `SELECT MAX(created_at) AS last_notification_at FROM notify_log
-       WHERE installation_id = ? AND result_code = 'sent'`,
-    ).bind(installationId).first<{ last_notification_at: number | null }>();
     return {
       registered: true,
-      paired: Boolean(paired),
+      paired: row.paired === 1,
       enabled: row.enabled === 1,
       showBody: row.show_body === 1,
-      lastNotificationAt: latest?.last_notification_at ?? 0,
+      lastNotificationAt: row.last_notification_at,
       createdAt: row.created_at,
       tokenUpdatedAt: row.token_updated_at,
       lastActiveAt: row.last_active_at,
@@ -224,30 +230,38 @@ export class NotifyStore {
   }
 
   public async createPairing(
-    installationId: string,
     credential: string,
     now: number,
     ttl: number,
+    token?: string,
   ): Promise<{ code: string; expiresAt: number } | null> {
     const credentialHash = await this.credentialHash(credential);
     const device = await this.db.prepare(
-      `SELECT installation_id FROM notify_devices
-       WHERE installation_id = ? AND credential_hash = ?`,
-    ).bind(installationId, credentialHash).first<{ installation_id: string }>();
+      'SELECT installation_id FROM notify_devices WHERE credential_hash = ?',
+    ).bind(credentialHash).first<{ installation_id: string }>();
     if (!device) {
       return null;
     }
+    const installationId = device.installation_id;
     const code = this.newPairingCode();
     const codeHash = await this.hash(code);
     const expiresAt = now + ttl;
-    await this.db.prepare(
+    const statements: D1PreparedStatement[] = [];
+    if (token !== undefined) {
+      statements.push(this.db.prepare(
+        `UPDATE notify_devices SET push_token = ?, token_updated_at = ?, last_active_at = ?
+         WHERE installation_id = ? AND credential_hash = ?`,
+      ).bind(await this.seal('token', installationId, token), now, now, installationId, credentialHash));
+    }
+    statements.push(this.db.prepare(
       `UPDATE notify_pairings SET used_at = ?
        WHERE installation_id = ? AND used_at IS NULL`,
-    ).bind(now, installationId).run();
-    await this.db.prepare(
+    ).bind(now, installationId));
+    statements.push(this.db.prepare(
       `INSERT INTO notify_pairings (code_hash, installation_id, created_at, expires_at)
        VALUES (?, ?, ?, ?)`,
-    ).bind(codeHash, installationId, now, expiresAt).run();
+    ).bind(codeHash, installationId, now, expiresAt));
+    await this.db.batch(statements);
     return { code, expiresAt };
   }
 
@@ -315,18 +329,18 @@ export class NotifyStore {
     }
     const deviceKey = encodeBase64Url(randomBytes(32));
     const keyHash = await this.hash(deviceKey);
-    await this.db.prepare(
-      `UPDATE notify_device_keys SET revoked_at = ?
-       WHERE installation_id = ? AND revoked_at IS NULL`,
-    ).bind(now, pairing.installation_id).run();
-    await this.db.prepare(
-      `INSERT INTO notify_device_keys
-       (key_hash, installation_id, scope, created_at, last_used_at, revoked_at)
-       VALUES (?, ?, 'notify', ?, 0, NULL)`,
-    ).bind(keyHash, pairing.installation_id, now).run();
-    await this.db.prepare(
-      'DELETE FROM notify_pairing_attempts WHERE client_hash = ?',
-    ).bind(clientHash).run();
+    await this.db.batch([
+      this.db.prepare(
+        `UPDATE notify_device_keys SET revoked_at = ?
+         WHERE installation_id = ? AND revoked_at IS NULL`,
+      ).bind(now, pairing.installation_id),
+      this.db.prepare(
+        `INSERT INTO notify_device_keys
+         (key_hash, installation_id, scope, created_at, last_used_at, revoked_at)
+         VALUES (?, ?, 'notify', ?, 0, NULL)`,
+      ).bind(keyHash, pairing.installation_id, now),
+      this.db.prepare('DELETE FROM notify_pairing_attempts WHERE client_hash = ?').bind(clientHash),
+    ]);
     return { outcome: 'ok', deviceKey };
   }
 
