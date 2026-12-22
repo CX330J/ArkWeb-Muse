@@ -610,12 +610,12 @@ export class NotifyStore {
       this.db.prepare(
         `UPDATE notify_log SET result_code = 'expired'
          WHERE id IN (SELECT id FROM notify_outbox
-                      WHERE state = 'queued' AND expires_at <= ?)`,
-      ).bind(now),
+                      WHERE state = 'queued' AND expires_at <= ? AND next_at <= ?)`,
+      ).bind(now, now),
       this.db.prepare(
         `UPDATE notify_outbox SET state = 'failed', title = '', body = '', thread_id = ''
-         WHERE state = 'queued' AND expires_at <= ?`,
-      ).bind(now),
+         WHERE state = 'queued' AND expires_at <= ? AND next_at <= ?`,
+      ).bind(now, now),
       this.db.prepare(
         `UPDATE notify_log SET result_code = 'send_failed'
          WHERE id IN (SELECT id FROM notify_outbox
