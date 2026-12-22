@@ -32,6 +32,8 @@ export struct CloudPushPanel {
   private disposed: boolean = true;
   private reloadToken: number = 0;
   private lifecycleEpoch: number = 0;
+  private pairingFlight: Promise<CachedNotifyPairing> | null = null;
+  private pairingFlightProfile: string = '';
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -44,6 +46,8 @@ export struct CloudPushPanel {
     this.reloadToken++;
     this.notifyPrompt = '';
     this.notifyExpiresAt = 0;
+    this.pairingFlight = null;
+    this.pairingFlightProfile = '';
   }
 
   private onProfileChanged(): void {
@@ -56,15 +60,14 @@ export struct CloudPushPanel {
     this.viewState = cached === undefined ? emptyCloudPushView() : cached;
     this.statusLoaded = cached !== undefined;
     const pairing: CachedNotifyPairing | undefined = pairingCache.get(this.profileId);
-    if (pairing !== undefined && Date.now() / 1000 < pairing.expiresAt) {
+    if (cached !== undefined && cached.notifyPaired) {
+      this.clearPairingPrompt(this.profileId);
+    } else if (pairing !== undefined && Date.now() / 1000 < pairing.expiresAt) {
       this.notifyPrompt = pairing.prompt;
       this.notifyExpiresAt = pairing.expiresAt;
     } else {
-      pairingCache.delete(this.profileId);
-      this.notifyPrompt = '';
-      this.notifyExpiresAt = 0;
+      this.clearPairingPrompt(this.profileId);
     }
-    this.warmDeviceRegistration();
     this.reload();
   }
 
@@ -80,6 +83,49 @@ export struct CloudPushPanel {
 
   private isCurrentProfile(epoch: number): boolean {
     return !this.disposed && epoch === this.lifecycleEpoch;
+  }
+
+  private clearPairingPrompt(profile: string): void {
+    pairingCache.delete(profile);
+    this.notifyPrompt = '';
+    this.notifyExpiresAt = 0;
+  }
+
+  private clearPairingFlight(flight: Promise<CachedNotifyPairing>): void {
+    if (this.pairingFlight === flight) {
+      this.pairingFlight = null;
+      this.pairingFlightProfile = '';
+    }
+  }
+
+  private requestPairing(profile: string, epoch: number): Promise<CachedNotifyPairing> {
+    if (this.pairingFlight !== null && this.pairingFlightProfile === profile) {
+      return this.pairingFlight;
+    }
+    const coordinator: AppCoordinator | null = this.coordinator;
+    if (coordinator === null) {
+      return Promise.reject(new Error('后台推送暂不可用'));
+    }
+    const flight: Promise<CachedNotifyPairing> = coordinator.createCloudNotifyPairing(profile)
+      .then((pairing): CachedNotifyPairing => {
+        const cached: CachedNotifyPairing = { prompt: pairing.prompt, expiresAt: pairing.expiresAt };
+        if (this.isCurrentProfile(epoch)) {
+          pairingCache.set(profile, cached);
+          this.notifyPrompt = cached.prompt;
+          this.notifyExpiresAt = cached.expiresAt;
+        }
+        return cached;
+      });
+    this.pairingFlight = flight;
+    this.pairingFlightProfile = profile;
+    flight.then((): void => this.clearPairingFlight(flight),
+      (): void => this.clearPairingFlight(flight));
+    return flight;
+  }
+
+  private prefetchPairing(profile: string, epoch: number): void {
+    if (!this.isCurrentProfile(epoch) || !this.viewState.notifyPaired) { return; }
+    this.requestPairing(profile, epoch).catch((): void => {});
   }
 
   private async reload(): Promise<void> {
@@ -102,6 +148,10 @@ export struct CloudPushPanel {
       this.viewState = state;
       this.statusLoaded = true;
       this.status = '';
+      if (state.notifyPaired) {
+        this.clearPairingPrompt(profile);
+        this.prefetchPairing(profile, this.lifecycleEpoch);
+      }
     } catch (err) {
       if (!this.isCurrentReload(profile, token)) { return; }
       this.status = '暂时无法读取后台推送状态';
@@ -149,23 +199,18 @@ export struct CloudPushPanel {
   }
 
   private connectMuse(): void {
-    const coordinator: AppCoordinator | null = this.coordinator;
-    if (coordinator === null) { return; }
     const profile: string = this.profileId;
     const epoch: number = this.lifecycleEpoch;
-    if (!this.viewState.notifyPaired && this.notifyPromptValid()) {
+    if (this.notifyPromptValid()) {
       const prompt: string = this.notifyPrompt;
       const expiresAt: number = this.notifyExpiresAt;
       this.run((): Promise<void> => this.copyPrompt(prompt, expiresAt, epoch),
         '已复制，粘贴给 Muse 即可', '复制失败，请重新生成连接码');
       return;
     }
+    this.status = '正在准备连接码…';
     this.run(async (): Promise<void> => {
-      const pairing = await coordinator.createCloudNotifyPairing(profile);
-      if (!this.isCurrentProfile(epoch)) { return; }
-      this.notifyPrompt = pairing.prompt;
-      this.notifyExpiresAt = pairing.expiresAt;
-      pairingCache.set(profile, { prompt: pairing.prompt, expiresAt: pairing.expiresAt });
+      const pairing: CachedNotifyPairing = await this.requestPairing(profile, epoch);
       await this.copyPrompt(pairing.prompt, pairing.expiresAt, epoch);
     }, '已复制，粘贴给 Muse 即可', '生成失败，请检查通知权限和网关连接', false);
   }
