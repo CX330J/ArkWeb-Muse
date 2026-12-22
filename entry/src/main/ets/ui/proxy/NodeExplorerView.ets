@@ -29,8 +29,10 @@
  *     reused (not torn down) on a filter tap; a chained-pool bit keeps
  *     链式池 / 池外 badges accurate.
  *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
- *     microtask rebuild; the active ` | ` label is split once per change and
- *     the region badge is computed once per row.
+ *     rebuild; large pools yield in bounded slices while preserving the full
+ *     filtered result and bucket counts.
+ *   - The active ` | ` label is split once per change and the region badge is
+ *     computed once per row.
  *   - Tapping a row paints the green selection optimistically on the tap
  *     frame, then yields to the host echo (2s safety revert).
  */
@@ -54,6 +56,7 @@ import {
   effectiveRegionCode,
   filterNodesAndCountBuckets,
   isNodeMatchingActive,
+  NODE_BUCKET_KEYS,
   NODE_REGION_MEMO_CAP,
   NodeRowPartition,
   NodeRowVisual,
@@ -140,6 +143,11 @@ export function toNodeSortMode(value: string): NodeSortMode {
  * Match the subscription parser's ceiling; virtualization bounds mounted rows.
  */
 export const NODE_LIST_MAX_COUNT: number = 5000;
+
+/** Maximum node and purity entries processed before yielding to the UI loop. */
+const NODE_REBUILD_BATCH_SIZE: number = 250;
+const NODE_REBUILD_DEDICATED_REGION_CODES: Set<string> = new Set<string>(
+  NODE_BUCKET_KEYS.slice(1, NODE_BUCKET_KEYS.length - 1));
 
 /**
  * Initially accessible row window; LazyForEach mounts only the viewport/cache.
@@ -314,6 +322,29 @@ export function filterAndSortNodes(
     return result.slice(0, maxCount);
   }
   return result;
+}
+
+/** Accumulates one bounded node slice without changing full-pool semantics. */
+function filterNodeRebuildChunk(nodes: Array<ProxyNode>, start: number, end: number,
+  countryKey: string, normalizedSearch: string, availableOnly: boolean,
+  regionMemo: Map<string, string>, rows: Array<ProxyNode>, bucketCounts: Map<string, number>): void {
+  for (let i = start; i < end; i++) {
+    const node: ProxyNode = nodes[i];
+    if (!nodeMatchesListFilterNormalized(node, 'all', normalizedSearch, availableOnly, regionMemo)) {
+      continue;
+    }
+    const code: string = effectiveRegionCode(node, regionMemo);
+    const currentAll: number | undefined = bucketCounts.get('all');
+    bucketCounts.set('all', currentAll === undefined ? 1 : currentAll + 1);
+    const isDedicatedRegion: boolean = NODE_REBUILD_DEDICATED_REGION_CODES.has(code);
+    const bucketKey: string = isDedicatedRegion ? code : 'other';
+    const currentBucket: number | undefined = bucketCounts.get(bucketKey);
+    bucketCounts.set(bucketKey, currentBucket === undefined ? 1 : currentBucket + 1);
+    if (countryKey === 'all' || (countryKey === 'other' && !isDedicatedRegion)
+      || (countryKey !== 'other' && countryKey !== 'all' && code === countryKey)) {
+      rows.push(node);
+    }
+  }
 }
 
 /**
@@ -616,6 +647,7 @@ export struct NodeExplorerView {
   private summaryChained: boolean = false;
   private summaryValue: string = '';
   @State resultCount: number = 0;
+  @State private dataSourceReady: boolean = false;
   /** Number of primary rows currently rendered (grows by NODE_PAGE_STEP). */
   @State visibleCount: number = NODE_PAGE_INITIAL;
   /** Window mirror drives viewport sizing; IDataSource owns stable observed rows. */
@@ -658,6 +690,9 @@ export struct NodeExplorerView {
   /** True while a coalesced rebuild is already queued for this microtask. */
   private rebuildScheduled: boolean = false;
   private rebuildResetWindow: boolean = false;
+  private initialRebuildPending: boolean = false;
+  private rebuildWorkTimer: number = -1;
+  private rebuildGeneration: number = 0;
   /** Live speed-test publishes must not reorder rows under the user's finger. */
   private listScrolling: boolean = false;
   private pendingStructuralRebuild: boolean = false;
@@ -690,7 +725,18 @@ export struct NodeExplorerView {
     this.disposed = false;
     this.lifecycleEpoch += 1;
     this.scrollVisibleRatio = 1;
-    this.rebuildDataSource(true);
+    this.initialRebuildPending = true;
+    this.rebuildResetWindow = true;
+    this.dataSourceReady = false;
+    const epoch: number = this.lifecycleEpoch;
+    this.getUIContext().postFrameCallback({
+      onFrame: (): void => {},
+      onIdle: (): void => {
+        if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+        this.initialRebuildPending = false;
+        this.scheduleDataRebuild();
+      }
+    });
   }
 
   aboutToDisappear(): void {
@@ -699,8 +745,10 @@ export struct NodeExplorerView {
     this.pendingStructuralRebuild = false;
     this.disposed = true;
     this.lifecycleEpoch += 1;
+    this.initialRebuildPending = false;
     this.rebuildScheduled = false;
     this.rebuildResetWindow = false;
+    this.cancelPendingNodeRebuild();
     this.clearSearchDebounce();
     this.clearPendingActiveTimer();
     this.purityByName.clear();
@@ -716,6 +764,7 @@ export struct NodeExplorerView {
     this.lastPuritySource = null;
     this.chainedEligibleSource = null;
     this.hasRebuildSnapshot = false;
+    this.dataSourceReady = false;
   }
 
   private onAppForegroundChanged(): void {
@@ -801,7 +850,7 @@ export struct NodeExplorerView {
    * instead of up to three.
    */
   private scheduleDataRebuild(): void {
-    if (this.disposed || this.rebuildScheduled) {
+    if (this.disposed || this.initialRebuildPending || this.rebuildScheduled) {
       return;
     }
     this.rebuildScheduled = true;
@@ -817,12 +866,123 @@ export struct NodeExplorerView {
     });
   }
 
+  private cancelPendingNodeRebuild(): void {
+    this.rebuildGeneration += 1;
+    if (this.rebuildWorkTimer !== -1) {
+      clearTimeout(this.rebuildWorkTimer);
+      this.rebuildWorkTimer = -1;
+    }
+  }
+
+  private rebuildDataSourceInBatches(resetWindow: boolean, sameNodes: boolean, samePurity: boolean): void {
+    const generation: number = ++this.rebuildGeneration;
+    const sourceNodes: Array<ProxyNode> = this.nodes;
+    const sourcePurity: Array<NodePurityEntry> = this.purityEntries;
+    const sourceActiveName: string = this.activeNodeName;
+    const sourceCountryKey: string = this.countryKey;
+    const sourceSearch: string = this.debouncedSearch;
+    const sourceAvailableOnly: boolean = this.availableOnly;
+    const lifecycleEpoch: number = this.lifecycleEpoch;
+    let nodesToFilter: Array<ProxyNode> = sourceNodes;
+    if (sameNodes && this.lastNodesSource !== null) {
+      nodesToFilter = this.lastNodesSource;
+    }
+    const nextNodes: Array<ProxyNode> = sameNodes ? nodesToFilter : [];
+    const nextPurity: Array<NodePurityEntry> = samePurity && this.lastPuritySource !== null
+      ? this.lastPuritySource : [];
+    const nextPurityByName: Map<string, number> = samePurity
+      ? this.purityByName : new Map<string, number>();
+    const bucketCounts: Map<string, number> = new Map<string, number>();
+    for (let i = 0; i < NODE_BUCKET_KEYS.length; i++) {
+      bucketCounts.set(NODE_BUCKET_KEYS[i], 0);
+    }
+    const rows: Array<ProxyNode> = [];
+    this.refreshRegionMemoForPool();
+    const normalizedSearch: string = sourceSearch.trim().toLowerCase();
+    let nodeIndex: number = 0;
+    let purityIndex: number = samePurity ? sourcePurity.length : 0;
+    let runBatch: () => void = (): void => {
+      this.rebuildWorkTimer = -1;
+      if (this.disposed || lifecycleEpoch !== this.lifecycleEpoch || generation !== this.rebuildGeneration) {
+        return;
+      }
+      if (this.nodes !== sourceNodes || this.purityEntries !== sourcePurity
+        || this.activeNodeName !== sourceActiveName || this.countryKey !== sourceCountryKey
+        || this.debouncedSearch !== sourceSearch || this.availableOnly !== sourceAvailableOnly) {
+        this.rebuildResetWindow = this.rebuildResetWindow || resetWindow;
+        this.scheduleDataRebuild();
+        return;
+      }
+      const batchStart: number = nodeIndex;
+      const batchEnd: number = Math.min(batchStart + NODE_REBUILD_BATCH_SIZE,
+        Math.max(nodesToFilter.length, samePurity ? 0 : sourcePurity.length));
+      const nodeEnd: number = Math.min(batchEnd, nodesToFilter.length);
+      const batchNodes: Array<ProxyNode> = [];
+      for (let i = batchStart; i < nodeEnd; i++) {
+        let node: ProxyNode = nodesToFilter[i];
+        if (!sameNodes) {
+          const previous: ProxyNode | undefined = this.lastNodesSource === null
+            ? undefined : this.lastNodesSource[i];
+          if (previous !== undefined && visibleNodeEqual(previous, node)) {
+            node = previous;
+          } else {
+            node = snapshotNode(node);
+          }
+          nextNodes.push(node);
+        }
+        batchNodes.push(node);
+      }
+      filterNodeRebuildChunk(batchNodes, 0, batchNodes.length, sourceCountryKey,
+        normalizedSearch, sourceAvailableOnly, this.regionMemo, rows, bucketCounts);
+      if (!samePurity) {
+        const purityEnd: number = Math.min(batchStart + NODE_REBUILD_BATCH_SIZE, sourcePurity.length);
+        for (let i = purityIndex; i < purityEnd; i++) {
+          const entry: NodePurityEntry = sourcePurity[i];
+          const snapshot: NodePurityEntry = { nodeName: entry.nodeName, compositeScore: entry.compositeScore };
+          nextPurity.push(snapshot);
+          nextPurityByName.set(snapshot.nodeName, snapshot.compositeScore);
+        }
+        purityIndex = purityEnd;
+      }
+      nodeIndex = batchEnd;
+      if (nodeIndex < nodesToFilter.length || purityIndex < sourcePurity.length) {
+        this.rebuildWorkTimer = setTimeout(runBatch, 0);
+        return;
+      }
+      if (!visibleWindowEqual(nextNodes, this.nodes) || !purityEntriesEqual(nextPurity, this.purityEntries)) {
+        this.rebuildResetWindow = this.rebuildResetWindow || resetWindow;
+        this.scheduleDataRebuild();
+        return;
+      }
+
+      this.lastNodesSource = nextNodes;
+      this.lastPuritySource = nextPurity;
+      this.lastActiveNodeName = sourceActiveName;
+      this.lastCountryKey = sourceCountryKey;
+      this.lastSearch = sourceSearch;
+      this.lastAvailableOnly = sourceAvailableOnly;
+      this.hasRebuildSnapshot = true;
+      this.purityByName = nextPurityByName;
+      this.bucketCounts = bucketCounts;
+      this.reconcilePendingActive();
+      this.refreshActiveSegments();
+      this.ensureChainedEligibleSet();
+      applyNodeSort(rows, NodeSortMode.DELAY, nextPurityByName, sourceActiveName);
+      const cappedRows: Array<ProxyNode> = rows.length > NODE_LIST_MAX_COUNT
+        ? rows.slice(0, NODE_LIST_MAX_COUNT) : rows;
+      const partition: NodeRowPartition = partitionNodeRows(cappedRows, sourceAvailableOnly);
+      this.applyRebuiltPartition(partition, resetWindow);
+    };
+    runBatch();
+  }
+
   /**
    * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
    * data source snapshot, refreshes the purity chip lookup and either resets
    * or preserves the paginated window.
    */
   private rebuildDataSource(resetWindow: boolean): void {
+    this.cancelPendingNodeRebuild();
     const sameNodes: boolean = this.lastNodesSource !== null
       && visibleWindowEqual(this.lastNodesSource, this.nodes);
     const samePurity: boolean = this.lastPuritySource !== null
@@ -840,6 +1000,10 @@ export struct NodeExplorerView {
     if (this.listScrolling && !resetWindow && !sameInputs) {
       this.patchVisibleNodeDataInPlace();
       this.pendingStructuralRebuild = true;
+      return;
+    }
+    if (this.nodes.length > NODE_REBUILD_BATCH_SIZE || this.purityEntries.length > NODE_REBUILD_BATCH_SIZE) {
+      this.rebuildDataSourceInBatches(resetWindow, sameNodes, samePurity);
       return;
     }
     if (!sameNodes) {
@@ -869,6 +1033,10 @@ export struct NodeExplorerView {
       this.activeNodeName, NODE_LIST_MAX_COUNT, this.purityByName, this.regionMemo,
       this.bucketCounts);
     const partition: NodeRowPartition = partitionNodeRows(rows, this.availableOnly);
+    this.applyRebuiltPartition(partition, resetWindow);
+  }
+
+  private applyRebuiltPartition(partition: NodeRowPartition, resetWindow: boolean): void {
     this.primaryRowsAll = partition.primaryRows;
     if (!visibleWindowEqual(this.timedOutRows, partition.timedOutRows)) {
       this.timedOutRows = partition.timedOutRows;
@@ -877,6 +1045,7 @@ export struct NodeExplorerView {
       this.resultCount = partition.primaryRows.length;
     }
     this.rebuildBuckets(this.bucketCounts);
+    this.dataSourceReady = true;
     if (resetWindow) {
       if (this.visibleCount !== NODE_PAGE_INITIAL) {
         this.visibleCount = NODE_PAGE_INITIAL;
@@ -1815,7 +1984,13 @@ export struct NodeExplorerView {
 
       // Alive rows are latency-first; timed-out rows live in the drawer below.
       // Bounded nested viewports keep layout work proportional to the screen.
-      if (this.resultCount === 0 && this.timedOutRows.length === 0) {
+      if (!this.dataSourceReady) {
+        Text('正在准备节点列表…')
+          .fontSize(BODY)
+          .fontColor(ProxyUiColors.textTertiary(this.darkMode))
+          .width('100%')
+          .padding({ top: SPACE_MD, bottom: SPACE_MD, left: SPACE_MD, right: SPACE_MD })
+      } else if (this.resultCount === 0 && this.timedOutRows.length === 0) {
         // Dead-end captions are gone: the user always gets a way out.
         this.emptyRecovery()
       } else {
