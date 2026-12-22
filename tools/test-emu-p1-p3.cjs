@@ -55,7 +55,8 @@ for (const reason of ['url', 'failed', 'gate', 'present']) {
 assert.match(muse, /this\.navigation\?\.failedDocument\(\) === true/);
 assert.match(muse, /this\.navigation\?\.awaitingRecovery\(\) === true/);
 assert.match(muse, /!this\.dispatchFailed && this\.hasReservedNavigation\?\.\(\) !== true/);
-assert.match(muse, /case WebNavCommand\.BACK:[\s\S]*isFingerprintSelfTestUrl\(this\.currentUrlSafe\(\)\)[\s\S]*markLoadStarted\(\)/);
+assert.match(muse, /private navigateBack\(\): void \{[\s\S]*?isFingerprintSelfTestUrl\(this\.currentUrlSafe\(\)\)[\s\S]*?markLoadStarted\(\)/);
+assert.match(muse, /case WebNavCommand\.BACK:\s*this\.navigateBack\(\);/);
 assert.match(index, /private webHostBuilder\(\)/);
 assert.doesNotMatch(index, /webHostBuilder\(selfTestBar:/);
 assert.match(index, /if \(this\.selfTestBarVisible\(\) && this\.latestWebLoadState\.isLoading\)/);

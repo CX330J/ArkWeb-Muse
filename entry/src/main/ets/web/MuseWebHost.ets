@@ -2590,6 +2590,7 @@ export struct MuseWebHost {
           // Disable ArkUI's built-in drag recognizer so it never competes
           // with the web page's own pan/scroll/tap gestures (API 26).
           .enableDrag(false)
+          .gestureFocusMode(GestureFocusMode.DEFAULT)
           .geolocationAccess(false)
           // Parse the page's <meta name="viewport"> even when a UA ever lacks
           // the Mobile token: the mobile layout is used immediately instead
