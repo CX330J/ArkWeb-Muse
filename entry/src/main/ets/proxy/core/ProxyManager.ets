@@ -621,7 +621,7 @@ export const PIPELINED_BG_VERIFY_HEADSTART_MS: number = 350;
  * though `/delay` still answers with a positive number. The slot-0 fast path
  * must therefore never trust the reported delay alone.
  */
-export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
+export const PIPELINED_SLOT0_MAX_WALL_MS: number = 1900;
 
 /**
  * Per-request proof budget for the PIPELINED REMEMBERED-ROUTE verification (ms).
@@ -632,7 +632,7 @@ export const PIPELINED_SLOT0_MAX_WALL_MS: number = 3200;
  * still returns immediately on its first response. The stricter
  * `PIPELINED_SLOT0_MAX_WALL_MS` health bar still demotes degraded routes.
  */
-export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 3500;
+export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 1800;
 
 /**
  * Reserve-ready handoff shortening window (ms).
@@ -641,29 +641,29 @@ export const PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS: number = 3500;
  * reserve has a live delay sample, a stale remembered route must still hand
  * over promptly instead of consuming the wider boot proof budget.
  */
-const HANDOFF_SHORT_PROOF_WINDOW_MS: number = 2200;
+const HANDOFF_SHORT_PROOF_WINDOW_MS: number = 1500;
 
 // On a bearer change the first real web proof owns the link. A still-pending
 // proof gets a bounded parallel reserve, never a second concurrent group write.
-const HANDOFF_RESERVE_DELAY_MS: number = 250;
+const HANDOFF_RESERVE_DELAY_MS: number = 75;
 // Start a small reserve race quickly enough to overlap a stalled primary
 // proof. Successful primaries cancel it before it can compete with web traffic.
-const CROSS_BEARER_RESERVE_DELAY_MS: number = 150;
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 25;
 // Cross-bearer primary proof cap: keeps the handoff fast while still covering
 // a slow 2-hop TLS handshake; reserves take over at the fail-fast boundary.
-const CROSS_BEARER_PRIMARY_PROOF_MS: number = 5500;
+const CROSS_BEARER_PRIMARY_PROOF_MS: number = 1800;
 // If every reserve probe fails fast (within this window), stop waiting on a
 // stalled primary and let the caller retry once after the route settles.
-const CROSS_BEARER_RESERVE_FAIL_FAST_MS: number = 1500;
+const CROSS_BEARER_RESERVE_FAIL_FAST_MS: number = 1100;
 const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
 // terminal for this network epoch.
-const HANDOFF_SETTLE_MS: number = 500;
+const HANDOFF_SETTLE_MS: number = 200;
 // Bounded automatic recovery for a recoverable startup/exit-verification
 // failure during a network transition. Max two attempts while the same bearer
 // stays online; the native egress gate remains blocked throughout.
-const HANDOFF_AUTO_RETRY_DELAYS_MS: Array<number> = [2500, 6000];
+const HANDOFF_AUTO_RETRY_DELAYS_MS: Array<number> = [800, 2500];
 // Guaranteed comparison window for screened fallback waves after handoff proof
 // failure, so Wave 1/2 always execute real network probes instead of being
 // starved by the route-proof reserve.
@@ -2657,6 +2657,15 @@ export class ProxyManagerImpl implements IProxyManager {
   private stickyLastPersistAt: number = 0;
   /** Measured node/chain delays for the UI (survive refreshProxyData). */
   private measuredDelays: Map<string, number> = new Map<string, number>();
+  /** Positive route samples retained per network for instant bearer switches. */
+  private readonly networkMeasuredDelaysCache: Map<string, Map<string, number>> =
+    new Map<string, Map<string, number>>();
+  /** Names retained from another network; visible/orderable, never live health. */
+  private readonly warmNetworkDelayNames: Set<string> = new Set<string>();
+  /** Epoch of the last fresh positive sample for each route. */
+  private readonly freshDelayEpochs: Map<string, number> = new Map<string, number>();
+  private activeMeasuredNetworkKey: string = '';
+  private activeMeasuredPoolShape: string = '';
   private readonly validatedPool: ValidatedPoolCache = new ValidatedPoolCache();
   private poolPersistTimer: number = -1;
   private poolPersistTail: Promise<void> = Promise.resolve();
@@ -2668,10 +2677,9 @@ export class ProxyManagerImpl implements IProxyManager {
   /** Recent cross-network fallback subset (shorter TTL, never blindly trusted). */
   private readonly restoredCrossNetworkPoolNames: Set<string> = new Set<string>();
   /**
-   * Cross-network restored latencies. Ordering / first-wave hints only: never
-   * merged into `measuredDelays`, so a Wi-Fi latency cannot masquerade as a
-   * live cellular sample. Cleared on every network change and refreshed by
-   * `restoreValidatedPool`.
+   * Cross-network restored latencies. They remain mirrored in the UI delay map
+   * for warm ordering, but `warmNetworkDelayNames` keeps them out of live
+   * health/reputation until a fresh current-epoch probe overwrites the value.
    */
   private readonly crossNetworkHintDelays: Map<string, number> = new Map<string, number>();
   private poolRestoreContext: string = '';
@@ -5092,7 +5100,12 @@ export class ProxyManagerImpl implements IProxyManager {
    * from any snapshot publish.
    */
   getLiveAliveNodeCount(): number {
-    const measured: Map<string, number> = this.getMeasuredDelays();
+    const measured: Map<string, number> = new Map<string, number>();
+    this.getMeasuredDelays().forEach((delay: number, name: string): void => {
+      if (!this.warmNetworkDelayNames.has(name)) {
+        measured.set(name, delay);
+      }
+    });
     if (this.effectiveProbeMode() === ProxyMode.CHAINED) {
       if (this.liveChainMembers.length === 0) {
         // When the probe kernel has left, use only context-validated
@@ -5483,7 +5496,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // Exclude the live route before slicing, or it can consume the last
     // remaining slot and make a non-empty pass report zero probes.
     const waiting: Array<string> = ordered.filter((name: string): boolean =>
-      name !== this.snapshot.activeNode && !validLatency(this.measuredDelays.get(name) ?? 0));
+      name !== this.snapshot.activeNode && (this.warmNetworkDelayNames.has(name) ||
+      !validLatency(this.measuredDelays.get(name) ?? 0)));
     const deficit: number = Math.max(0, effectiveTarget - this.getLiveAliveNodeCount());
     const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
@@ -5522,7 +5536,8 @@ export class ProxyManagerImpl implements IProxyManager {
     // Exclude the live route before slicing, or it can consume the last
     // remaining slot and make a non-empty pass report zero probes.
     const waiting: Array<string> = ordered.filter((name: string): boolean =>
-      name !== this.snapshot.activeNode && !validLatency(this.measuredDelays.get(name) ?? 0));
+      name !== this.snapshot.activeNode && (this.warmNetworkDelayNames.has(name) ||
+      !validLatency(this.measuredDelays.get(name) ?? 0)));
     const deficit: number = Math.max(0, target - this.getLiveAliveNodeCount());
     const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
@@ -6101,7 +6116,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // A manual quality refresh may update alternatives, but must never
       // evict a verified working route merely to install a different ranking.
       const active: string = this.snapshot.activeNode;
-      if (measuredAdmission && active && validLatency(this.measuredDelays.get(active) ?? 0) &&
+      if (measuredAdmission && active && !this.warmNetworkDelayNames.has(active) &&
+        validLatency(this.measuredDelays.get(active) ?? 0) &&
         cfg.preseededFallbackChains.indexOf(active) < 0) { return unchanged; }
       const reloaded: boolean = await this.hotReloadConfig(cfg, true);
       if (!reloaded) {
@@ -6186,7 +6202,8 @@ export class ProxyManagerImpl implements IProxyManager {
       if (node !== undefined) {
         poolNames.add(node.name);
       }
-      const delay: number | undefined = this.measuredDelays.get(member);
+      const delay: number | undefined = this.warmNetworkDelayNames.has(member)
+        ? undefined : this.measuredDelays.get(member);
       if (delay !== undefined && delay > 0) {
         aliveCount++;
       } else if (delay === 0) {
@@ -6301,6 +6318,51 @@ export class ProxyManagerImpl implements IProxyManager {
     this.persistValidatedPool();
   }
 
+  /** Keep a small in-memory exact-network history; it is only a probe-order/UI cache. */
+  private cacheMeasuredDelaysForNetwork(networkKey: string): void {
+    if (networkKey.length === 0) { return; }
+    const cached: Map<string, number> = new Map<string, number>();
+    this.measuredDelays.forEach((delay: number, name: string): void => {
+      if (validLatency(delay) && !this.warmNetworkDelayNames.has(name)) { cached.set(name, delay); }
+    });
+    if (cached.size === 0) { return; }
+    this.networkMeasuredDelaysCache.set(networkKey, cached);
+    while (this.networkMeasuredDelaysCache.size > 16) {
+      let oldest: string = '';
+      for (const key of this.networkMeasuredDelaysCache.keys()) {
+        oldest = key;
+        break;
+      }
+      if (oldest.length === 0) { break; }
+      this.networkMeasuredDelaysCache.delete(oldest);
+    }
+  }
+
+  /** Mark retained samples as warm hints while keeping them visible to callers. */
+  private seedCrossNetworkDelayHints(): void {
+    this.warmNetworkDelayNames.clear();
+    this.crossNetworkHintDelays.clear();
+    this.freshDelayEpochs.clear();
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    this.measuredDelays.forEach((delay: number, name: string): void => {
+      if (!validLatency(delay)) { return; }
+      this.crossNetworkHintDelays.set(name, delay);
+      this.warmNetworkDelayNames.add(name);
+      const node: ProxyNode | undefined = resolveFrontNodeForCandidate(name,
+        indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+      if (node !== undefined) { this.warmNetworkDelayNames.add(node.name); }
+    });
+  }
+
+  private clearWarmNetworkDelayName(name: string): void {
+    this.warmNetworkDelayNames.delete(name);
+    this.crossNetworkHintDelays.delete(name);
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const node: ProxyNode | undefined = resolveFrontNodeForCandidate(name,
+      indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    if (node !== undefined) { this.warmNetworkDelayNames.delete(node.name); }
+  }
+
   /** Store only the measured route. Transit and plain aliases belong to the display view. */
   private recordMeasuredDelay(nodeName: string, delayMs: number, sharedIndexes?: NodeLookupIndexes): void {
     if (this.poolTasksStopped || nodeName.length === 0 || isProbeNonVerdict(delayMs)) { return; }
@@ -6326,6 +6388,10 @@ export class ProxyManagerImpl implements IProxyManager {
         this.measuredDelays.delete(node.name);
       }
     }
+    this.warmNetworkDelayNames.delete(nodeName);
+    if (node !== undefined) {
+      this.warmNetworkDelayNames.delete(node.name);
+    }
     if (delayMs > 0) {
       if (node !== undefined) {
         this.validatedPool.record(node, nodeName, delayMs, this.getCurrentNetwork().networkKey,
@@ -6344,6 +6410,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.resetSilentScreenCycle();
     }
     this.measuredDelays.set(nodeName, stored);
+    if (delayMs > 0) {
+      this.freshDelayEpochs.set(nodeName, this.networkHandoffEpoch);
+    } else {
+      this.freshDelayEpochs.delete(nodeName);
+    }
     // Dirty the mirrored-delay cache: the next getMeasuredDelays() must
     // rebuild instead of returning a snapshot that predates this sample.
     this.measuredDelaysVersion++;
@@ -8086,7 +8157,7 @@ export class ProxyManagerImpl implements IProxyManager {
         return await this.crossBearerValidationInFlight;
       }
     }
-    const wait: Promise<boolean> = NetworkWatcher.waitForDefaultNetworkValidation(2200, () => generation !== this.lifecycleGeneration)
+    const wait: Promise<boolean> = NetworkWatcher.waitForDefaultNetworkValidation(500, () => generation !== this.lifecycleGeneration)
       .then((ready: boolean): boolean => ready)
       .catch((): boolean => false);
     this.crossBearerValidationKey = cacheKey;
@@ -8194,8 +8265,10 @@ export class ProxyManagerImpl implements IProxyManager {
       if (comparison === null) {
         const group: Array<string> = this.appForeground ? reserve : reserve.slice(0, HIDDEN_HANDOFF_PROBES);
         const elapsed: number = Math.max(0, Date.now() - started);
-        const budget: number = Math.min(STARTUP_PROBE_TIMEOUT_MS,
-          (crossBearer ? 0 : HANDOFF_RESERVE_DELAY_MS) + STARTUP_PROBE_TIMEOUT_MS - elapsed);
+        const reserveWindow: number = crossBearer ? CROSS_BEARER_RESERVE_FAIL_FAST_MS :
+          HANDOFF_SHORT_PROOF_WINDOW_MS;
+        const budget: number = Math.max(0, Math.min(STARTUP_PROBE_TIMEOUT_MS,
+          reserveWindow - elapsed));
         comparison = compareProbeWindow(group, group.length, budget,
           crossBearer ? STARTUP_GRACE_AFTER_FIRST_MS : PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
@@ -8272,7 +8345,8 @@ export class ProxyManagerImpl implements IProxyManager {
         measured = best.delay;
         // A candidate delay is never an exit proof. The first write has
         // finished and the gate stays closed through both controller reads.
-        const recoveryBudget: number = STARTUP_PROBE_TIMEOUT_MS + 1500;
+        const recoveryBudget: number = Math.max(200, Math.min(800,
+          handoffWallLimit - Math.max(0, Date.now() - started)));
         const recoveryDeadline: HandoffProofDeadline =
           new HandoffProofDeadline(Date.now(), recoveryBudget, recoveryBudget);
         let verified: number = -1;
@@ -8943,7 +9017,7 @@ export class ProxyManagerImpl implements IProxyManager {
     return orderByLatencyHint(first.concat(rest), this.orderingHintDelays(), costs);
   }
 
-  /** Wave-1 ordering hints: live samples win, cross-network cache only fills gaps. */
+  /** Wave-1 ordering hints: current samples win, warm cross-network values fill gaps. */
   private orderingHintDelays(): Map<string, number> {
     if (this.crossNetworkHintDelays.size === 0) { return this.measuredDelays; }
     const hints: Map<string, number> = new Map<string, number>(this.crossNetworkHintDelays);
@@ -11043,35 +11117,67 @@ export class ProxyManagerImpl implements IProxyManager {
     const mode: string = targetMode.toString();
     const topology: string = this.poolTopologyFingerprint();
     const resolvedSignature: string = poolSignature.length > 0 ? poolSignature : computePoolSignature(nodes);
+    const poolShape: string = mode + '|' + topology + '|' + resolvedSignature;
     const context: string = network + '|' + mode + '|' + topology + '|' + resolvedSignature;
     if (this.poolRestoreContext === context &&
       (this.restoredPoolNames.size > 0 || this.crossNetworkHintDelays.size > 0)) { return; }
-    if (this.poolRestoreContext.length > 0 && this.poolRestoreContext !== context) {
+    const previousNetwork: string = this.activeMeasuredNetworkKey.length > 0
+      ? this.activeMeasuredNetworkKey : this.poolRestoreContext.split('|')[0];
+    const networkChanged: boolean = previousNetwork.length > 0 && previousNetwork !== network;
+    const incompatiblePool: boolean = this.activeMeasuredPoolShape.length > 0 &&
+      this.activeMeasuredPoolShape !== poolShape;
+    if (networkChanged && !incompatiblePool) {
+      this.cacheMeasuredDelaysForNetwork(previousNetwork);
+      this.seedCrossNetworkDelayHints();
+    } else if (incompatiblePool) {
       this.measuredDelays.clear();
+      this.crossNetworkHintDelays.clear();
+      this.warmNetworkDelayNames.clear();
+      this.freshDelayEpochs.clear();
       this.resetSilentScreenCycle();
     }
     this.poolRestoreContext = context;
-    this.restoredPoolNames.forEach((name: string): void => { this.measuredDelays.delete(name); });
+    this.activeMeasuredNetworkKey = network;
+    this.activeMeasuredPoolShape = poolShape;
+    if (!networkChanged) {
+      this.restoredPoolNames.forEach((name: string): void => { this.measuredDelays.delete(name); });
+    }
     this.restoredPoolNames.clear();
     this.restoredExactPoolNames.clear();
     this.restoredCrossNetworkPoolNames.clear();
-    this.crossNetworkHintDelays.clear();
+    if (!networkChanged) { this.crossNetworkHintDelays.clear(); }
+    const currentIndexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
+    const currentPoolName = (name: string): boolean => nodes.some((node: ProxyNode): boolean => node.name === name) ||
+      resolveFrontNodeForCandidate(name, currentIndexes.byName, currentIndexes.byAirportLabel,
+        currentIndexes.byLabel) !== undefined;
+    const exactCached: Map<string, number> | undefined = this.networkMeasuredDelaysCache.get(network);
+    if (exactCached !== undefined) {
+      exactCached.forEach((delay: number, name: string): void => {
+        if (!validLatency(delay) || !currentPoolName(name)) { return; }
+        this.measuredDelays.set(name, delay);
+        this.clearWarmNetworkDelayName(name);
+        this.restoredPoolNames.add(name);
+        this.restoredExactPoolNames.add(name);
+      });
+    }
     const restored: ValidatedPoolRestoreResult =
       this.validatedPool.restoreDetailed(nodes, network, mode, topology, Date.now());
     restored.delays.forEach((delay: number, name: string): void => {
       if (restored.exact.has(name)) {
-        if (!this.measuredDelays.has(name)) {
-          this.measuredDelays.set(name, delay);
-          this.restoredPoolNames.add(name);
-          this.restoredExactPoolNames.add(name);
-        }
+        if (!currentPoolName(name)) { return; }
+        this.measuredDelays.set(name, delay);
+        this.clearWarmNetworkDelayName(name);
+        this.restoredPoolNames.add(name);
+        this.restoredExactPoolNames.add(name);
       } else if (restored.crossNetwork.has(name)) {
-        // Cross-network values are ordering hints only, never live RTTs.
-        if (!this.measuredDelays.has(name) && !this.crossNetworkHintDelays.has(name)) {
-          this.crossNetworkHintDelays.set(name, delay);
-          this.restoredPoolNames.add(name);
-          this.restoredCrossNetworkPoolNames.add(name);
-        }
+        if (!currentPoolName(name)) { return; }
+        // Keep the value visible for the node list and race ordering, while
+        // marking it warm so live health never treats it as a cellular sample.
+        if (!this.measuredDelays.has(name)) { this.measuredDelays.set(name, delay); }
+        this.crossNetworkHintDelays.set(name, delay);
+        this.warmNetworkDelayNames.add(name);
+        this.restoredPoolNames.add(name);
+        this.restoredCrossNetworkPoolNames.add(name);
       }
     });
     this.measuredDelaysVersion++;
@@ -11328,17 +11434,19 @@ export class ProxyManagerImpl implements IProxyManager {
       this.rearmStickyHeartbeatAfterEpochChange();
       this.cancelNetworkProbes();
       this.cancelScreenedBackgroundFill();
-      this.measuredDelays.clear();
+      const outgoingNetwork: string = this.activeMeasuredNetworkKey.length > 0
+        ? this.activeMeasuredNetworkKey : this.getCurrentNetwork().networkKey;
+      this.cacheMeasuredDelaysForNetwork(outgoingNetwork);
+      this.seedCrossNetworkDelayHints();
+      this.activeMeasuredNetworkKey = outgoingNetwork;
       this.realProbeWallMs.clear();
       this.restoredPoolNames.clear();
       this.restoredExactPoolNames.clear();
       this.restoredCrossNetworkPoolNames.clear();
-      this.crossNetworkHintDelays.clear();
       this.crossBearerValidationKey = '';
       this.crossBearerValidationResult = null;
       this.crossBearerValidationInFlight = null;
       this.measuredDelaysVersion++;
-      if (this.snapshot.activeNode) { this.updateActiveSnapshot(this.snapshot.activeNode, 0); }
       this.resetSilentScreenCycle();
       // Immediately cancel every in-flight probe round/flight from the old
       // bearer, and invalidate a standby boot that was started on it, so a new
