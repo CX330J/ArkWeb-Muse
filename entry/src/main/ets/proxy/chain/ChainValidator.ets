@@ -24,6 +24,7 @@ export const ISSUE_DANGLING_DIALER_PROXY = 'dangling_dialer_proxy';
 export const ISSUE_DEPTH_3 = 'depth_3';
 export const ISSUE_PROTOCOL_GATE = 'protocol_gate';
 export const ISSUE_DUPLICATE_NAME = 'duplicate_name';
+export const ISSUE_DIALER_PROXY_CYCLE = 'dialer_proxy_cycle';
 
 const SEVERITY_ERROR = 'error';
 
@@ -321,6 +322,36 @@ export interface ChainValidationContext {
   emittedProxyNames: Array<string>;
 }
 
+// Walk the full known dialer graph iteratively, including malformed transits.
+// A completed suffix is visited once; long chains cannot overflow the stack.
+function validateDialerCycles(pairs: Array<ChainPair>, issues: Array<ChainValidationIssue>): void {
+  const edges: Map<string, string> = new Map<string, string>();
+  for (const pair of pairs) {
+    edges.set(pair.transitName, yamlScalar(pair.transitYamlLines, 'dialer-proxy'));
+    edges.set(pair.chainName, yamlScalar(pair.landingYamlLines, 'dialer-proxy'));
+  }
+  const done: Set<string> = new Set<string>();
+  edges.forEach((_target: string, start: string): void => {
+    if (done.has(start)) { return; }
+    const path: Array<string> = [];
+    const positions: Map<string, number> = new Map<string, number>();
+    let current: string = start;
+    while (current.length > 0 && edges.has(current) && !done.has(current)) {
+      const cycleStart: number | undefined = positions.get(current);
+      if (cycleStart !== undefined) {
+        for (let i: number = cycleStart; i < path.length; i++) {
+          issues.push(issue(ISSUE_DIALER_PROXY_CYCLE, path[i], 'dialer-proxy cycle detected'));
+        }
+        break;
+      }
+      positions.set(current, path.length);
+      path.push(current);
+      current = edges.get(current) ?? '';
+    }
+    for (const name of path) { done.add(name); }
+  });
+}
+
 /**
  * Validate the whole build output. Returns all issues; an empty array means
  * the pool is structurally shippable.
@@ -358,6 +389,8 @@ export function validateChainPool(ctx: ChainValidationContext): Array<ChainValid
   for (const pair of ctx.pairs) {
     transitNames.add(pair.transitName);
   }
+
+  validateDialerCycles(ctx.pairs, issues);
 
   for (const pair of ctx.pairs) {
     // 2. dialer-proxy resolves to an emitted transit (dangling-ref check).

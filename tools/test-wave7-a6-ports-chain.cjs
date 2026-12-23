@@ -178,3 +178,48 @@ test('fallback scarcity and host caps backfill live near seats before dead rows'
     assert.ok(farChampion[0].isNear, 'far champion cannot displace healthy near lead');
   }
 });
+
+const LandingProtocol = { HTTP: 'http', SOCKS5: 'socks5', VLESS: 'vless', TROJAN: 'trojan' };
+const validator = load('proxy/chain/ChainValidator', { '../../contracts/ProxyContracts': { LandingProtocol } });
+function chainPair(transitName, chainName, transitTarget = '', landingTarget = transitName) {
+  return { transitName, chainName,
+    transitYamlLines: ['- name: ' + JSON.stringify(transitName), '  type: trojan',
+      ...(transitTarget ? ['  dialer-proxy: ' + JSON.stringify(transitTarget)] : [])],
+    landingYamlLines: ['- name: ' + JSON.stringify(chainName),
+      '  dialer-proxy: ' + JSON.stringify(landingTarget)] };
+}
+function validate(pairs) {
+  return validator.validateChainPool({ pairs, landingProtocol: LandingProtocol.HTTP,
+    landingServer: 'fixture.invalid', landingPort: 443, strictProtocolGate: true,
+    emittedProxyNames: pairs.flatMap(pair => [pair.transitName, pair.chainName]) });
+}
+
+test('validator rejects self, two-hop, long and disconnected dialer cycles', () => {
+  const cases = [
+    [chainPair('a', 'landing', 'a')],
+    [chainPair('a', 'b', 'b')],
+    [chainPair('a', 'la', 'b'), chainPair('b', 'lb', 'c'), chainPair('c', 'lc', 'a')],
+    [chainPair('prefix', 'lp', 'a'), chainPair('a', 'la', 'b'), chainPair('b', 'lb', 'a'),
+      chainPair('x', 'lx', 'y'), chainPair('y', 'ly', 'x')],
+    [chainPair('quoted-"a', 'la', 'back\\b'), chainPair('back\\b', 'lb', 'quoted-"a')]
+  ];
+  const expected = [['a'], ['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'x', 'y'], ['quoted-"a', 'back\\b']];
+  cases.forEach((pairs, i) => {
+    const cycles = validate(pairs).filter(issue => issue.code === validator.ISSUE_DIALER_PROXY_CYCLE);
+    assert.deepEqual(cycles.map(issue => issue.subject).sort(), expected[i].sort());
+    assert.ok(cycles.every(issue => issue.severity === 'error'));
+  });
+});
+
+test('validator retains depth/dangling checks and handles long acyclic graphs without recursion', () => {
+  assert.deepEqual(validate([chainPair('a', 'la'), chainPair('b', 'lb')]), []);
+  const missing = validate([chainPair('a', 'la', '', 'missing')]);
+  assert.ok(missing.some(issue => issue.code === validator.ISSUE_DANGLING_DIALER_PROXY));
+  const pairs = Array.from({ length: 10000 }, (_, i) =>
+    chainPair('t' + i, 'l' + i, i < 9999 ? 't' + (i + 1) : ''));
+  const issues = validate(pairs);
+  assert.equal(issues.filter(issue => issue.code === validator.ISSUE_DIALER_PROXY_CYCLE).length, 0);
+  assert.equal(issues.filter(issue => issue.code === validator.ISSUE_DEPTH_3).length, 9999);
+  pairs[9999] = chainPair('t9999', 'l9999', 't5000');
+  assert.equal(validate(pairs).filter(issue => issue.code === validator.ISSUE_DIALER_PROXY_CYCLE).length, 5000);
+});
