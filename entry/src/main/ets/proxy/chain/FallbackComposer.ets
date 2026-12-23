@@ -527,15 +527,22 @@ export function composeFallbackOrder(rows: Array<FallbackRow>, poolSize?: number
   const farRows: Array<FallbackRow> =
     liveRows.filter((r: FallbackRow): boolean => !r.isNear);
 
-  // NEAR budget: keep the front 80% of the pool (at least size - 12) for
-  // diverse NEAR nodes while still reserving tail room for FAR emergency
-  // backups. With 60 slots that is 48-55 NEAR + 5-12 FAR.
-  const nearBudget: number = farRows.length > 0 && size >= 12
-    ? Math.max(size - Math.min(12, Math.floor(size * 0.2)), size - farRows.length)
-    : size;
+  // Reserve FAR seats even in lean pools. Host/dedup admission still applies;
+  // unavailable reserve seats are returned to live NEAR candidates below.
+  const farReserve: number = farRows.length > 0 && size >= 6
+    ? Math.min(farRows.length, size >= 10 ? Math.max(2, Math.floor(size * 0.2)) : 1) : 0;
+  const nearBudget: number = size - farReserve;
 
   runComposerPasses(state, nearRows, sharedHosts, nearBudget, maxSlotsPerSharedHost);
+  const nearEnd: number = state.chosen.length;
   runComposerPasses(state, farRows, sharedHosts, size, maxSlotsPerSharedHost);
+  const liveEnd: number = state.chosen.length;
+  if (liveEnd < size) {
+    runComposerPasses(state, nearRows, sharedHosts, size, maxSlotsPerSharedHost);
+    // Keep refills before the FAR tail without changing champion precedence.
+    state.chosen = state.chosen.slice(0, nearEnd).concat(
+      state.chosen.slice(liveEnd), state.chosen.slice(nearEnd, liveEnd));
+  }
 
   // ---- Dead tail (absolute last resort): only reachable when fewer than
   // `size` alive/unprobed rows were admissible. The same 4-pass host-aware

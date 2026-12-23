@@ -133,3 +133,48 @@ test('close rejection, address mismatch and overlapping probes preserve socket o
     assert.ok(mismatch.sockets.every(row => row.closes === 1));
   }
 });
+
+const composer = load('proxy/chain/FallbackComposer', {
+  '../core/ProxyConstants': { DEFAULT_CANDIDATE_POOL_SIZE: 12, DEFAULT_MAX_SLOTS_PER_HOST: 4 }
+});
+function row(isNear, i, overrides = {}) {
+  return { name: (isNear ? 'near-' : 'far-') + i, server: (isNear ? 'near-' : 'far-') + i,
+    port: 443, country: isNear ? 'HK' : 'US', isNear, isTrojan: true,
+    healthScore: 20, degraded: false, airport: i % 2 ? 'a' : 'b', ...overrides };
+}
+const near = Array.from({ length: 80 }, (_, i) => row(true, i));
+const far = Array.from({ length: 80 }, (_, i) => row(false, i));
+
+test('fallback pools reserve far diversity for every size 6..60', () => {
+  for (let size = 6; size <= 60; size++) {
+    const rows = [...near, ...far], original = JSON.stringify(rows);
+    const selected = composer.composeFallbackOrder(rows, size, 4, near[0].name);
+    const expectedFar = size >= 10 ? Math.max(2, Math.floor(size * 0.2)) : 1;
+    assert.equal(selected.length, size);
+    assert.equal(selected.filter(row => !row.isNear).length, expectedFar, 'size ' + size);
+    assert.ok(selected.slice(0, size - expectedFar).every(row => row.isNear));
+    assert.equal(selected[0].name, near[0].name);
+    assert.deepEqual(composer.composeFallbackOrder(rows.slice().reverse(), size, 4, near[0].name), selected);
+    assert.equal(JSON.stringify(rows), original);
+  }
+});
+
+test('fallback scarcity and host caps backfill live near seats before dead rows', () => {
+  for (const size of [10, 12, 20, 30, 60]) {
+    for (const spares of [[], far.slice(0, 1), far.slice(0, 2),
+      far.map(row => ({ ...row, server: 'shared-far' }))]) {
+      const selected = composer.composeFallbackOrder([...near, ...spares,
+        row(true, 999, { healthScore: composer.POOL_SCORE_DEAD })], size, 4);
+      assert.equal(selected.length, size);
+      assert.ok(selected.every(row => row.healthScore !== composer.POOL_SCORE_DEAD));
+      const firstFar = selected.findIndex(row => !row.isNear);
+      if (firstFar >= 0) assert.ok(selected.slice(firstFar).every(row => !row.isNear));
+      assert.equal(selected.filter(row => !row.isNear).length,
+        spares.length > 2 ? 1 : spares.length);
+    }
+    assert.ok(composer.composeFallbackOrder(near, size).every(row => row.isNear));
+    assert.ok(composer.composeFallbackOrder(far, size).every(row => !row.isNear));
+    const farChampion = composer.composeFallbackOrder([...near, ...far], size, 4, far[0].name);
+    assert.ok(farChampion[0].isNear, 'far champion cannot displace healthy near lead');
+  }
+});
