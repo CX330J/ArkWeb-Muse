@@ -46,7 +46,7 @@ constexpr size_t RELAY_STACK_PAGE_BYTES = 4096;
 constexpr int IO_SLICE_MS = 1000;
 constexpr int CONNECT_TIMEOUT_MS = 10000;
 #ifndef MUSE_WEB_EGRESS_HANDOFF_WAIT_MS
-#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 12000
+#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 15000
 #endif
 constexpr int HANDOFF_WAIT_MS = MUSE_WEB_EGRESS_HANDOFF_WAIT_MS;
 constexpr int SEND_TIMEOUT_MS = 30000;
@@ -63,6 +63,9 @@ constexpr int CLIENT_DRAIN_TIMEOUT_MS = 1000;
 #ifndef MUSE_OHOS_NETWORK_BINDING
 std::atomic<int> testDefaultNetwork{1};
 std::atomic<bool> testAllowPrivateDestinations{false};
+// Counts drain-loop poll() calls that would have received a negative timeout.
+// poll(2) treats any negative timeout as an infinite block on Linux.
+std::atomic<int> testDrainNegativePollTimeouts{0};
 #endif
 
 struct Route {
@@ -1156,15 +1159,43 @@ void Relay(int client, int upstream, const Route &route)
     }
 }
 
+// Convert remaining time before a deadline into a bounded poll(2) timeout.
+// A negative timeout means "block forever" on Linux, so an expired or stale
+// deadline must clamp to zero instead of underflowing.
+int PollTimeoutMs(int64_t remaining, int capMs)
+{
+    if (remaining <= 0) {
+        return 0;
+    }
+    const int64_t bounded = std::min<int64_t>(remaining, capMs);
+    return bounded > INT_MAX ? INT_MAX : static_cast<int>(bounded);
+}
+
+int DrainPoll(pollfd *pending, int timeout)
+{
+#ifndef MUSE_OHOS_NETWORK_BINDING
+    if (timeout < 0) {
+        testDrainNegativePollTimeouts.fetch_add(1);
+    }
+#endif
+    return poll(pending, 1, timeout);
+}
+
 void DrainClientInput(int client)
 {
     char buffer[16384];
     const int64_t deadline = NowMs() + CLIENT_DRAIN_TIMEOUT_MS;
-    while (NowMs() < deadline) {
+    while (true) {
+        // Sample the monotonic clock once per iteration: the deadline check and
+        // the poll timeout must derive from the same sample so the timeout can
+        // never go negative between two reads.
+        const int64_t now = NowMs();
+        if (now >= deadline) {
+            return;
+        }
         pollfd pending{client, POLLIN, 0};
-        const int timeout = static_cast<int>(std::min<int64_t>(
-            deadline - NowMs(), IO_SLICE_MS));
-        const int count = poll(&pending, 1, timeout);
+        const int timeout = PollTimeoutMs(deadline - now, IO_SLICE_MS);
+        const int count = DrainPoll(&pending, timeout);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1500,6 +1531,21 @@ bool testing::SendAllForTest(int fd, const char *bytes, size_t length)
         }
     }
     return SendAll(fd, bytes, length, route);
+}
+
+int testing::PollTimeoutClampForTest(int remainingMs, int capMs)
+{
+    return PollTimeoutMs(remainingMs, capMs);
+}
+
+int testing::NegativePollTimeoutsForTest()
+{
+    return testDrainNegativePollTimeouts.load();
+}
+
+void testing::ResetNegativePollTimeoutsForTest()
+{
+    testDrainNegativePollTimeouts.store(0);
 }
 #endif
 

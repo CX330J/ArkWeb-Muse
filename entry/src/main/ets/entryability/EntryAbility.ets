@@ -90,6 +90,14 @@ export const MAX_WANT_NUMBER: number = 2147483647;
 export const MAX_WANT_NONCE: number = Number.MAX_SAFE_INTEGER;
 
 /**
+ * AppStorage key carrying how long the app stayed in background before the
+ * latest foreground return (ms, 0 when unknown). HarmonyOS freezes sockets
+ * after ~2 s and releases them after ~12 s in background, so transport
+ * recovery can key off this duration without changing coordinator signatures.
+ */
+export const BACKGROUND_DURATION_MS_KEY: string = 'muse_background_duration_ms';
+
+/**
  * Manual non-negative integer parse with an explicit ceiling (no parseInt
  * dependency in ArkTS). Parsing stops at the first non-digit; a value that
  * would exceed `maxValue` is clamped EXACTLY to `maxValue`.
@@ -187,6 +195,9 @@ export default class EntryAbility extends UIAbility {
       }
     };
   private abilityVisible: boolean = true;
+  /** Background transition timestamp for socket-freeze/release duration tracking. */
+  private lastBackgroundAtMs: number = 0;
+  private lastBackgroundDurationMs: number = 0;
   private transientEpoch: number = 0;
   private transientRequestId: number = -1;
   private transientTimer: number = -1;
@@ -482,6 +493,14 @@ export default class EntryAbility extends UIAbility {
     });
     this.abilityVisible = true;
     this.cancelBackgroundTailDelay();
+    const backgroundDurationMs: number = this.lastBackgroundAtMs > 0
+      ? Math.max(0, Date.now() - this.lastBackgroundAtMs) : 0;
+    this.lastBackgroundAtMs = 0;
+    this.lastBackgroundDurationMs = backgroundDurationMs;
+    AppStorage.setOrCreate(BACKGROUND_DURATION_MS_KEY, backgroundDurationMs);
+    if (backgroundDurationMs > 0) {
+      appLogger.info(TAG, 'backgroundDurationMs=' + backgroundDurationMs.toString());
+    }
     const foregroundWindow: window.Window | null = this.mainWindow;
     if (foregroundWindow !== null) {
       this.publishWindowMetrics(foregroundWindow);
@@ -502,6 +521,7 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     if (!this.abilityVisible) { return; }
+    this.lastBackgroundAtMs = Date.now();
     // The process may still be alive with the WebSocket running; the page
     // uses this flag to decide whether a new event deserves a notification.
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();

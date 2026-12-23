@@ -101,8 +101,13 @@ import { WebEgressGate } from '../proxy/core/WebEgressGate';
 import { ColdNavigationHost, coldNavigationWarmup } from '../proxy/core/ColdNavigationWarmup';
 import { HandoffNavigation } from './HandoffNavigation';
 import {
+  HANDOFF_RECOVERY_PROBE_RELOAD,
+  buildRetainedPageRecoveryProbeScript,
+  buildRetainedPageRecoverySignalScript,
+  shouldControlledReloadRetainedPage,
   shouldPreserveDocumentAcrossHandoff,
-  shouldReloadOnGateReopen
+  shouldReloadOnGateReopen,
+  shouldSignalRetainedPageRecovery
 } from './HandoffGatePolicy';
 import { common } from '@kit.AbilityKit';
 import { emitter } from '@kit.BasicServicesKit';
@@ -813,6 +818,14 @@ export struct MuseWebHost {
   /** Gate closed after a load: the page must be reloaded when it reopens. */
   private needsReloadOnGateOpen: boolean = false;
   @State private retainedNetworkDocument: boolean = false;
+  /** Retained-page recovery bookkeeping, gated to ONE action per gate epoch. */
+  private lastRetainedRecoverySignalEpoch: number = -1;
+  private retainedRecoveryProbeEpoch: number = -1;
+  private controlledReloadEpoch: number = -1;
+  /** Explicit transition/account-switch teardown markers for ERR_ABORTED (-3). */
+  private navigationSuperseded: boolean = false;
+  private supersededAborted: boolean = false;
+  private supersededAbortCount: number = 0;
   /** A renderer-crash reload was granted but deferred by a closed gate. */
   private deferredRenderRecovery: boolean = false;
   private renderRecoveryNotBeforeMs: number = 0;
@@ -1104,6 +1117,12 @@ export struct MuseWebHost {
     this.navigation.clear();
     this.pendingHandoffHome = false;
     this.retainedNetworkDocument = false;
+    this.lastRetainedRecoverySignalEpoch = -1;
+    this.retainedRecoveryProbeEpoch = -1;
+    this.controlledReloadEpoch = -1;
+    this.navigationSuperseded = false;
+    this.supersededAborted = false;
+    this.supersededAbortCount = 0;
     this.firstLoadDone = false;
     this.firstLoadCompleted = false;
     this.iconBoostDispatched = false;
@@ -1671,6 +1690,12 @@ export struct MuseWebHost {
         } catch (err) {
           appLogger.warn(TAG, 'could not publish restored web network state');
         }
+        const gateEpoch: number = WebEgressGate.generation();
+        if (!this.navigation.failedDocument()) {
+          this.navigation.refreshForGateOpen(gateEpoch, WebEgressGate.isOpen());
+          this.signalRetainedPageRecovery(retained, gateEpoch);
+          this.probeRetainedPageRecovery(retained, gateEpoch);
+        }
       }
       this.retainedNetworkDocument = false;
       // 1) PRIMARY NAVIGATION FIRST: nothing may open a socket ahead of it.
@@ -1763,6 +1788,88 @@ export struct MuseWebHost {
   }
 
   /**
+   * Page-side recovery signal for a retained document: one browser `online`
+   * dispatch plus a namespaced gate-open epoch hint per reopened gate epoch.
+   * Never dispatches a navigation or request.
+   */
+  private signalRetainedPageRecovery(retained: boolean, epoch: number): void {
+    if (this.disposed || !this.canTouchController() ||
+      !shouldSignalRetainedPageRecovery(retained, WebEgressGate.isOpen(), epoch,
+        this.lastRetainedRecoverySignalEpoch)) {
+      return;
+    }
+    this.lastRetainedRecoverySignalEpoch = epoch;
+    appLogger.info(TAG, 'handoff recovery signal epoch=' + epoch.toString());
+    try {
+      this.controller.runJavaScript(buildRetainedPageRecoverySignalScript(epoch)).catch((): void => {
+        appLogger.debug(TAG, 'retained page recovery signal skipped');
+      });
+    } catch (err) {
+      appLogger.debug(TAG, 'retained page recovery signal skipped');
+    }
+  }
+
+  /**
+   * Read-only probe after a gate reopen. Only a fatal chunk/network marker on
+   * a safe GET Muse document with no unsaved input and no active stream may
+   * trigger ONE controlled reload for this epoch.
+   */
+  private probeRetainedPageRecovery(retained: boolean, epoch: number): void {
+    if (this.disposed || !this.canTouchController() || !retained || !WebEgressGate.isOpen()) {
+      return;
+    }
+    if (this.retainedRecoveryProbeEpoch === epoch) {
+      return;
+    }
+    this.retainedRecoveryProbeEpoch = epoch;
+    try {
+      this.controller.runJavaScript(buildRetainedPageRecoveryProbeScript()).then((result: string): void => {
+        const normalized: string = result.trim().replace(/^"|"$/g, '');
+        if (normalized !== HANDOFF_RECOVERY_PROBE_RELOAD) {
+          return;
+        }
+        this.controlledReloadRetainedPage(epoch);
+      }).catch((): void => {
+        appLogger.debug(TAG, 'retained page recovery probe skipped');
+      });
+    } catch (err) {
+      appLogger.debug(TAG, 'retained page recovery probe skipped');
+    }
+  }
+
+  /**
+   * Single controlled reload of a retained page after a fatal chunk/network
+   * failure. Hard-gated by live gate state, same epoch, safe GET Muse URL and
+   * foreground visibility; never replays POST/OAuth/API navigations.
+   */
+  private controlledReloadRetainedPage(epoch: number): void {
+    if (this.disposed || !this.nativeForeground || !this.webSurfaceVisible || isFilePickerActive() ||
+      !this.proxyGateReady || !WebEgressGate.isOpen() || !this.canTouchController()) {
+      return;
+    }
+    const currentEpoch: number = WebEgressGate.generation();
+    if (currentEpoch !== epoch) {
+      return;
+    }
+    const current: string = this.currentUrlSafe();
+    const safeGetUrl: boolean = isMuseOrigin(current) && this.isRetryableDocument(current) &&
+      this.navigation.hasSafeReloadMethod();
+    if (!shouldControlledReloadRetainedPage(true, WebEgressGate.isOpen(), true, safeGetUrl,
+      false, false, epoch, this.controlledReloadEpoch)) {
+      return;
+    }
+    this.controlledReloadEpoch = epoch;
+    this.lastRealUrl = current;
+    this.firstLoadDone = true;
+    this.firstLoadCompleted = false;
+    this.needsReloadOnGateOpen = false;
+    this.invalidateBlankless('retained_reload', false);
+    this.markLoadStarted();
+    appLogger.info(TAG, 'handoff controlled reload epoch=' + epoch.toString());
+    this.dispatchBlanklessLoad(current);
+  }
+
+  /**
    * Iteration 40B @Watch: the pipelined background verification replaced the
    * dead remembered route with a verified one (`pipelinedSwitchTick`
    * advanced). If — and ONLY if — the initial document is still stuck in
@@ -1826,6 +1933,32 @@ export struct MuseWebHost {
   }
 
   /**
+   * IME navigation guard injection must still reach a retained muse.ai page
+   * when `controller.getUrl()` transiently reports an empty/about:blank URL
+   * (early load, handoff resume, keyed remount). Any live non-Muse document
+   * (third-party OAuth/SSO, local error page) still fails closed.
+   */
+  private isImeGuardMusePage(): boolean {
+    if (this.disposed) {
+      return false;
+    }
+    const current: string = this.currentUrlSafe();
+    if (isMuseOrigin(current)) {
+      return true;
+    }
+    if (current.length > 0 && current !== 'about:blank') {
+      return false;
+    }
+    if (isMuseOrigin(this.navigation.requestedUrl())) {
+      return true;
+    }
+    if (this.lastRealUrl.length > 0 && isMuseOrigin(this.lastRealUrl)) {
+      return true;
+    }
+    return isMuseOrigin(this.initialUrl);
+  }
+
+  /**
    * Guarded `loadUrl` with Accept-Language headers. Returns false (and does
    * NOTHING) when the controller is detached/disposed, so a late timer,
    * microtask or engine callback can never issue a load on a dead `<Web>`.
@@ -1867,6 +2000,12 @@ export struct MuseWebHost {
     if (this.disposed) {
       return;
     }
+    // A transition tick (account switch / incognito / wipe) precedes the
+    // coordinator's explicit controller.stop(). Mark this navigation
+    // superseded so the resulting ERR_ABORTED (-3) is counted separately and
+    // its trailing onPageEnd cannot look like a healthy load.
+    this.navigationSuperseded = true;
+    this.supersededAborted = false;
     const result = this.blanklessSession.invalidateOnTransition('host_transition',
       (): void => {
         clearAllBlanklessCacheSafe();
@@ -2025,7 +2164,7 @@ export struct MuseWebHost {
   }
 
   private onWebImeHeightChanged(): void {
-    if (!this.nativeForeground || !this.canTouchController() || !this.isTrustedBridgePage()) {
+    if (!this.nativeForeground || !this.canTouchController() || !this.isImeGuardMusePage()) {
       return;
     }
     this.controller.runJavaScript(buildImeNavigationStateScript(this.webImeHeightVp > 0)).catch((): void => {
@@ -2334,7 +2473,9 @@ export struct MuseWebHost {
   /** Log one numeric-only perf line (never contains URLs or page text). */
   private logPerf(): void {
     const snapshot: WebPerfSnapshot = this.perfTracker.snapshot();
-    appLogger.info(TAG, formatPerfLog(snapshot));
+    const line: string = formatPerfLog(snapshot);
+    appLogger.info(TAG, this.supersededAbortCount > 0
+      ? line + ' supersededAborts=' + this.supersededAbortCount.toString() : line);
   }
 
   /**
@@ -2953,6 +3094,8 @@ export struct MuseWebHost {
             }
             if (event.url.startsWith('http') && !this.navigation.begin(event.url, WebEgressGate.generation())) { return; }
             if (this.navigation.failedDocument()) { return; }
+            this.navigationSuperseded = false;
+            this.supersededAborted = false;
             this.trackContinuityRoute(event.url);
             this.resetInitialRetryState();
             appLogger.info(TAG, 'host begin epoch=' + WebEgressGate.generation().toString());
@@ -2983,13 +3126,22 @@ export struct MuseWebHost {
             this.publishState(false, '', false, event.url);
           })
           .onPageEnd((event: OnPageEndEvent) => {
+            if (this.disposed) {
+              return;
+            }
+            if (this.navigationSuperseded && this.supersededAborted) {
+              this.navigationSuperseded = false;
+              this.supersededAborted = false;
+              appLogger.info(TAG, 'host superseded end ignored');
+              return;
+            }
             if (this.coldTransportAvailable() && this.navigation.matches(event.url)) {
               this.coldNavigationEnded = true;
               this.perfTracker.markPageEnd();
               if (this.startupTimeline !== null) { this.startupTimeline.mark(StartupPhase.PAGE_END, Date.now()); }
               this.dispatchIconBoostAfterPaint();
             }
-            if (this.disposed || event.url === 'about:blank' ||
+            if (event.url === 'about:blank' ||
               (event.url.startsWith('http') && !this.navigation.matches(event.url))) {
               if (event.url.startsWith('http') && !this.navigation.matches(event.url)) {
                 this.logNavigationGuard?.('url');
@@ -3037,6 +3189,8 @@ export struct MuseWebHost {
             if (event.url && isMuseOrigin(event.url)) {
               this.lastRealUrl = event.url;
             }
+            this.navigationSuperseded = false;
+            this.supersededAborted = false;
             // No document-end scroll-hint IPC here (Iteration 20C): the
             // HOVER_FIX_JS sheet injected by runJavaScriptOnDocumentStart
             // already applies the overscroll containment on Muse origins at
@@ -3172,6 +3326,13 @@ export struct MuseWebHost {
               return;
             }
             const code: number = event.error.getErrorCode();
+            if (code === -3 && this.navigationSuperseded && event.request.isMainFrame()) {
+              this.supersededAborted = true;
+              this.supersededAbortCount++;
+              appLogger.info(TAG, 'host superseded abort code=-3 count='
+                + this.supersededAbortCount.toString());
+              return;
+            }
             if (this.isTransientWebError(code)) {
               // ERR_ABORTED / ERR_CACHE_MISS: normal redirect & JS navigation
               // noise — never replace the live page with web_error.html.

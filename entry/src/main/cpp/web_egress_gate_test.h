@@ -16,6 +16,10 @@ bool DirectNetworkIdIsClearForTest();
 int ConnectForTest(const char *host, int port, int timeoutMs);
 // Exercise the production send loop against constrained test sockets.
 bool SendAllForTest(int fd, const char *bytes, size_t length);
+// Clamp helper and detector for deadline-derived poll timeouts.
+int PollTimeoutClampForTest(int remainingMs, int capMs);
+int NegativePollTimeoutsForTest();
+void ResetNegativePollTimeoutsForTest();
 }
 }
 
