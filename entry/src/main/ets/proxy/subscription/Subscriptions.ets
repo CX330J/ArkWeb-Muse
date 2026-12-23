@@ -78,6 +78,8 @@ interface RegistryEntry {
 
 export interface SubscriptionOpResult {
   ok: boolean;
+  /** True only when a failed refresh returned the unchanged local cache. */
+  fromCache?: boolean;
   record?: SubscriptionRecord;
   data?: ParsedSubscriptionData;
   error?: string;
@@ -1646,9 +1648,10 @@ export class Subscriptions {
       // Network/parse failure: fall back to whatever cache still exists.
       const cached: ParsedSubscriptionData | null = await this.loadCached(record.id);
       if (!current()) { return stale; }
-      if (cached !== null && cached.proxies.length > 0) {
+      if (cached !== null && hasUsableSubscriptionProxyNodes(cached.proxies)) {
         return {
           ok: true,
+          fromCache: true,
           record: record,
           data: cached,
           error: 'fetch failed, using local cache (' +
@@ -1663,6 +1666,7 @@ export class Subscriptions {
       if (cached !== null && hasUsableSubscriptionProxyNodes(cached.proxies)) {
         return {
           ok: true,
+          fromCache: true,
           record: record,
           data: cached,
           error: 'subscription response had no usable proxy nodes; using local cache'
