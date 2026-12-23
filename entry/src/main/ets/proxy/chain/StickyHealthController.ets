@@ -88,6 +88,12 @@ export type StickyStage = 'near-only' | 'reserve-probing';
 export const STICKY_PROBE_FAIL = -1;
 /** Probe sentinel: the local controller is unreachable (device offline). */
 export const STICKY_PROBE_OFFLINE = -2;
+/**
+ * Probe sentinel: the caller ran out of its own time budget before a packet
+ * could be sent. This is NOT evidence that the device or the node is offline;
+ * it must never poison health, invalidate cache, or abort fallback probing.
+ */
+export const STICKY_PROBE_BUDGET_EXHAUSTED = -3;
 
 /** Injectable probe: `> 0` = delay ms, -1 = chain failure, -2 = offline. */
 export type StickyProbeFn = (nodeName: string, url: string, timeoutMs: number) => Promise<number>;
@@ -1146,6 +1152,11 @@ export class StickyHealthController {
     return this.activeFailRounds;
   }
 
+  /** Configured consecutive-failure threshold before an active failover. */
+  getActiveFailThreshold(): number {
+    return this.policy.activeFailRounds;
+  }
+
   /**
    * Network handoff hook (Wi-Fi <-> cellular, offline transitions).
    *
@@ -1435,7 +1446,7 @@ export class StickyHealthController {
    * which is safe and keeps the host reputation honest.
    */
   private recordProbeWithHostPolicy(nodeName: string, delayMs: number, penaliseHost: boolean): void {
-    if (delayMs === STICKY_PROBE_OFFLINE) {
+    if (delayMs === STICKY_PROBE_OFFLINE || delayMs === STICKY_PROBE_BUDGET_EXHAUSTED) {
       return;
     }
     // A late / stale probe for a node that left the topology must never
@@ -1558,6 +1569,8 @@ export class StickyHealthController {
     const firstResult: number = await probeFn(nodeName, first, budget);
     if (firstResult === STICKY_PROBE_OFFLINE) {
       result = STICKY_PROBE_OFFLINE;
+    } else if (firstResult === STICKY_PROBE_BUDGET_EXHAUSTED) {
+      result = STICKY_PROBE_BUDGET_EXHAUSTED;
     } else if (!this.isSuccess(firstResult)) {
       result = await probeFn(nodeName, second, budget);
     } else {
@@ -2454,6 +2467,12 @@ export class StickyHealthController {
       if (delay === STICKY_PROBE_OFFLINE) {
         state.offline = true;
       }
+      // Budget exhaustion is not a node verdict; keep it out of history.
+      if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+        state.settled = true;
+        this.settleFastWave(state);
+        break;
+      }
       // Record immediately: even probes that finish after the race settles
       // seed the rolling history / UI latencies. These are chain-only
       // measurements, so the shared front-host EWMA stays untouched.
@@ -2693,6 +2712,11 @@ export class StickyHealthController {
       offline.detail = 'controller offline; active node not penalised';
       return offline;
     }
+    if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+      const skipped: StickyTickDecision = this.baseDecision(STICKY_ACTION_SKIPPED, delay);
+      skipped.detail = 'probe budget exhausted before verification; active node not penalised';
+      return skipped;
+    }
 
     const twoHop: boolean = this.isTwoHopNode(activeName);
     let attribution: string = STICKY_ATTRIBUTION_OK;
@@ -2707,6 +2731,11 @@ export class StickyHealthController {
         offline.attributionStatus = STICKY_ATTRIBUTION_OFFLINE;
         offline.detail = 'front probe reports controller offline; active not penalised';
         return offline;
+      }
+      if (frontDelay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+        const skipped: StickyTickDecision = this.baseDecision(STICKY_ACTION_SKIPPED, frontDelay);
+        skipped.detail = 'front probe budget exhausted; active node not penalised';
+        return skipped;
       }
       if (this.isSuccess(frontDelay)) {
         attribution = STICKY_ATTRIBUTION_EXIT_OR_TRANSIT_FAIL;
@@ -2842,7 +2871,7 @@ export class StickyHealthController {
       exclude.add(pick.name);
       const delay: number = await this.checkRouteDualUrl(pick.name, probeFn);
       const ok: boolean = this.isSuccess(delay);
-      if (delay !== STICKY_PROBE_OFFLINE) {
+      if (delay !== STICKY_PROBE_OFFLINE && delay !== STICKY_PROBE_BUDGET_EXHAUSTED) {
         // Chain-only probe: node reputation updates, host EWMA is spared.
         this.recordProbeWithHostPolicy(pick.name, delay, false);
       }
@@ -2856,7 +2885,7 @@ export class StickyHealthController {
           (ok ? ' delay=' + delay.toString() + 'ms' : '')
       };
       results.push(row);
-      if (delay === STICKY_PROBE_OFFLINE) {
+      if (delay === STICKY_PROBE_OFFLINE || delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
         break;
       }
     }

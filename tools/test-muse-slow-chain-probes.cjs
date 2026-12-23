@@ -92,9 +92,6 @@ async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6
         const name = decodeURIComponent(parsed.pathname.split('/')[2]);
         const duration = delays[names.indexOf(name)] ?? 6100;
         requests.push({ timeout, readTimeout: options.readTimeout, primary });
-        if (timeout === 5000) {
-          return { responseCode: 200, result: '{"delay":800}' };
-        }
         owned = true;
         peak = Math.max(peak, ++active);
         await wait(Math.min(duration, timeout));
@@ -120,18 +117,18 @@ process.on('beforeExit', () => {
   }
   console.log('PASS slow chained single-node primary and fallback probes retain the full controller budget');
   for (const primaryFails of [false, true]) {
-    const f = await fixture(5, primaryFails);
+    const f = await fixture(5, primaryFails, [4000, 4000, 4000, 4000, 4000]);
     const plan = await f.m.prepareManualProbeScan(() => false);
     const started = now;
     const results = await complete(Promise.all(plan.remaining.map(name => plan.measure(name))));
     plan.finish();
     assert.deepEqual(results, [800, 800, 800, 800, 800]);
     assert.equal(f.peak(), 4);
-    assert.equal(now - started, primaryFails ? 24400 : 12200);
-    assert.ok(f.requests.every(row => row.timeout === 8500 && row.readTimeout === 9100));
+    assert.equal(now - started, primaryFails ? 16000 : 8000);
+    assert.ok(f.requests.every(row => row.timeout === 5000 && row.readTimeout === 5600));
     assert.equal(f.m.manualProbeResumeText(), '');
   }
-  console.log('PASS five slow chained candidates finish across two waves, including secondary URL recovery');
+  console.log('PASS five slow chained candidates finish across two bounded waves, including secondary URL recovery');
   for (const initial of [false, true]) {
     const f = await fixture(2);
     f.m.snapshot.verifiedExitReady = false;
@@ -173,9 +170,9 @@ process.on('beforeExit', () => {
     const f = await fixture(5);
     const started = now;
     assert.equal(await complete(f.m.probeSilentCandidates(f.names, f.m.lifecycleGeneration, true)), 5);
-    assert.equal(now - started, 12200);
+    assert.equal(now - started, 8000);
     assert.equal(f.peak(), 4);
-    assert.ok(f.requests.every(row => row.timeout === 8500));
+    assert.ok(f.requests.every(row => row.timeout === 4000 && row.readTimeout === 4600));
   }
   console.log('PASS silent chained screening gives both waves enough time without cancelling the last wave');
   {
@@ -220,21 +217,23 @@ process.on('beforeExit', () => {
     f.m.networkObservationSettled = true;
     f.m.bootVerificationDeadlineAt = now + 8500;
     let proofs = 0;
+    const started = now;
     f.m.probeWebRoute = async (timeout, deadline) => {
       proofs++;
-      assert.equal(timeout, 8500);
-      assert.ok(deadline.remainingMs() >= 8500);
-      await wait(proofs === 1 ? 8500 : 6100);
+      // Cross-bearer primary is capped at CROSS_BEARER_PRIMARY_PROOF_MS; the
+      // reserve-winner recovery proof keeps the full STARTUP budget.
+      assert.equal(timeout, proofs === 1 ? 5500 : 8500);
+      assert.ok(deadline.remainingMs() > 0);
+      await wait(proofs === 1 ? 5500 : 6100);
       return proofs === 1 ? -1 : 6100;
     };
-    const started = now;
     assert.equal(await complete(f.m.tryHandoffPlan(
       { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 14600);
+    assert.equal(now - started, 12350);
     assert.deepEqual(f.writes, f.names);
     assert.equal(proofs, 2);
   }
-  console.log('PASS a handoff reserve winner receives a full proof after the original boot deadline expires');
+  console.log('PASS a handoff reserve winner receives a full proof after the bounded primary window expires');
   {
     const f = await fixture(8, false, [], 900);
     f.m.snapshot.networkTransitionPending = true;
@@ -279,7 +278,7 @@ console.log('PASS a successful cross-bearer proof cancels the bounded reserve re
     const started = now;
     assert.equal(await complete(f.m.tryHandoffPlan(
       { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 2700, 'the 250 ms reserve starts promptly and beats the stalled primary');
+    assert.equal(now - started, 2300, 'the 150 ms reserve starts promptly and beats the stalled primary');
     assert.equal(cancelledHead, 1);
     assert.equal(headCount, 2, 'the reserve still needs an independent website proof');
     assert.equal(f.requests.length, 3, 'cross-bearer fallback is limited to three read-only probes');

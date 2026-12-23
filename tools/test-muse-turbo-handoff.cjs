@@ -42,7 +42,7 @@ async function run() {
     await advance(180);
     await f.promise;
     assert.deepEqual(f.writes, [['A', 0]], 'primary wins without a competing reserve PUT');
-    assert.deepEqual(f.delayReleases, [], 'a fast primary does not start redundant reserve requests');
+    assert.equal(f.delayReleases.length, 2, 'fast primary cancels the 150 ms parallel reserves before they compete');
     assert.equal(f.result(), true);
     console.log('PASS winning primary proof opens without waiting for slow reserve probes');
   }
@@ -61,8 +61,9 @@ async function run() {
     assert.match(managerSource, /standbyConfigRevision/);
     assert.match(managerSource, /standbySettingsFingerprint/);
     assert.match(managerSource, /control\('\/version',[\s\S]{0,100}150\)/);
-    assert.match(managerSource, /control\('\/connections',[\s\S]{0,100}100\)/);
-    assert.match(managerSource, /if \(bearerChanged\) \{[\s\S]{0,100}\/connections/);
+    assert.match(managerSource, /control\('\/connections',[\s\S]{0,120}200/);
+    assert.match(managerSource, /standbyNetworkKey\.length === 0 \|\| this\.standbyNetworkKey !== bootKey[\s\S]{0,240}standbyMissCode = 11/);
+    assert.match(managerSource, /\/cache\/dns\/flush/);
     assert.match(managerSource, /standbyReuse=1/);
     assert.match(managerSource, /if \(!reusedStandbyKernel\) \{[\s\S]{0,120}if \(this\.standbyProbeActive\) \{ this\.stopStandbyProbeKernel\(\); \}/);
     assert.match(managerSource, /standbyReuse=0 miss=' \+ standbyMissCode\.toString\(\)/);
@@ -89,7 +90,9 @@ async function run() {
     assert.equal(healthy.result(), true, 'failed reserves cannot truncate a usable primary');
     const f = fixture({ crossBearer: true, realHead: { A: [9000, 503] },
       delays: { B: [50, -1], C: [70, -1] } });
-    await advance(9000);
+    // Cross-bearer handoff now budgets a 5500 ms primary proof plus one bounded
+    // 500 ms post-settle retry, so a fully failing switch settles near 11.5 s.
+    await advance(12000);
     await f.promise;
     assert.equal(f.result(), false);
     assert.equal(f.m.snapshot.verifiedExitReady, false);

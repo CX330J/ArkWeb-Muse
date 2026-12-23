@@ -211,7 +211,7 @@ async function test(name, action) {
     try {
       assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
       assert.equal(budgets.length, 2, 'one transient failure can retry while proof time remains');
-      assert.equal(budgets[0], 18000);
+      assert.equal(budgets[0], 22000);
       assert.equal(budgets[1], 12750, 'retry only receives time left after the first pass and backoff');
       assert.equal(retryDeadline, now + 12750,
         'retry does not replace the original absolute deadline');

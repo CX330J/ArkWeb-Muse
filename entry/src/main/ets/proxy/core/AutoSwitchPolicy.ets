@@ -73,7 +73,7 @@ export async function confirmFreshUpgrade(active: string, candidate: string, url
       if (activeSamples.length >= required && gains >= required) { break; }
       if (activeSamples.length + (2 - round) < required) { break; }
     }
-    if (activeSamples.length >= required) {
+    if (activeSamples.length >= required && gains >= required) {
       const result: FreshUpgradeConfirmation = {
         activeMedianMs: freshMedian(activeSamples), candidateMedianMs: freshMedian(candidateSamples),
         successes: activeSamples.length, gainConfirmations: gains, url: url,
