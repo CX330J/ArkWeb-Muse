@@ -12002,8 +12002,11 @@ export class ProxyManagerImpl implements IProxyManager {
     if (recoverableHandoff) {
       // Preserve the transition and schedule the bounded auto-retry lane; the
       // gate stays blocked (never DIRECT) for the whole recovery attempt.
+      // Do NOT set pendingAutomationEval = true here: draining pending work on
+      // an already-validated network would immediately re-run evaluation in a
+      // spin loop instead of letting the bounded backoff retry / new validation
+      // edge own recovery.
       this.snapshot.networkTransitionPending = true;
-      this.pendingAutomationEval = true;
     } else {
       this.clearHandoffRecovery();
     }

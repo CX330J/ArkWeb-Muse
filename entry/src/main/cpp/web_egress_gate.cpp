@@ -1617,11 +1617,13 @@ void BlockWebEgressGate(bool handoff)
         return;
     }
     if (handoff && gate.waitingForRoute && gate.pausedProxyPort <= 0) {
-        // A repeated handoff while waiting for a direct route only extends the
-        // bounded pause. Re-blocking would advance the epoch and cut queued
-        // clients that are still eligible for the same direct route.
-        gate.waitingForRoute = true;
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
+        // Keep the one-shot 15 s pause deadline self-enforcing on the direct
+        // route wait path too: never slide resumeBy forward; once elapsed,
+        // hard-block immediately so repeated calls cannot extend the wait.
+        if (gate.resumeBy <= 0 || now >= gate.resumeBy) {
+            BlockLocked(gate);
+            return;
+        }
         gate.routeChanged.notify_all();
         return;
     }
