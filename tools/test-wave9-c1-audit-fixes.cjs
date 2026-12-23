@@ -18,6 +18,8 @@ const core = name => require(path.join(root, 'proxy/core/' + name + '.ets'));
 const { HandoffProofDeadline } = core('HandoffProofDeadline');
 const { ProxyProbeScheduler, ProbePriority } = core('ProxyProbeScheduler');
 const { isRecoverableStartupFailure } = core('ProxyRecoveryPolicy');
+const { MihomoCore } = core('MihomoCore');
+const { ProxyManagerImpl } = core('ProxyManager');
 
 function deferred() {
   let resolve;
@@ -201,6 +203,71 @@ async function test(name, body) {
       assert.ok(calls.some(call => call.url === FALLBACK_PROBE_URL), 'fallback must send network probes');
       assert.equal(proofs, 1);
     } finally { clock.restore(); }
+  });
+
+  await test('P1-2: stale standby start/readiness/chain reads stop only their orphan; replacement owners survive', async () => {
+    const originalStart = ProxyManagerImpl.startKernelBounded;
+    const originalStatus = MihomoCore.statusAsync, originalStop = MihomoCore.stopAsync;
+    const originalCancel = MihomoCore.cancelStart;
+    try {
+      for (const phase of ['start', 'ready', 'chains']) {
+        for (const replacement of ['none', 'active', 'standby', 'same-lifecycle-start']) {
+          const manager = await managerFixture();
+          const blocked = deferred();
+          let stops = 0, cancels = 0, reached = false;
+          const snap = { mode: phase === 'chains' ? ProxyMode.CHAINED : ProxyMode.STANDARD,
+            chainAdvanced: { enabled: phase === 'chains' } };
+          manager.state = manager.snapshot.state = ProxyRuntimeState.IDLE;
+          manager.mode = manager.snapshot.mode = snap.mode;
+          manager.snapshot.networkTransitionPending = false;
+          manager.snapshot.verifiedExitReady = false;
+          manager.busy = false;
+          manager.settings = { getCached: () => snap };
+          manager.subs = {};
+          manager.standbyConfigSettingsKey = () => 'fixture-settings';
+          manager.ensureCoreLoadedAsync = async () => ({ ok: true });
+          manager.buildActiveConfig = async () => ({ ok: true, configPath: 'fixture.yaml',
+            mixedPort: 7890, controllerPort: 9090, preseededFallbackChains: [] });
+          manager.waitForControllerReady = () => {
+            if (phase === 'ready') { reached = true; return blocked.promise; }
+            return Promise.resolve(true);
+          };
+          manager.fetchGroupMembers = () => { reached = true; return blocked.promise; };
+          MihomoCore.statusAsync = async () => ({ ok: true, running: 0 });
+          MihomoCore.stopAsync = async () => { stops++; return { ok: true }; };
+          MihomoCore.cancelStart = () => { cancels++; return { ok: true }; };
+          ProxyManagerImpl.startKernelBounded = () => {
+            if (phase === 'start') { reached = true; return blocked.promise; }
+            return Promise.resolve({ ok: true });
+          };
+          const pending = manager.ensureStandbyProbeKernelReady();
+          await flush();
+          assert.ok(reached, phase + ' must reach the intended await');
+          manager.beginNetworkChange(true);
+          assert.equal(cancels, 1, 'network change cancels an in-flight native standby start');
+          assert.equal(manager.standbyProbeStartPromise, null);
+          if (replacement === 'active') {
+            manager.lifecycleGeneration++;
+            manager.state = ProxyRuntimeState.RUNNING;
+          } else if (replacement === 'standby') {
+            manager.standbyProbeGeneration++;
+            manager.standbyProbeStartPromise = Promise.resolve(true);
+            manager.standbyProbeActive = true;
+          } else if (replacement === 'same-lifecycle-start') {
+            ProxyManagerImpl.startKernelBounded = async () => ({ ok: true });
+            await manager.startOwnedKernelBounded('replacement.yaml');
+          }
+          blocked.resolve(phase === 'chains' ? [] : phase === 'ready' ? true : { ok: true });
+          assert.equal(await pending, false);
+          assert.equal(stops, replacement === 'none' ? 1 : 0, phase + '/' + replacement);
+        }
+      }
+    } finally {
+      ProxyManagerImpl.startKernelBounded = originalStart;
+      MihomoCore.statusAsync = originalStatus;
+      MihomoCore.stopAsync = originalStop;
+      MihomoCore.cancelStart = originalCancel;
+    }
   });
 
   console.log('Wave C1: ' + passed + ' regression tests passed');
