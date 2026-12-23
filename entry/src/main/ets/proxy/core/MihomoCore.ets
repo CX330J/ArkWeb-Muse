@@ -42,7 +42,7 @@ import {
 
 /** Aligned with napi_init.cpp STOP_OPERATION_WAIT_TIMEOUT_MS (10000 ms). */
 const CORE_STOP_TIMEOUT_MS: number = 10000;
-const CORE_STOP_WAIT_CAP_MS: number = 4000;
+const CORE_STOP_WAIT_CAP_MS: number = 1600;
 const CORE_STATUS_TIMEOUT_MS: number = 2000;
 const CORE_STATUS_TIMEOUT_ERROR: string = '内核无响应，请重启应用';
 const CORE_STOP_TIMEOUT_ERROR: string = '内核停止超时，已暂缓新的启动';

@@ -71,7 +71,7 @@ export const LEGACY_MAX_SLOTS_PER_HOST: number = 2;
 export const LIVE_POOL_MAX_CANDIDATES: number = 60;
 
 /** Short proof budget once a nearby reserve candidate has a fresh delay sample. */
-export const HANDOFF_RESERVE_FAIL_FAST_MS: number = 1500;
+export const HANDOFF_RESERVE_FAIL_FAST_MS: number = 1100;
 
 /** Per-probe timeout for user-triggered chained catalogue screening. */
 export const MANUAL_CHAINED_PROBE_TIMEOUT_MS: number = 5000;

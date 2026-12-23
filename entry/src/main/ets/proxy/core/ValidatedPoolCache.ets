@@ -8,7 +8,6 @@ export const VALIDATED_POOL_TTL_MS: number = 24 * 60 * 60 * 1000;
  * only: the manager re-probes every candidate before using it.
  */
 export const VALIDATED_POOL_CROSS_NETWORK_TTL_MS: number = 45 * 60 * 1000;
-const MIN_EXACT_NETWORK_CANDIDATES: number = 4;
 const MAX_SAMPLES: number = 256;
 /** In-memory latency-sample retention after a memory-pressure trim. */
 export const VALIDATED_POOL_MEMORY_SAMPLE_CAP: number = 64;
@@ -269,8 +268,8 @@ export class ValidatedPoolCache {
     return keys;
   }
 
-  /** Restore exact-network hints first. When those are sparse, append recent
-   * valid cross-network hints within the shorter warm-start TTL. */
+  /** Restore exact-network hints first, then append all recent valid
+   * cross-network hints within the shorter warm-start TTL. */
   restoreDetailed(nodes: Array<ProxyNode>, network: string, mode: string, topology: string,
     nowMs: number): ValidatedPoolRestoreResult {
     const identities: Map<string, ProxyNode> = new Map<string, ProxyNode>();
@@ -300,21 +299,19 @@ export class ValidatedPoolCache {
     }
     const crossDelays: Map<string, number> = new Map<string, number>();
     const crossTestedAt: Map<string, number> = new Map<string, number>();
-    if (exactDelays.size < MIN_EXACT_NETWORK_CANDIDATES) {
-      for (const sample of this.samples) {
-        if (sample.network === network || sample.mode !== mode || sample.topology !== topology) { continue; }
-        const age: number = nowMs - sample.testedAt;
-        if (age < 0 || age >= VALIDATED_POOL_CROSS_NETWORK_TTL_MS) { continue; }
-        const node: ProxyNode | undefined = identities.get(sample.identity);
-        if (node === undefined) { continue; }
-        const keys: Array<string> = this.restoredRouteKeys(sample, node, mode);
-        for (const key of keys) {
-          if (exactDelays.has(key)) { continue; }
-          const previousAt: number | undefined = crossTestedAt.get(key);
-          if (previousAt === undefined || sample.testedAt >= previousAt) {
-            crossTestedAt.set(key, sample.testedAt);
-            crossDelays.set(key, sample.delayMs);
-          }
+    for (const sample of this.samples) {
+      if (sample.network === network || sample.mode !== mode || sample.topology !== topology) { continue; }
+      const age: number = nowMs - sample.testedAt;
+      if (age < 0 || age >= VALIDATED_POOL_CROSS_NETWORK_TTL_MS) { continue; }
+      const node: ProxyNode | undefined = identities.get(sample.identity);
+      if (node === undefined) { continue; }
+      const keys: Array<string> = this.restoredRouteKeys(sample, node, mode);
+      for (const key of keys) {
+        if (exactDelays.has(key)) { continue; }
+        const previousAt: number | undefined = crossTestedAt.get(key);
+        if (previousAt === undefined || sample.testedAt >= previousAt) {
+          crossTestedAt.set(key, sample.testedAt);
+          crossDelays.set(key, sample.delayMs);
         }
       }
     }

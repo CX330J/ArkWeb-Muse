@@ -56,11 +56,11 @@ export type NetworkTransitionListener = (reason?: string) => void;
 
 /**
  * Debounce window for transitions that END online (incl. bearer switches).
- * Tightened 120 -> 80 ms: a Wi-Fi -> cellular handoff already pauses the
+ * Tightened 120 -> 50 ms: a Wi-Fi -> cellular handoff already pauses the
  * native ingress on the RAW event, so this window only delays publishing the
  * settled snapshot that starts the fast proxy boot.
  */
-const ONLINE_DEBOUNCE_MS: number = 80;
+const ONLINE_DEBOUNCE_MS: number = 50;
 
 /**
  * Grace window for transitions that END offline. Long enough to swallow the
@@ -73,14 +73,16 @@ const OFFLINE_DEBOUNCE_MS: number = 1200;
 const SSID_RETRY_MS: number = 600;
 
 /** Default upper bound for waiting on NET_CAPABILITY_VALIDATED (never infinite). */
-const VALIDATION_WAIT_TIMEOUT_MS: number = 2500;
+const VALIDATION_WAIT_TIMEOUT_MS: number = 1000;
+/** Caller overrides remain effective but cannot create an unbounded wait. */
+const VALIDATION_WAIT_MAX_OVERRIDE_MS: number = 10000;
 /** Brief stability window before accepting a freshly validated default network. */
-const VALIDATION_SETTLE_MS: number = 100;
+const VALIDATION_SETTLE_MS: number = 50;
 /** Poll cadence while a validation wait is active (events also wake it early). */
 const VALIDATION_POLL_MS: number = 50;
 
 /** Hard cap for bounded Wi-Fi identity confirmation (ms). */
-const WIFI_SETTLE_RECHECK_MS: number = 500;
+const WIFI_SETTLE_RECHECK_MS: number = 300;
 /** Elapsed offsets for re-polling a reused or unresolved Wi-Fi identity. */
 const WIFI_CONFIRM_STEPS_MS: Array<number> = [80, 160, 280, 400, 500];
 
@@ -368,7 +370,7 @@ export class NetworkWatcher {
   }
 
   /**
-   * Wait (bounded, default 2500 ms) until the current default network reports
+   * Wait (bounded, default 1000 ms) until the current default network reports
    * NET_CAPABILITY_VALIDATED and stays validated for a brief settle window.
    * Wakes early on netAvailable / netCapabilitiesChange /
    * netConnectionPropertiesChange events, returns false on timeout, abort or
@@ -377,7 +379,8 @@ export class NetworkWatcher {
   static waitForDefaultNetworkValidation(timeoutMs?: number,
     shouldAbort?: () => boolean): Promise<boolean> {
     const requested: number = timeoutMs === undefined || !Number.isFinite(timeoutMs)
-      ? VALIDATION_WAIT_TIMEOUT_MS : Math.max(0, Math.floor(timeoutMs));
+      ? VALIDATION_WAIT_TIMEOUT_MS
+      : Math.min(VALIDATION_WAIT_MAX_OVERRIDE_MS, Math.max(0, Math.floor(timeoutMs)));
     const registration: number = NetworkWatcher.registration;
     const deadline: number = Date.now() + requested;
     const prevalidated: boolean = NetworkWatcher.currentDefaultValidated();
