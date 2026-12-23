@@ -103,7 +103,7 @@ async function testAsync(name, body) {
   });
 
   test('cross-bearer handoff budget is rebalanced so fallback waves always get a real window', () => {
-    assert.match(managerSource, /const CROSS_BEARER_PRIMARY_PROOF_MS: number = 5500;/);
+    assert.match(managerSource, /const CROSS_BEARER_PRIMARY_PROOF_MS: number = 1800;/);
     assert.match(managerSource, /const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 5500;/);
     assert.match(managerSource, /export const STARTUP_TOTAL_BUDGET_MS: number = 22000;/);
     assert.match(managerSource, /const STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS: number = 7000;/);
@@ -123,7 +123,7 @@ async function testAsync(name, body) {
     assert.match(failBody, /this\.scheduleRecoverableHandoffAutoRetry\(this\.networkHandoffEpoch\);/);
     // enabled=false must be skipped when the failure is recoverable.
     assert.match(managerSource, /if \(!recoverableHandoff\) \{[\s\S]{0,120}await this\.settings\.saveEnabled\(false\);/);
-    assert.match(managerSource, /const HANDOFF_AUTO_RETRY_DELAYS_MS: Array<number> = \[2500, 6000\];/);
+    assert.match(managerSource, /const HANDOFF_AUTO_RETRY_DELAYS_MS: Array<number> = \[800, 2500\];/);
   });
 
   // --- Fix 4: no optimistic gate before a fresh proof, broaden status, fallback URL ---

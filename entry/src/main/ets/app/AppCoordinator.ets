@@ -2304,7 +2304,7 @@ export class AppCoordinator {
     // This display-only fallback never feeds route verification or the gate.
     const displayDelays: Map<string, number> = new Map<string, number>();
     measured.forEach((delay: number, name: string): void => {
-      if (delay > 0) { displayDelays.set(name, delay); }
+      displayDelays.set(name, delay);
     });
     if (this.proxySnapshot.networkTransitionPending && this.lastMeasuredDelays !== null) {
       for (let i = 0; i < loadedNodes.length; i++) {
