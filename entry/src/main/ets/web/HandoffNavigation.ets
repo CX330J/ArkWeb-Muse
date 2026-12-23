@@ -178,6 +178,26 @@ export class HandoffNavigation {
       this.epoch === epoch && this.matches(url);
   }
 
+  /**
+   * Re-base the retained document onto the newly reopened gate epoch without
+   * dispatching a navigation. A failed revision is never revived here; a
+   * stale epoch can never move backwards.
+   */
+  refreshForGateOpen(epoch: number, gateOpen: boolean): boolean {
+    if (!gateOpen || !isValidHandoffEpoch(epoch) || this.normalizedTarget.length === 0 ||
+      this.failed || epoch < this.epoch) {
+      return false;
+    }
+    this.pendingBegin = false;
+    this.epoch = epoch;
+    return true;
+  }
+
+  /** A controlled retained-page reload is allowed only for a proven GET. */
+  hasSafeReloadMethod(): boolean {
+    return this.method === 'GET';
+  }
+
   clear(): void {
     if (this.target.length > 0) { this.previous = this.documentUrl(this.target); }
     this.serial++;

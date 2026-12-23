@@ -1592,7 +1592,7 @@ const ICON_BOOST_JS_BODY: string =
   'var HMAX=' + NAV_GLYPH_HOLD_MAX_MS.toString() + ';' +
   'var HWIN=' + NAV_GLYPH_HOLD_ARM_WINDOW_MS.toString() + ';' +
   'var GMIN=' + NAV_GLYPH_MIN_ICON_PX.toString() + ';' +
-  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0,heavyPaused=false,pauseTimer=0;' +
+  'var armed=false,shots=null,ov=null,mo=null,ft=0,wt=0,rh=0,ovSlots=null,holdTimer=0,heavyPaused=false,pauseTimer=0,imeActive=false;' +
   // Iteration 50: proactive hydration bitmap hold state. HLOAD releases the
   // layer 4,500 ms after `load`; HCAP bounds it 10,000 ms from mount. The
   // hold owns `ov`/`ovSlots` only while `ovHydration` is true, so a later
@@ -1931,6 +1931,8 @@ const ICON_BOOST_JS_BODY: string =
   // of its saved center, so surviving slots are never double-drawn and a
   // PARTIAL dropout (e.g. 6 -> 2) mounts exactly the missing glyphs.
   'var mountMissing=function(liveIcons){try{' +
+  // IME guard: cloned nav glyphs must never float over the keyboard.
+  'if(imeActive){if(ov){hideOverlay();}return;}' +
   // Iteration 50 (R2/R3 live proof): while the proactive hydration layer is
   // mounted it IS the cover — a transient hydration teardown (n < 6, n = 0)
   // must not replace it, or the layer dies mid-window and the pill fade is
@@ -2066,7 +2068,7 @@ const ICON_BOOST_JS_BODY: string =
   '}' +
   '}catch(e){}};' +
   'var mountHydrationHold=function(){try{' +
-  'if(hydrationHoldActive||hydrationHoldDone||!armed||coldHoldDeadline<=Date.now()){return;}' +
+  'if(imeActive||hydrationHoldActive||hydrationHoldDone||!armed||coldHoldDeadline<=Date.now()){return;}' +
   // Iter 50 live proof (R1/R3): the pill fade can begin BEFORE the window
   // `load` event (hydration starts at document-end; `load` may lag on
   // subresources), so the hold arms at the FIRST snapshot and relies on the
@@ -2154,6 +2156,7 @@ const ICON_BOOST_JS_BODY: string =
   // dropout included) routes to mountMissing().
   'var pauseHeavy=function(){try{heavyPaused=true;if(pauseTimer){clearTimeout(pauseTimer);}pauseTimer=setTimeout(function(){try{pauseTimer=0;heavyPaused=false;if(nq.length){scheduleNavReset();}if(armed){checkHold(false);}}catch(e){}},220);}catch(e){}};' +
   'var checkHold=function(refresh){try{if(heavyPaused){return;}' +
+  'if(imeActive){if(ov){hideOverlay();}return;}' +
   'if(!armed){return;}' +
   'if(document.hidden){disarm();return;}' +
   'var ic=findIcons(),n=ic?ic.length:0;' +
@@ -2207,6 +2210,15 @@ const ICON_BOOST_JS_BODY: string =
   'document.querySelectorAll("svg").length:0;' +
   'checkHold(true);' +
   '}catch(e){}};' +
+  // IME guard: while the keyboard is up no snapshot overlay may mount or stay
+  // mounted; closing the keyboard resumes the normal bounded hold check.
+  'var applyImeState=function(value){try{' +
+  'imeActive=value===true;' +
+  'if(imeActive){if(hydrationHoldActive){endHydrationHold();}hideOverlay();}' +
+  'else{checkHold();}' +
+  '}catch(e){}};' +
+  'try{window.__museImeStateHook=applyImeState;}catch(e){}' +
+  'imeActive=window.__museImeActive===true;' +
   // ---- Iteration 49D: mutation hot-path scoping ----
   // A streaming chat inserts a DOM node per token. `findIcons()` performs
   // querySelectorAll + getBoundingClientRect + getComputedStyle on every
@@ -2755,22 +2767,68 @@ export const WEB_PERF_PROBE_JS: string = withDomLifetime(WEB_PERF_PROBE_JS_BODY,
  */
 export const WEB_NOTIFICATION_BRIDGE_JS: string = withDomLifetime(WEB_NOTIFICATION_BRIDGE_JS_BODY, 'notifications');
 
-/** Hide only Muse's fixed bottom navigation while a web editor owns the IME. */
+/**
+ * Document-start fatal chunk/network marker for Muse pages. A retained page
+ * whose gate was cut can log a fatal `ChunkLoadError` / dynamic-import failure;
+ * this read-only watcher records it as `window.__museHandoffFatal=1` so the
+ * host's epoch-gated probe can allow ONE controlled GET reload after the gate
+ * reopens. It never dispatches requests, reloads or reads storage.
+ */
+export const HANDOFF_PAGE_WATCH_JS: string = [
+  '(function(){try{',
+  'if(window.__museHandoffWatch)return;window.__museHandoffWatch=1;',
+  'if(!/(^|\\.)muse\\.ai$/.test(String(location.hostname||"").toLowerCase()))return;',
+  'window.__museHandoffFatal=0;',
+  'var fatal=function(){try{window.__museHandoffFatal=1;}catch(e){}};',
+  'var chunkMsg=function(text){try{var t=String(text||"").toLowerCase();return t.indexOf("chunkloaderror")>=0||t.indexOf("loading chunk")>=0||t.indexOf("failed to fetch dynamically imported module")>=0||t.indexOf("dynamically imported module")>=0||t.indexOf("importing a module script failed")>=0;}catch(e){return false;}};',
+  'var chunkUrl=function(url){try{var u=String(url||"").toLowerCase();return u.indexOf("/_next/static/")>=0||u.indexOf(".js")>=0;}catch(e){return false;}};',
+  'try{window.addEventListener("error",function(ev){try{var t=ev&&ev.target;if(t&&t!==window&&t!==document){var tag=String(t.tagName||"").toUpperCase();if((tag==="SCRIPT"||tag==="LINK")&&chunkUrl(t.src||t.href)){fatal();}return;}var err=ev&&ev.error;var name=err&&err.name?String(err.name):"";var msg=(ev&&ev.message?String(ev.message):"")+(err&&err.message?String(err.message):"");if(chunkMsg(name)||chunkMsg(msg)){fatal();}}catch(e){}},true);}catch(e){}',
+  'try{window.addEventListener("unhandledrejection",function(ev){try{var r=ev&&ev.reason;var name=r&&r.name?String(r.name):"";var msg=(r&&r.message?String(r.message):"")+String(r||"");if(chunkMsg(name)||chunkMsg(msg)){fatal();}}catch(e){}});}catch(e){}',
+  '}catch(e){}})();'
+].join('');
+
+/**
+ * Hide only Muse's fixed bottom navigation while a web editor owns the IME.
+ *
+ * The keyboard LIFTS a fixed bottom nav above the visual viewport, so the old
+ * `r.top > innerHeight * 0.55` check treated a lifted nav as "not bottom" and
+ * restored it on top of the keyboard. The nav is now LOCKED the moment an
+ * editable takes focus (or when native IME state arrives), hidden relative to
+ * `min(innerHeight, visualViewport.height)`, and never restored while IME is
+ * active just because its rect moved. Hydration replacements are re-bound by
+ * nav structure; composer ancestors/descendants are always excluded.
+ */
 export const IME_BOTTOM_NAV_GUARD_JS: string = [
   '(function(){try{if(window.__museImeNavGuard)return;window.__museImeNavGuard=1;',
-  'var SEL="nav,[role=tablist],footer";',
-  'var active=false,activeEditable=null,navs=[],queued=false;',
-  'var editable=function(el){try{return !!(el&&el.closest&&el.closest("input,textarea,select,[contenteditable=true],[role=textbox]"));}catch(e){return false;}};',
-  'var bottomNav=function(el){try{var vw=window.innerWidth||0,vh=window.innerHeight||0;if(!el||!el.matches||!el.matches(SEL)||vw<=0||vh<=0)return false;var r=el.getBoundingClientRect();if(!(r.top>vh*0.55&&r.width>vw*0.65))return false;return !(activeEditable&&el.contains&&el.contains(activeEditable));}catch(e){return false;}};',
-  'var hide=function(n){try{if(!n||n.__museImeNavHidden||!n.style)return;n.__museImeNavVisibility=n.style.getPropertyValue("visibility");n.__museImeNavPriority=n.style.getPropertyPriority("visibility");n.__museImeNavHidden=1;n.style.setProperty("visibility","hidden","important");}catch(e){}};',
-  'var show=function(n){try{if(!n||!n.__museImeNavHidden||!n.style)return;n.style.removeProperty("visibility");if(n.__museImeNavVisibility)n.style.setProperty("visibility",n.__museImeNavVisibility,n.__museImeNavPriority||"");n.__museImeNavHidden=0;}catch(e){}};',
-  'var sync=function(){try{var found=document.querySelectorAll(SEL),next=[];for(var i=0;i<found.length;i++){if(bottomNav(found[i])){next.push(found[i]);if(active)hide(found[i]);else show(found[i]);}}for(var j=0;j<navs.length;j++){if(next.indexOf(navs[j])<0)show(navs[j]);}navs=next;}catch(e){}};',
-  'var setActive=function(value){active=!!value;sync();};window.__museSetImeActive=setActive;',
-  'var onFocusIn=function(e){if(editable(e&&e.target)){activeEditable=e.target;setActive(true);}};',
-  'var onFocusOut=function(){setTimeout(function(){if(editable(document.activeElement)){activeEditable=document.activeElement;return;}activeEditable=null;setActive(false);},0);};',
+  'var SEL="nav,[role=tablist],footer,[role=navigation],[role=toolbar]";',
+  'var EDITABLE_SEL="input,textarea,select,[contenteditable=true],[role=textbox]";',
+  'var KEYBOARD_INSET_MIN=120;',
+  'var active=false,activeEditable=null,locked=[],hiddenList=[],queued=false;',
+  'var editable=function(el){try{return !!(el&&el.closest&&el.closest(EDITABLE_SEL));}catch(e){return false;}};',
+  'var viewport=function(){try{var vw=window.innerWidth||0,vh=window.innerHeight||0,vv=window.visualViewport;var vvh=vv&&typeof vv.height==="number"&&vv.height>0?vv.height:vh;return {vw:vw,vh:vh,vvh:vvh,inset:Math.max(0,vh-vvh),refH:Math.min(vh,vvh)};}catch(e){return {vw:0,vh:0,vvh:0,inset:0,refH:0};}};',
+  'var viewportRestored=function(){try{return viewport().inset<=KEYBOARD_INSET_MIN;}catch(e){return true;}};',
+  'var focusedEditable=function(){try{var a=document.activeElement;return editable(a)?a:null;}catch(e){return null;}};',
+  'var composer=function(el){try{var a=activeEditable||focusedEditable();if(!a)return false;if(el===a)return true;if(el.contains&&el.contains(a))return true;if(a.contains&&a.contains(el))return true;return false;}catch(e){return false;}};',
+  'var isDocked=function(el,m){try{var r=el&&el.getBoundingClientRect?el.getBoundingClientRect():null;if(!r||m.vw<=0||m.refH<=0)return false;return r.top>m.refH*0.55&&r.width>m.vw*0.65;}catch(e){return false;}};',
+  'var isFixedBar=function(el){try{var cs=window.getComputedStyle?window.getComputedStyle(el):null;var pos=cs&&cs.position?String(cs.position):"";if(pos==="fixed"||pos==="sticky")return true;var inline=String((el&&el.getAttribute&&el.getAttribute("style"))||"").toLowerCase();return inline.indexOf("position:fixed")>=0||inline.indexOf("position: fixed")>=0||inline.indexOf("position:sticky")>=0||inline.indexOf("position: sticky")>=0;}catch(e){return false;}};',
+  'var hasIconButtons=function(el){try{var b=el&&el.querySelectorAll?el.querySelectorAll("button,[role=button],a[href]"):[];if(b&&b.length>=2)return true;var s=el&&el.querySelectorAll?el.querySelectorAll("svg"):[];return !!(s&&s.length>=2);}catch(e){return false;}};',
+  'var hasDetachedLocked=function(){try{for(var i=0;i<locked.length;i++){if(locked[i]&&locked[i].isConnected===false)return true;}return false;}catch(e){return false;}};',
+  'var candidates=function(m){var out=[],i;try{var primary=document.querySelectorAll?document.querySelectorAll(SEL):[];for(i=0;i<primary.length;i++){var el=primary[i];if(!el||!el.matches||!el.matches(SEL))continue;if(isDocked(el,m)&&!composer(el))out.push(el);}if(!out.length&&(!locked.length||hasDetachedLocked())){var bars=document.querySelectorAll?document.querySelectorAll("div,header,section,ul,aside"):[];for(i=0;i<bars.length;i++){var b=bars[i];if(!b||b.nodeType!==1||out.indexOf(b)>=0)continue;if(!isFixedBar(b)||!hasIconButtons(b))continue;if(isDocked(b,m)&&!composer(b))out.push(b);}}}catch(e){}return out;};',
+  'var hide=function(n){try{if(!n||!n.style)return;if(hiddenList.indexOf(n)<0)hiddenList.push(n);if(n.__museImeNavHidden)return;n.__museImeNavVisibility=n.style.getPropertyValue("visibility");n.__museImeNavPriority=n.style.getPropertyPriority("visibility");n.__museImeNavHidden=1;n.style.setProperty("visibility","hidden","important");}catch(e){}};',
+  'var show=function(n){try{var idx=hiddenList.indexOf(n);if(idx>=0)hiddenList.splice(idx,1);if(!n||!n.__museImeNavHidden||!n.style)return;n.style.removeProperty("visibility");if(n.__museImeNavVisibility)n.style.setProperty("visibility",n.__museImeNavVisibility,n.__museImeNavPriority||"");n.__museImeNavHidden=0;}catch(e){}};',
+  'var restoreAll=function(){try{var list=hiddenList.slice();for(var i=0;i<list.length;i++){show(list[i]);}hiddenList=[];locked=[];}catch(e){}};',
+  'var sync=function(){try{var m=viewport();if(m.vw<=0||m.refH<=0)return;var found=candidates(m),i;if(!active)return;for(i=0;i<found.length;i++){var el=found[i];if(locked.indexOf(el)<0)locked.push(el);hide(el);}for(i=locked.length-1;i>=0;i--){var lk=locked[i];if(lk&&lk.isConnected===false){locked.splice(i,1);}else if(lk){hide(lk);}}}catch(e){}};',
+  'var notifyIme=function(value){try{window.__museImeActive=value;}catch(e){}try{var hook=window.__museImeStateHook;if(typeof hook==="function"){hook(value);}}catch(e){}};',
+  'var setActive=function(value){value=!!value;if(value){if(!active)active=true;sync();}else{active=false;activeEditable=null;restoreAll();}notifyIme(active);};window.__museSetImeActive=setActive;',
+  'var restoreCheck=function(){try{if(!active)return;if(focusedEditable())return;if(!viewportRestored())return;activeEditable=null;setActive(false);}catch(e){}};',
+  'var onViewportChange=function(){try{if(!active){restoreCheck();return;}if(!focusedEditable()&&viewportRestored()){activeEditable=null;setActive(false);return;}sync();}catch(e){}};',
+  'var onFocusIn=function(e){try{var target=e&&e.target;if(editable(target)){activeEditable=target;setActive(true);}else if(active&&!focusedEditable()&&viewportRestored()){activeEditable=null;setActive(false);}}catch(err){}};',
+  'var onFocusOut=function(){setTimeout(function(){try{if(editable(document.activeElement)){activeEditable=document.activeElement;if(active){sync();}else{setActive(true);}return;}if(!viewportRestored()){setTimeout(restoreCheck,120);return;}activeEditable=null;setActive(false);}catch(e){}},0);};',
   'document.addEventListener("focusin",onFocusIn,true);document.addEventListener("focusout",onFocusOut,true);',
-  'window.addEventListener("resize",function(){if(active)sync();},{passive:true});',
+  'window.addEventListener("resize",onViewportChange,{passive:true});',
+  'if(window.visualViewport&&window.visualViewport.addEventListener){window.visualViewport.addEventListener("resize",onViewportChange,{passive:true});}',
   'if(window.MutationObserver){var root=document.documentElement||document,mo=new MutationObserver(function(){if(root===document&&document.documentElement){mo.disconnect();root=document.documentElement;mo.observe(root,{childList:true,subtree:true});}if(active&&!queued){queued=true;setTimeout(function(){queued=false;sync();},0);}});mo.observe(root,{childList:true,subtree:true});}',
+  'try{window.__museImeActive=false;}catch(e){}',
   '}catch(e){}})();'
 ].join('');
 
@@ -2788,6 +2846,7 @@ export const IME_BOTTOM_NAV_GUARD_JS: string = [
 export function buildDefaultEnhancementScripts(): Array<ScriptItem> {
   const scripts: Array<ScriptItem> = [];
   scripts.push({ script: WEB_BACKGROUND_ACTIVITY_SCRIPT, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
+  scripts.push({ script: HANDOFF_PAGE_WATCH_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: THEME_REPORT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: HOVER_FIX_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });
   scripts.push({ script: SHEET_REPLACEMENT_JS, scriptRules: DEFAULT_SCRIPT_RULES.slice() });

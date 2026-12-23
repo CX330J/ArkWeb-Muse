@@ -38,7 +38,7 @@ std::mutex plan1ConnectMutex;
 std::string plan1LastConnectAddress;
 int ResolveCandidates(const char *host, const char *service, const addrinfo *hints, addrinfo **addresses);
 #ifndef MUSE_WEB_EGRESS_HANDOFF_WAIT_MS
-#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 12000
+#define MUSE_WEB_EGRESS_HANDOFF_WAIT_MS 15000
 #endif
 constexpr int HANDOFF_WAIT_MS = MUSE_WEB_EGRESS_HANDOFF_WAIT_MS;
 constexpr int HANDOFF_PROBE_MS = std::max(1, std::min(100, HANDOFF_WAIT_MS / 4));
@@ -819,6 +819,11 @@ void TestWaitDeadline()
         muse::testing::WaitReadableForTest(pair[0], 100), "expired deadline and readable descriptor");
     close(pair[0]);
     close(pair[1]);
+    Require(muse::testing::PollTimeoutClampForTest(-25, 1000) == 0 &&
+        muse::testing::PollTimeoutClampForTest(0, 1000) == 0 &&
+        muse::testing::PollTimeoutClampForTest(250, 1000) == 250 &&
+        muse::testing::PollTimeoutClampForTest(2500, 1000) == 1000,
+        "deadline-derived poll timeouts clamp to a non-negative bounded slice");
 }
 
 #ifdef MUSE_TEST_LISTENER_FAULTS
@@ -979,6 +984,40 @@ void TestNoPortHandoffDeadline(int gate, const std::string &authority)
     Require(muse::OpenWebEgressGate(0, 1) && AtClosed(waiting),
         "a new approved route opens without reviving expired waiting clients");
     close(waiting);
+}
+
+// A proxy handoff pause that outlives HANDOFF_WAIT_MS must expire through the
+// watchdog (fail-closed), keep the old CONNECT dead across the reopen and
+// admit only a fresh CONNECT on the replacement route. The drain loop must
+// never hand poll(2) a negative timeout while these tunnels tear down.
+void TestWatchdogExpiryReopen(int gate, FixtureServer &proxy, const std::string &authority)
+{
+    muse::testing::ResetNegativePollTimeoutsForTest();
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(proxy.port, 0), "watchdog expiry fixture opens verified proxy");
+    const int proxyBefore = proxy.accepted.load();
+    muse::BlockWebEgressGate(true);
+    const int waiting = Dial(gate);
+    const std::string handshake = "CONNECT " + authority + " HTTP/1.1\r\n\r\n";
+    Require(waiting >= 0 && Send(waiting, handshake), "watchdog expiry fixture queues a CONNECT during pause");
+    pollfd pending{waiting, POLLIN, 0};
+    const int quietMs = std::max(1, std::min(100, HANDOFF_WAIT_MS / 4));
+    Require(poll(&pending, 1, quietMs) == 0, "watchdog expiry fixture holds the CONNECT before deadline");
+    const int expiryMs = HANDOFF_WAIT_MS + std::max(500, HANDOFF_WAIT_MS / 10);
+    Require(poll(&pending, 1, expiryMs) > 0 && AtClosed(waiting),
+        "watchdog expiry closes the old CONNECT without dialing an origin");
+    Require(proxy.accepted.load() == proxyBefore, "expired handoff never reaches the proxy");
+    Require(muse::OpenWebEgressGate(proxy.port, 0), "reopen after watchdog expiry publishes a new route");
+    Require(AtClosed(waiting), "old CONNECT stays closed after post-watchdog reopen");
+    const int fresh = Tunnel(gate, authority);
+    Require(fresh >= 0 && proxy.accepted.load() == proxyBefore + 1,
+        "new CONNECT succeeds on the replacement route after watchdog expiry");
+    if (fresh >= 0) {
+        close(fresh);
+    }
+    close(waiting);
+    Require(muse::testing::NegativePollTimeoutsForTest() == 0,
+        "drain poll never receives a negative timeout across watchdog expiry and reopen");
 }
 
 #ifdef MUSE_TEST_LISTENER_FAULTS
@@ -1197,6 +1236,7 @@ int main()
     TestHalfClose(gate);
     TestDirectHeaders(gate);
     TestNoPortHandoffDeadline(gate, authority);
+    TestWatchdogExpiryReopen(gate, *proxy, authority);
     int constrained[2] = {-1, -1};
     Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
         "create constrained send-loop test sockets");

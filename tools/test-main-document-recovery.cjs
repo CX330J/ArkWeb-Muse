@@ -41,7 +41,8 @@ const members = [
   'isTransientWebError', 'onProxyGateChanged', 'executePendingNavCommand',
   'currentUrlSafe', 'canTouchController', 'performRenderReload',
   'onNativeForegroundChanged', 'onWebSurfaceVisibilityChanged', 'resumeInitialRetry',
-  'dismissContinuityRecovery', 'coldTransportAvailable', 'dispatchIconBoostAfterPaint'
+  'dismissContinuityRecovery', 'coldTransportAvailable', 'dispatchIconBoostAfterPaint',
+  'signalRetainedPageRecovery', 'probeRetainedPageRecovery', 'controlledReloadRetainedPage'
 ].map(method);
 const events = ['onErrorReceive', 'onHttpErrorReceive', 'onPageBegin', 'onPageEnd',
   'onPageVisible', 'onFirstContentfulPaint'].map(callback);
@@ -60,6 +61,7 @@ function fixture(verb = 'GET', url = HOME_URL) {
     ...nav, ...policy, ...config, HOME_URL, TAG: 'test', ICON_BOOST_JS: '',
     ERROR_PAGE_RAWFILE: errorPage, $rawfile: name => 'resource://rawfile/' + name,
     INITIAL_GET_RETRY_DELAY_MS: delay, StartupOverlayEvent: {}, WebNavCommand: { RELOAD: 'reload' },
+    WEB_BACKGROUND_TIMER_ACTIVITY: { markStreamingUnknown: noop },
     WebEgressGate: { isOpen: () => open, generation: () => epoch, isProtected: () => true, isWaitingForRoute: () => false },
     appLogger: { info: noop, warn: noop }, beginPostGatePrewarmEpoch: () => 1,
     initialStartupLoadState: () => ({ awaitingFirstContent: true }), isControllerCallable: (disposed, attached) => !disposed && attached,
@@ -88,7 +90,8 @@ function fixture(verb = 'GET', url = HOME_URL) {
     invalidateBlankless: noop, syncNotificationForeground: noop, frameBooster: { stop: noop },
     trackContinuityRoute: noop, syncWebActivity: noop, cancelContinuityCapture: noop,
     scheduleGatePresentationMark: noop, resumeDeferredRenderRecovery: noop,
-    retireContinuityRecoveryAfterPaint: noop, clearContinuitySnapshot: noop
+    retireContinuityRecoveryAfterPaint: noop, clearContinuitySnapshot: noop,
+    onWebImeHeightChanged: noop, onWebSheetChange: noop
   });
   ctx.prewarmMuseOrigins = noop;
   ctx.isMuseOrigin = value => { try { return new URL(value).hostname === 'muse.ai'; } catch { return false; } };
