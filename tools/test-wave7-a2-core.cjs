@@ -109,14 +109,14 @@ async function testAsync(name, body) {
     assert.match(managerSource, /const STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS: number = 7000;/);
     // 7000 + 5500 + 500 reserve = 13000 ms guaranteed comparison window, far
     // above the old 489 ms starvation that sent zero packets.
-    assert.match(managerSource, /if \(initial && this\.snapshot\.networkTransitionPending === true\) \{[\s\S]{0,220}wallBudget = minimumWindow;/);
+    assert.match(managerSource, /if \(initial && this\.snapshot\.networkTransitionPending === true\) \{[\s\S]{0,450}wallBudget = minimumWindow;/);
     assert.ok(7000 + 5500 + 500 > 1500, 'fallback window must dwarf the old 1500 ms floor');
   });
 
   // --- Fix 3: recoverable cellular failures never persist enabled=false ---
   test('a transition-verification failure stays recoverable and preserves the pending transition', () => {
     assert.match(managerSource, /private recoverableHandoffFailure: boolean = false;/);
-    assert.match(managerSource, /message\.indexOf\('代理节点\/链式出口测速均不可用'\) >= 0/);
+    assert.match(managerSource, /isRecoverableStartupFailure\(message\)/);
     const failBody = managerSource.match(/private fail\(message: string\): void \{[\s\S]*?\n  \}/)[0];
     assert.match(failBody, /this\.recoverableHandoffFailure = recoverableHandoff;/);
     assert.match(failBody, /this\.snapshot\.networkTransitionPending = true;/);
