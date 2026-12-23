@@ -25,6 +25,38 @@ function deferred() {
   return { promise, resolve };
 }
 async function flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
+function installClock() {
+  const previousNow = Date.now, previousSet = global.setTimeout, previousClear = global.clearTimeout;
+  const jobs = new Map();
+  let now = 1000000, sequence = 0;
+  Date.now = () => now;
+  global.setTimeout = (callback, delay) => {
+    const id = ++sequence;
+    jobs.set(id, { at: now + Math.max(0, delay), callback });
+    return id;
+  };
+  global.clearTimeout = id => jobs.delete(id);
+  return {
+    jobs, now: () => now,
+    async complete(task) {
+      let settled = false, value, failure;
+      task.then(result => { value = result; settled = true; }, error => { failure = error; settled = true; });
+      for (let step = 0; step < 2000 && !settled; step++) {
+        await flush();
+        if (settled) break;
+        const next = [...jobs].sort((left, right) => left[1].at - right[1].at)[0];
+        assert.ok(next, 'bounded task must have a timer');
+        jobs.delete(next[0]);
+        now = next[1].at;
+        next[1].callback();
+      }
+      assert.ok(settled, 'operation exceeded the bounded timer count');
+      if (failure) throw failure;
+      return value;
+    },
+    restore() { Date.now = previousNow; global.setTimeout = previousSet; global.clearTimeout = previousClear; }
+  };
+}
 let passed = 0;
 async function test(name, body) {
   NetworkWatcher.stop();
@@ -123,6 +155,52 @@ async function test(name, body) {
       manager.stickyHealth.liveRouteCost('A', 900));
     assert.equal(reads, 2);
     assert.equal(manager.measuredDelays.has('A'), false, 'history must remain a hint, not live proof');
+  });
+
+  await test('P1-1: exhausted primary chained wave leaves executable fallback probes and independent proof', async () => {
+    const manager = await managerFixture();
+    const clock = installClock();
+    try {
+      const { formatLandingChainName } = require(path.join(root, 'proxy/chain/ChainModel.ets'));
+      const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL } = core('ProxyConstants');
+      const names = Array.from({ length: 6 }, (_, index) => formatLandingChainName('fixture', 'JP-' + index));
+      manager.snapshot.activeNode = '';
+      manager.snapshot.verifiedExitReady = false;
+      manager.snapshot.networkTransitionPending = true;
+      manager.autoSwitchEnabled = true;
+      manager.bootVerificationDeadlineAt = clock.now() + 100;
+      manager.buildAutoSelectPlan = async () => ({ candidates: names, targetGroup: 'fixture-group' });
+      manager.routeCurrent = () => true;
+      manager.poolProbeContext = () => 'fixture-context';
+      manager.persistStickyState = manager.persistValidatedPool = manager.schedulePendingLifecycleDrain = () => {};
+      manager.fillAttributionAsync = async () => {};
+      manager.publish = () => {};
+      const calls = [];
+      manager.control = (endpoint, _method, _body, _silent, _timeout, pending) => {
+        const parsed = new URL('http://localhost' + endpoint);
+        const url = parsed.searchParams.get('url');
+        const budget = Number(parsed.searchParams.get('timeout'));
+        calls.push({ url, budget, at: clock.now() });
+        if (url === PRIMARY_PROBE_URL) {
+          return new Promise(resolve => {
+            pending.add(() => resolve({ ok: false, body: '', error: 'probe canceled' }));
+          });
+        }
+        assert.equal(url, FALLBACK_PROBE_URL);
+        assert.ok(budget >= 1500, 'real /delay request must pass the chained minimum budget');
+        return Promise.resolve({ ok: true, body: '{"delay":90}' });
+      };
+      let proofs = 0;
+      manager.selectVerifiedRoute = async (...args) => {
+        proofs++;
+        assert.ok(args[6].remainingMs() > 0, 'fallback must retain the independent route proof budget');
+        return 80;
+      };
+      assert.equal(await clock.complete(manager.runAutoSelectInternal(true, manager.lifecycleGeneration)), true);
+      assert.ok(calls.some(call => call.url === PRIMARY_PROBE_URL));
+      assert.ok(calls.some(call => call.url === FALLBACK_PROBE_URL), 'fallback must send network probes');
+      assert.equal(proofs, 1);
+    } finally { clock.restore(); }
   });
 
   console.log('Wave C1: ' + passed + ' regression tests passed');

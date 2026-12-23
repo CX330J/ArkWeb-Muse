@@ -757,6 +757,7 @@ const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const MANUAL_CHAINED_TOTAL_BUDGET_MS: number = 25000;
 const AUTO_SELECT_FALLBACK_RESERVE_MS: number = 1500;
 const STARTUP_FALLBACK_RESERVE_MS: number = 500;
+const CHAINED_FALLBACK_URL_RESERVE_MS: number = 2500;
 const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 5500;
 const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
 const MANUAL_CHAINED_ROUTE_PROOF_RESERVE_MS: number = 8500;
@@ -9330,8 +9331,10 @@ export class ProxyManagerImpl implements IProxyManager {
     // not starve Wave 1/2 into zero real network probes. Extend only the
     // comparison/proof budget for this pending-transition boot.
     if (initial && this.snapshot.networkTransitionPending === true) {
+      const fallbackUrlReserve: number = this.mode === ProxyMode.CHAINED
+        ? CHAINED_FALLBACK_URL_RESERVE_MS : STARTUP_FALLBACK_RESERVE_MS;
       const minimumWindow: number = STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS +
-        STARTUP_ROUTE_PROOF_RESERVE_MS + STARTUP_FALLBACK_RESERVE_MS;
+        STARTUP_ROUTE_PROOF_RESERVE_MS + fallbackUrlReserve;
       if (wallBudget < minimumWindow) { wallBudget = minimumWindow; }
     }
     const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(operationStartedAt, wallBudget, wallBudget);
@@ -9494,7 +9497,7 @@ export class ProxyManagerImpl implements IProxyManager {
           for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
             if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
             const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
-            const reserve: number = url === PRIMARY_PROBE_URL ? STARTUP_FALLBACK_RESERVE_MS : 0;
+            const reserve: number = url === PRIMARY_PROBE_URL ? CHAINED_FALLBACK_URL_RESERVE_MS : 0;
             const result: ScreenedFastProbeResult = await this.probeScreenedChainedWaves(targets, url,
               end, reserve, probeTimeoutMs, comparisonGrace, workers, firstWaveSize, current);
             if (!current()) { return false; }
@@ -9540,8 +9543,8 @@ export class ProxyManagerImpl implements IProxyManager {
             const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
               ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
             const remainingWall: number = end - Date.now();
-            const fallbackReserve: number = initial || chained
-              ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS;
+            const fallbackReserve: number = chained ? CHAINED_FALLBACK_URL_RESERVE_MS :
+              (initial ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS);
             const phaseBudget: number = url === PRIMARY_PROBE_URL
               ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
             if (phaseBudget <= 0) { continue; }
