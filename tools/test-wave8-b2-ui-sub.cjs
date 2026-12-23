@@ -129,3 +129,66 @@ function testBackgroundDuration() {
 }
 
 testBackgroundDuration();
+
+async function testAutoRefreshPool() {
+  const now = 48 * 3600000;
+  const { SubscriptionUpdater } = declarations('proxy/subscription/SubscriptionUpdater.ets', [
+    'DEFAULT_INTERVAL_HOURS', 'SUBSCRIPTION_CHECK_IDLE_TTL_MS', 'CHECK_THROTTLE_MS',
+    'CHECK_RETRY_BACKOFF_MS', 'LAST_CHECKED_AT_KEY', 'subscriptionDue', 'SubscriptionUpdater'
+  ], { Date: { now: () => now }, appLogger: { warn() {} }, redactUrlSecrets: text => text });
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', [
+    'reloadKernelAfterSubscriptionUpdate', 'maybeAutoUpdateSubscriptions'
+  ], {
+    SubscriptionUpdater, ProxyRuntimeState: { RUNNING: 'running' },
+    PROXY_LANE_POOL: 'pool', ProxyBusyPolicy: { QUEUE_RETRY: 'queue' },
+    ProxyTransitionPriority: { BACKGROUND: 'background' }, proxyTransitionDone: () => ({}),
+    CoreServices: { prefs: { getNumber: () => 0, async putNumber() {} }, logger: { warn() {} } }, TAG: 'test'
+  });
+  async function round(result, state = 'running', changed = true, disposeDuringFetch = false) {
+    SubscriptionUpdater.lastCheckAt = 0;
+    let digest = 'old';
+    let reloads = 0;
+    let publishes = 0;
+    const toasts = [];
+    const subject = new Subject();
+    Object.assign(subject, {
+      disposed: false, initialized: true, proxySnapshot: { state, verifiedExitReady: true },
+      subs: {
+        async init() {}, list: () => [{ id: 'sub', name: 'Fixture', updatedAt: 1, updateIntervalHours: 1 }],
+        hasRefreshableSource: () => true, getActiveId: () => 'sub',
+        async refreshSubscription() {
+          if (result.ok && result.fromCache !== true && changed) digest = 'new';
+          if (disposeDuringFetch) subject.disposed = true;
+          return result;
+        }
+      },
+      proxyManager: {
+        getLoadedConfigDigest: () => digest,
+        async notifyPoolChanged() { reloads++; return true; }
+      },
+      lifecycleQueue: { async enqueue(lane, label, callback) { await callback(1); } },
+      isKernelBusy: () => false, refreshProxyData() {}, publish() { publishes++; },
+      toast: text => toasts.push(text)
+    });
+    subject.maybeAutoUpdateSubscriptions();
+    await SubscriptionUpdater.inFlight;
+    await Promise.resolve();
+    return { reloads, publishes, toasts };
+  }
+  const pending = await round({ ok: true });
+  assert.equal(pending.reloads, 0, 'verified tunnel is preserved');
+  assert.equal(pending.publishes, 1, 'fresh local pool is published');
+  assert.match(pending.toasts[0], /重新开启代理后生效/, 'pending apply is visible');
+  for (const result of [{ ok: true, fromCache: true, error: 'cache' }, { ok: false, error: 'fetch' }]) {
+    assert.deepEqual(await round(result), { reloads: 0, publishes: 0, toasts: [] });
+  }
+  const same = await round({ ok: true }, 'running', false);
+  assert.equal(same.reloads, 0);
+  assert.equal(same.toasts.length, 0, 'identical pools do not claim pending changes');
+  assert.equal((await round({ ok: true }, 'idle')).reloads, 1, 'other runtimes use queued pool sync');
+  assert.deepEqual(await round({ ok: true }, 'running', true, true),
+    { reloads: 0, publishes: 0, toasts: [] }, 'disposed coordinator cannot publish stale updates');
+  console.log('PASS B2 fresh/cache/unchanged auto-refresh, queued sync and pending-apply notification');
+}
+
+testAutoRefreshPool().catch(error => { console.error(error); process.exitCode = 1; });

@@ -8078,11 +8078,13 @@ export class AppCoordinator {
 
   /** Kernel reload hook for SubscriptionUpdater after an active-provider refresh. */
   private async reloadKernelAfterSubscriptionUpdate(): Promise<boolean> {
+    if (this.disposed) { return false; }
     // Automatic refreshes may replace the local node cache, but must not
-    // interrupt a verified tunnel. Explicit user actions still use the
-    // regular pool-change path and retain its restart behavior.
+    // interrupt a verified tunnel. Tell the user the new pool is pending;
+    // the next explicit proxy restart builds from the refreshed local data.
     if (this.proxySnapshot.state === ProxyRuntimeState.RUNNING &&
       this.proxySnapshot.verifiedExitReady === true) {
+      this.toast('订阅节点已更新，重新开启代理后生效');
       return true;
     }
     let restarted: boolean = false;
@@ -8102,8 +8104,8 @@ export class AppCoordinator {
   /**
    * Throttled (8 h) foreground subscription auto-update. The updater skips
    * while the kernel is busy and, because every airport feeds the merged pool,
-   * reloads the kernel after any successful provider refresh; a quiet
-   * foreground return costs zero network and zero kernel restarts.
+   * applies changed pools or reports pending apply for a verified tunnel;
+   * a quiet foreground return costs zero network and zero kernel restarts.
    */
   private maybeAutoUpdateSubscriptions(): void {
     const subs: Subscriptions | null = this.subs;
@@ -8118,7 +8120,7 @@ export class AppCoordinator {
         onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
       }, CoreServices.prefs)
       .then((outcome: UpdateOutcome | null): void => {
-        if (outcome === null || !outcome.updated) {
+        if (this.disposed || outcome === null || !outcome.updated) {
           return;
         }
         // Provider node caches changed: refresh the visible list even when the
