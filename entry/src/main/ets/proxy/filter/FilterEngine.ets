@@ -530,11 +530,11 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
       continue;
     }
     if (node.name.trim().length === 0 || isReservedBuiltinNodeName(node.name) ||
-      !isSafeProxyType(node.type) || !Number.isInteger(node.port) || isInfoOrJunkNode(node)) {
+      !Number.isInteger(node.port) || isInfoOrJunkNode(node)) {
       rejected.push({ node: node, reason: REASON_INVALID_PROXY });
       continue;
     }
-    if (!isProtocolAllowed(node.type, config.allowedProtocols)) {
+    if (!isSafeProxyType(node.type) || !isProtocolAllowed(node.type, config.allowedProtocols)) {
       rejected.push({ node: node, reason: REASON_PROTOCOL });
       continue;
     }

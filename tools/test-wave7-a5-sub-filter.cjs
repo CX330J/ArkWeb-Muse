@@ -110,7 +110,7 @@ const { SubscriptionLoader, parseSubscriptionTextFallback, cancelActiveSubscript
 const { Subscriptions } = load('subscription/Subscriptions');
 const { SubscriptionUpdater, SUBSCRIPTION_CHECK_IDLE_TTL_MS } = load('subscription/SubscriptionUpdater');
 const { defaultFilterConfig, applyStaticFilters, applyStaticFiltersNeverEmpty,
-  REASON_DUPLICATE, REASON_INVALID_PROXY, REASON_METADATA } = load('filter/FilterEngine');
+  REASON_DUPLICATE, REASON_INVALID_PROXY, REASON_METADATA, REASON_PROTOCOL } = load('filter/FilterEngine');
 const validYaml = [
   'proxies:', '  - name: US Fixture', '    type: ss', '    server: edge.example.net',
   '    port: 443', '    cipher: aes-128-gcm', '    password: offline-fixture-value', ''
@@ -500,7 +500,8 @@ test('filter fallback cannot resurrect invalid endpoints, unsupported protocols 
     makeNode('US Invalid', 'unsupported'), makeNode('US Direct', 'direct')];
   const empty = applyStaticFiltersNeverEmpty(junk, config);
   assert.equal(empty.kept.length, 0);
-  assert.ok(empty.rejected.every(item => item.reason === REASON_INVALID_PROXY));
+  assert.ok(empty.rejected.every(item =>
+    item.reason === REASON_INVALID_PROXY || item.reason === REASON_PROTOCOL));
   const rescued = applyStaticFiltersNeverEmpty([...junk, makeNode('US Valid', 'tuic')], config);
   assert.equal(rescued.kept.length, 1);
   assert.equal(rescued.kept[0].name, 'US Valid');
