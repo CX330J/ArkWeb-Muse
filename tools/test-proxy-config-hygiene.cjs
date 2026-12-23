@@ -525,7 +525,7 @@ async function test(name, body) {
       undefined, undefined, undefined, undefined, Number.NaN, 0);
     const limitedReport = await limited.run(many, []);
     assert.equal(limitedReport.evaluated.length, 10);
-    assert.equal(DEFAULT_CONCURRENCY, 2);
+    assert.equal(DEFAULT_CONCURRENCY, 4);
   });
 
   await test('screening pipeline bounds probe concurrency', async () => {

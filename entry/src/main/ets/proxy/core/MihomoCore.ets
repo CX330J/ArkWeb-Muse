@@ -343,7 +343,7 @@ export class MihomoCore {
     // Hold replacement starts until this exact native teardown settles. The
     // barrier resolves itself on success/failure, so a later start recovers.
     MihomoCore.stopBarrier = operation.then((): void => {}, (): void => {});
-    const stopped: CoreOpResult | null = await MihomoCore.withTimeout(operation, CORE_STOP_TIMEOUT_MS);
+    const stopped: CoreOpResult | null = await MihomoCore.withTimeout<CoreOpResult>(operation, CORE_STOP_TIMEOUT_MS);
     if (stopped === null) {
       return { ok: false, error: CORE_STOP_TIMEOUT_ERROR };
     }
@@ -377,7 +377,7 @@ export class MihomoCore {
   private static async awaitStopForRetry(): Promise<CoreOpResult> {
     const operation: Promise<CoreOpResult> = MihomoCore.invokeStopAsync();
     MihomoCore.stopBarrier = operation.then((): void => {}, (): void => {});
-    const stopped: CoreOpResult | null = await MihomoCore.withTimeout(operation, 2000);
+    const stopped: CoreOpResult | null = await MihomoCore.withTimeout<CoreOpResult>(operation, 2000);
     if (stopped === null) {
       return { ok: false, error: CORE_STOP_TIMEOUT_ERROR };
     }
@@ -525,12 +525,12 @@ export class MihomoCore {
     try {
       const hooks: MihomoCoreTestHooks | null = MihomoCore.testHooks;
       if (hooks !== null && hooks.statusAsync !== undefined) {
-        const status: CoreStatusResult | null = await MihomoCore.withTimeout(
+        const status: CoreStatusResult | null = await MihomoCore.withTimeout<CoreStatusResult>(
           hooks.statusAsync(), CORE_STATUS_TIMEOUT_MS);
         return status === null ? { ok: false, error: CORE_STATUS_TIMEOUT_ERROR } : status;
       }
       if (typeof mihomoNative?.coreStatusAsync === 'function') {
-        const status: CoreStatusResult | null = await MihomoCore.withTimeout(
+        const status: CoreStatusResult | null = await MihomoCore.withTimeout<CoreStatusResult>(
           mihomoNative.coreStatusAsync(), CORE_STATUS_TIMEOUT_MS);
         return status === null ? { ok: false, error: CORE_STATUS_TIMEOUT_ERROR } : status;
       }
