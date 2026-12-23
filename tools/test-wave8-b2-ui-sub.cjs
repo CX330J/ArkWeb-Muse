@@ -32,6 +32,21 @@ function declarations(file, names, globals = {}) {
     + names.join(', ') + ' };') + '\nselected;', { exports: {}, ...globals });
 }
 
+function methods(file, owner, names, globals = {}) {
+  const source = read(file).replace(/\bstruct\b/g, 'class');
+  const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+  const declaration = tree.statements.find(node => ts.isClassDeclaration(node)
+    && node.name.text === owner);
+  assert.ok(declaration, owner + ' exists');
+  const parts = names.map(name => {
+    const member = declaration.members.find(node => node.name?.getText(tree) === name);
+    assert.ok(member, owner + '.' + name + ' exists');
+    return member.getText(tree);
+  });
+  return vm.runInNewContext(transpile('class Subject {\n' + parts.join('\n')
+    + '\n}') + '\nSubject;', globals);
+}
+
 function testJunkBoundaries() {
   const config = declarations('proxy/config/ConfigBuilder.ets', [
     'INFO_JUNK_KEYWORDS', 'INFO_JUNK_URL_MARKERS', 'INFO_JUNK_GROUP_RE',
@@ -61,3 +76,56 @@ function testJunkBoundaries() {
 }
 
 testJunkBoundaries();
+
+function testBackgroundDuration() {
+  const storage = new Map();
+  let heals = 0;
+  let hardFreezes = 0;
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator',
+    ['onAbilityForeground', 'onPageShow'], {
+      AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) },
+      Date: { now: () => 20000 },
+      BACKGROUND_SOCKET_RECOVERY_MS: 2000, BACKGROUND_SOCKET_HARD_FREEZE_MS: 12000,
+      ProxyRuntimeState: { IDLE: 'idle', RUNNING: 'running' },
+      CoreServices: { logger: { info() { hardFreezes++; } } }, TAG: 'test'
+    });
+  const subject = new Subject();
+  Object.assign(subject, {
+    disposed: false, initialized: true, foregroundLifecycleStarted: false,
+    pageVisible: true, pageHiddenAtMs: 0, backgroundHiddenAtMs: 0,
+    lastNetworkResumeAt: 19900, pendingCloudDeliveryId: '', cloudPushWarmupDone: false,
+    proxySnapshot: { state: 'running' }, automationConfig: { enabled: false },
+    proxyManager: { reconcileNetwork() {}, setAppForeground() {} },
+    healKernelOnForeground() { heals++; }
+  });
+  for (const name of ['cancelBackgroundTail', 'resumeBfCacheRelax', 'scheduleCloudPushWarmup',
+    'refreshProxyData', 'refreshGateView', 'rearmDeferredSilentUpdateCheck', 'syncTrafficRefresh',
+    'releaseKeeperIfIdle', 'markVisibleConversationRead', 'publish', 'maybeAutoUpdateSubscriptions']) {
+    subject[name] = () => {};
+  }
+  function run(stored, explicit, hidden = 0, ability = false) {
+    heals = 0;
+    hardFreezes = 0;
+    Object.assign(subject, { foregroundLifecycleStarted: false, pageVisible: true,
+      pageHiddenAtMs: hidden, backgroundHiddenAtMs: 0, lastNetworkResumeAt: 19900 });
+    storage.set('muse_background_duration_ms', stored);
+    subject[ability ? 'onAbilityForeground' : 'onPageShow'](explicit);
+    assert.equal(storage.get('muse_background_duration_ms'), 0, 'duration consumed once');
+    return [heals, hardFreezes];
+  }
+  assert.deepEqual(run(1999), [0, 0]);
+  assert.deepEqual(run(2000), [1, 0]);
+  assert.deepEqual(run(12000), [1, 1]);
+  assert.deepEqual(run(0), [0, 0], 'previous long stay is not replayed');
+  assert.deepEqual(run(12000, 500), [0, 0], 'explicit argument takes precedence');
+  assert.deepEqual(run(12000, 0), [0, 0], 'explicit zero is not a storage fallback');
+  assert.deepEqual(run(500, undefined, 8000), [1, 1], 'page timestamp takes precedence');
+  assert.deepEqual(run(12000, undefined, 0, true), [1, 1], 'Ability without timestamps reaches fallback');
+  assert.deepEqual(run(0, 12000, 0, true), [1, 1], 'Ability forwards explicit duration');
+  for (const invalid of [undefined, NaN, -1, Infinity]) assert.deepEqual(run(invalid), [0, 0]);
+  assert.match(read('entryability/EntryAbility.ets'), /coordinator\.onAbilityForeground\(backgroundDurationMs\)/,
+    'EntryAbility passes the measured duration');
+  console.log('PASS B2 Ability/page/storage duration precedence, thresholds and one-shot consumption');
+}
+
+testBackgroundDuration();

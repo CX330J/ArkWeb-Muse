@@ -6940,15 +6940,15 @@ export class AppCoordinator {
   }
 
   /** UIAbility is the sole lifecycle owner; page callbacks only update UI. */
-  onAbilityForeground(): void {
+  onAbilityForeground(backgroundDurationMs?: number): void {
     if (this.disposed || (this.foregroundLifecycleStarted && this.pageVisible)) {
       return;
     }
     const nowMs: number = Date.now();
-    let backgroundedMs: number = 0;
-    if (this.backgroundHiddenAtMs > 0) {
+    let backgroundedMs: number | undefined = backgroundDurationMs;
+    if (backgroundedMs === undefined && this.backgroundHiddenAtMs > 0) {
       backgroundedMs = nowMs - this.backgroundHiddenAtMs;
-    } else if (this.pageHiddenAtMs > 0) {
+    } else if (backgroundedMs === undefined && this.pageHiddenAtMs > 0) {
       backgroundedMs = nowMs - this.pageHiddenAtMs;
     }
     this.onPageShow(backgroundedMs);
@@ -8161,7 +8161,15 @@ export class AppCoordinator {
     let backgroundedMs: number = backgroundDurationMs !== undefined ? backgroundDurationMs : 0;
     if (backgroundedMs <= 0 && this.pageHiddenAtMs > 0) {
       backgroundedMs = nowMs - this.pageHiddenAtMs;
+    } else if (backgroundDurationMs === undefined && this.pageHiddenAtMs === 0) {
+      // EntryAbility.BACKGROUND_DURATION_MS_KEY; no import back into the Ability.
+      const storedDurationMs: number | undefined = AppStorage.get<number>('muse_background_duration_ms');
+      if (storedDurationMs !== undefined && Number.isFinite(storedDurationMs) && storedDurationMs > 0) {
+        backgroundedMs = storedDurationMs;
+      }
     }
+    // Retire the one-shot value even when an explicit duration took precedence.
+    AppStorage.setOrCreate('muse_background_duration_ms', 0);
     this.pageHiddenAtMs = 0;
     this.backgroundHiddenAtMs = 0;
     // HarmonyOS freezes long-lived sockets after a few seconds in background.

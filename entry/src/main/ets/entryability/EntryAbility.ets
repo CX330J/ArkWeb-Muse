@@ -511,7 +511,7 @@ export default class EntryAbility extends UIAbility {
       this.reconcileImeHeight(this.mainWindow, false);
     }
     const coordinator: AppCoordinator = AppCoordinator.acquireShared();
-    coordinator.onAbilityForeground();
+    coordinator.onAbilityForeground(backgroundDurationMs);
     WEB_BACKGROUND_TIMER_ACTIVITY.reportPicker(isFilePickerActive(), true);
     WEB_BACKGROUND_TIMER_ACTIVITY.reportDownloadPicker(false, true);
     WEB_BACKGROUND_TIMER_ACTIVITY.reportBackgroundWork(false, true);
