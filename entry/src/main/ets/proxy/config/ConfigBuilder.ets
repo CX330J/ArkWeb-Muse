@@ -124,17 +124,22 @@ const MUSE_DOMAIN: string = 'muse.ai';
  * Matching is case-insensitive (ASCII); Chinese keywords are unaffected.
  */
 const INFO_JUNK_KEYWORDS: Array<string> = [
-  '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网', '群', '频道',
+  '剩余流量', '套餐到期', '距离下次重置', '官网', '永久官网',
+  '通知群', '交流群', '官方群', '用户群', '讨论群', '加入群',
   '失联', '公告', '提示', '说明', '客服', '续费', '流量', '到期', '过期',
   '套餐', '重置', '客户端', '若无',
   // ExampleAirport2-style dummy announcement nodes (`-若无法使用请更新节点-`,
   // `若无法使用请更新客户端`). They carry no server and only exist to nag.
   '若无法使用', '请更新', '更新节点', '更新客户端',
-  'expire', 'traffic', 'reset', 'website', 'channel', 'notice'
+  'expire', 'traffic', 'reset', 'website', 'notice'
 ];
 
 /** URL markers that only ever appear on placeholder / info entries. */
-const INFO_JUNK_URL_MARKERS: Array<string> = ['tg://', 'http://', 'https://'];
+const INFO_JUNK_URL_MARKERS: Array<string> = ['tg://', 'http://', 'https://', 't.me/', 'telegram.me/'];
+
+// Dots and hyphens are not banner boundaries: channel.example.com is a host.
+const INFO_JUNK_GROUP_RE: RegExp = /(^|[\s|:：()\[\]【】·])(?:channel|群|集群|频道)(?=$|[\s|:：()\[\]【】·])/i;
+const INFO_JUNK_TELEGRAM_RE: RegExp = /(^|[\s|:：()\[\]【】·])(?:tg|telegram|电报)\s*(?:群|频道|channel)(?=$|[\s|:：()\[\]【】·])/i;
 
 /** Non-routable loopback / placeholder servers (exact match). */
 const PLACEHOLDER_SERVERS: Array<string> = ['127.0.0.1', 'localhost', '0.0.0.0', '::1', 'example.com'];
@@ -198,7 +203,7 @@ export function isInfoOrJunkText(text: string): boolean {
       return true;
     }
   }
-  return false;
+  return INFO_JUNK_GROUP_RE.test(lower) || INFO_JUNK_TELEGRAM_RE.test(lower);
 }
 
 /**
