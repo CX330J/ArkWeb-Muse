@@ -12,6 +12,8 @@ harness.paths = Module._nodeModulePaths(__dirname);
 harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
   '\nmodule.exports = { ProxyManagerImpl, ProxyRuntimeState, ProxyMode, environment, log };', file);
 const { ProxyManagerImpl, ProxyRuntimeState: State, ProxyMode: Mode, environment: env, log } = harness.exports;
+const { NetworkWatcher } = require(path.join(path.resolve(__dirname, '../entry/src/main/ets'), 'proxy/core/NetworkWatcher.ets'));
+NetworkWatcher.waitForDefaultNetworkValidation = async () => true;
 let now = 1000, timer = 0, done = false;
 const jobs = new Map();
 Date.now = () => now;

@@ -12,6 +12,8 @@ harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
   '\nmodule.exports = { root, ProxyManagerImpl, ProxyRuntimeState, ProxyMode, environment, log, timers };', file);
 const { root, ProxyManagerImpl: Manager, ProxyRuntimeState: State, ProxyMode: Mode,
   environment: env, log, timers } = harness.exports;
+const { NetworkWatcher } = require(path.join(root, 'proxy/core/NetworkWatcher.ets'));
+NetworkWatcher.waitForDefaultNetworkValidation = async () => true;
 const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
 MihomoCore.statusAsync = async () => ({ ok: true, running: 0 });
 MihomoCore.stopAsync = async () => ({ ok: true });

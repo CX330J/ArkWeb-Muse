@@ -156,6 +156,8 @@ export class ScreeningPipeline {
   private concurrency: number;
   /** URL used for the single transient-failure retry (defaults to PROBE_URL). */
   private fallbackProbeUrl: string;
+  /** Last URL that produced a live sample for each node in this run. */
+  private probeSuccessUrls: Map<string, string> = new Map<string, string>();
 
   constructor(config: NodeFilterConfig, probeDelay: ProbeDelayFn, token?: CancellationToken,
     probeMuse?: ProbeMuseFn, fetchPurity?: FetchPurityFn, onProgress?: ProgressFn,
@@ -181,7 +183,11 @@ export class ScreeningPipeline {
   private async sampleDelay(nodeName: string, url: string, timeoutMs: number = PROBE_TIMEOUT_MS): Promise<number> {
     try {
       const delay: number = await this.probeDelay(nodeName, url, timeoutMs);
-      return Number.isFinite(delay) ? delay : -1;
+      const normalized: number = Number.isFinite(delay) ? delay : -1;
+      if (normalized >= 0) {
+        this.probeSuccessUrls.set(nodeName, url);
+      }
+      return normalized;
     } catch (err) {
       return -1;
     }
@@ -211,14 +217,19 @@ export class ScreeningPipeline {
    * chains. `-2` means offline and is never retried. Any other result is a
    * real delay in ms.
    */
-  private async probeWithFallback(nodeName: string): Promise<number> {
-    const primary: number = await this.sampleDelay(nodeName, PROBE_URL);
+  private async probeWithFallback(nodeName: string, preferredUrl?: string): Promise<number> {
+    const firstUrl: string = preferredUrl !== undefined && preferredUrl.length > 0
+      ? preferredUrl : PROBE_URL;
+    const primary: number = await this.sampleDelay(nodeName, firstUrl);
     if (primary !== -1 || this.isCancelled()) {
       return primary;
     }
     // One bounded rescue sample: capped at 3500ms so a dead node cannot double
     // the scan latency, while -2 (offline) already returned above.
-    return this.sampleDelay(nodeName, this.fallbackProbeUrl, FALLBACK_PROBE_TIMEOUT_MS);
+    if (firstUrl !== this.fallbackProbeUrl) {
+      return this.sampleDelay(nodeName, this.fallbackProbeUrl, FALLBACK_PROBE_TIMEOUT_MS);
+    }
+    return this.sampleDelay(nodeName, PROBE_URL, FALLBACK_PROBE_TIMEOUT_MS);
   }
 
   isCancelled(): boolean {
@@ -242,6 +253,7 @@ export class ScreeningPipeline {
   async run(nodes: Array<ProxyNode>, previousVetted: Array<ProxyNode>): Promise<ScreeningReport> {
     // Phase: SCREEN (static) — cheap and pure, runs before NETWORK so the
     // probe budget only covers admissible nodes.
+    this.probeSuccessUrls.clear();
     this.emit(ScreeningPhase.SCREEN, 0, nodes.length, 0, '静态筛选');
     if (this.isCancelled()) {
       return this.cancelledReport();
@@ -313,7 +325,7 @@ export class ScreeningPipeline {
         // 3-sample verification (source: candidate verification 3 probes).
         for (let sample = 0; sample < 3; sample++) {
           if (this.isCancelled()) { return this.cancelledReport(); }
-          const d = await this.sampleDelay(node.name, PROBE_URL);
+          const d = await this.probeWithFallback(node.name, this.probeSuccessUrls.get(node.name));
           if (d >= 0) {
             oks++;
             totalMs += d;
