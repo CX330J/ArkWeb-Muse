@@ -72,6 +72,13 @@ const OFFLINE_DEBOUNCE_MS: number = 1200;
 /** Delay before retrying an unreadable Wi-Fi SSID (once per transition). */
 const SSID_RETRY_MS: number = 600;
 
+/** Default upper bound for waiting on NET_CAPABILITY_VALIDATED (never infinite). */
+const VALIDATION_WAIT_TIMEOUT_MS: number = 2500;
+/** Brief stability window before accepting a freshly validated default network. */
+const VALIDATION_SETTLE_MS: number = 100;
+/** Poll cadence while a validation wait is active (events also wake it early). */
+const VALIDATION_POLL_MS: number = 50;
+
 /** Hard cap for bounded Wi-Fi identity confirmation (ms). */
 const WIFI_SETTLE_RECHECK_MS: number = 500;
 /** Elapsed offsets for re-polling a reused or unresolved Wi-Fi identity. */
@@ -117,6 +124,11 @@ export class NetworkWatcher {
   private static observation: number = 0;
   private static readonly validatedByNetId: Map<number, boolean> = new Map<number, boolean>();
   private static validatedUpgradeNetId: number = 0;
+  /** Waiters woken by netAvailable / netCapabilitiesChange / properties events. */
+  private static readinessWaiters: Set<() => void> = new Set<() => void>();
+  /** Net id + timestamp of the current uninterrupted validated observation. */
+  private static validatedNetId: number = 0;
+  private static validatedSinceAt: number = 0;
   private static registration: number = 0;
   private static burstAt: number = 0;
   private static wifiConfirmElapsedMs: number = 0;
@@ -147,12 +159,32 @@ export class NetworkWatcher {
       NetworkWatcher.netConnection = net;
       net.on('netAvailable', (handle: connection.NetHandle) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
+        NetworkWatcher.isDefaultNetworkValidated();
         NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.notifyReadinessWaiters();
       });
       net.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
+        if (info !== undefined && info !== null && info.netHandle !== undefined &&
+          info.netHandle !== null && info.netCap !== undefined && info.netCap !== null) {
+          NetworkWatcher.noteValidatedCapabilities(info.netHandle.netId, info.netCap);
+        }
+        NetworkWatcher.isDefaultNetworkValidated();
         NetworkWatcher.handleSystemEvent();
+        NetworkWatcher.notifyReadinessWaiters();
       });
+      // Safe subscription: some API levels / test doubles lack this event.
+      try {
+        net.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo) => {
+          if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
+          NetworkWatcher.isDefaultNetworkValidated();
+          NetworkWatcher.handleSystemEvent();
+          NetworkWatcher.notifyReadinessWaiters();
+        });
+      } catch (propertiesError) {
+        appLogger.warn('NetworkWatcher', 'netConnectionPropertiesChange unavailable ' +
+          JSON.stringify(propertiesError));
+      }
       net.on('netLost', (handle: connection.NetHandle) => {
         if (registration !== NetworkWatcher.registration || NetworkWatcher.netConnection !== net) { return; }
         const id: number = NetworkWatcher.currentNetId();
@@ -207,6 +239,7 @@ export class NetworkWatcher {
   /** Stop all listeners and release system registrations. */
   static stop(): void {
     NetworkWatcher.registration++;
+    NetworkWatcher.notifyReadinessWaiters();
     NetworkWatcher.started = false;
     NetworkWatcher.evaluating = false;
     NetworkWatcher.cancelPending();
@@ -223,6 +256,8 @@ export class NetworkWatcher {
     NetworkWatcher.observedKey = '';
     NetworkWatcher.validatedByNetId.clear();
     NetworkWatcher.validatedUpgradeNetId = 0;
+    NetworkWatcher.validatedNetId = 0;
+    NetworkWatcher.validatedSinceAt = 0;
     NetworkWatcher.observation++;
     NetworkWatcher.lastEnv = null;
     NetworkWatcher.lastWifiKey = '';
@@ -297,6 +332,198 @@ export class NetworkWatcher {
   static currentDefaultValidated(): boolean {
     const id: number = NetworkWatcher.currentNetId();
     return id > 0 && NetworkWatcher.validatedByNetId.get(id) === true;
+  }
+
+  /**
+   * Live check of NET_CAPABILITY_VALIDATED on the current default network.
+   * Falls back to the last observed map entry when a platform/test double does
+   * not expose capability details. Tracks how long validation stayed true so
+   * waiters can require a brief settle instead of trusting a single frame.
+   */
+  static isDefaultNetworkValidated(): boolean {
+    try {
+      const handle: connection.NetHandle = connection.getDefaultNetSync();
+      if (handle === undefined || handle === null || handle.netId === undefined || handle.netId <= 0) {
+        return false;
+      }
+      const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(handle);
+      const state: boolean | undefined = NetworkWatcher.validatedCapabilityState(caps);
+      if (state === undefined) {
+        return NetworkWatcher.validatedByNetId.get(handle.netId) === true;
+      }
+      const previous: boolean | undefined = NetworkWatcher.validatedByNetId.get(handle.netId);
+      if (previous === false && state) {
+        NetworkWatcher.validatedUpgradeNetId = handle.netId;
+      }
+      NetworkWatcher.validatedByNetId.set(handle.netId, state);
+      if (state) {
+        NetworkWatcher.markValidatedSince(handle.netId);
+      } else {
+        NetworkWatcher.clearValidatedSince(handle.netId);
+      }
+      return state;
+    } catch (err) {
+      return NetworkWatcher.currentDefaultValidated();
+    }
+  }
+
+  /**
+   * Wait (bounded, default 2500 ms) until the current default network reports
+   * NET_CAPABILITY_VALIDATED and stays validated for a brief settle window.
+   * Wakes early on netAvailable / netCapabilitiesChange /
+   * netConnectionPropertiesChange events, returns false on timeout, abort or
+   * watcher stop, and never waits indefinitely.
+   */
+  static waitForDefaultNetworkValidation(timeoutMs?: number,
+    shouldAbort?: () => boolean): Promise<boolean> {
+    const requested: number = timeoutMs === undefined || !Number.isFinite(timeoutMs)
+      ? VALIDATION_WAIT_TIMEOUT_MS : Math.max(0, Math.floor(timeoutMs));
+    const registration: number = NetworkWatcher.registration;
+    const deadline: number = Date.now() + requested;
+    const prevalidated: boolean = NetworkWatcher.currentDefaultValidated();
+    return new Promise<boolean>((resolve: (ready: boolean) => void): void => {
+      let timer: number = -1;
+      let finished: boolean = false;
+      let timedOut: boolean = false;
+      let settleFired: boolean = false;
+      let wake: () => void = (): void => {};
+      const finish = (ready: boolean): void => {
+        if (finished) { return; }
+        finished = true;
+        NetworkWatcher.readinessWaiters.delete(wake);
+        if (timer >= 0) { clearTimeout(timer); timer = -1; }
+        resolve(ready);
+      };
+      const aborted = (): boolean => {
+        if (registration !== NetworkWatcher.registration) { return true; }
+        if (shouldAbort === undefined) { return false; }
+        try {
+          return shouldAbort();
+        } catch (err) {
+          return true;
+        }
+      };
+      const schedule = (delay: number, settleTimer: boolean = false): void => {
+        if (finished) { return; }
+        if (timer >= 0) { clearTimeout(timer); timer = -1; }
+        const wait: number = Math.max(1, Math.floor(delay));
+        const firesAtDeadline: boolean = Date.now() + wait >= deadline;
+        timer = setTimeout((): void => {
+          timer = -1;
+          if (finished) { return; }
+          if (firesAtDeadline) { timedOut = true; }
+          if (settleTimer) { settleFired = true; }
+          check();
+        }, wait);
+      };
+      const check = (): void => {
+        if (finished) { return; }
+        if (aborted()) { finish(false); return; }
+        const now: number = Date.now();
+        const expired: boolean = timedOut || now >= deadline;
+        if (NetworkWatcher.isDefaultNetworkValidated()) {
+          const currentId: number = NetworkWatcher.currentNetId();
+          if (NetworkWatcher.validatedNetId !== currentId || NetworkWatcher.validatedSinceAt <= 0) {
+            NetworkWatcher.markValidatedSince(currentId);
+          }
+          const sinceAt: number = NetworkWatcher.validatedSinceAt > 0
+            ? NetworkWatcher.validatedSinceAt : now;
+          const stableFor: number = now - sinceAt;
+          if (prevalidated || stableFor >= VALIDATION_SETTLE_MS || settleFired) {
+            finish(true);
+            return;
+          }
+          if (expired) {
+            // Still validated at the end of the wait window: accept it.
+            finish(true);
+            return;
+          }
+          const settleRemaining: number = Math.max(1, VALIDATION_SETTLE_MS - stableFor);
+          const remaining: number = Math.max(1, deadline - now);
+          schedule(Math.min(settleRemaining, remaining), settleRemaining <= remaining);
+          return;
+        }
+        if (expired) { finish(false); return; }
+        const remaining: number = Math.max(1, deadline - now);
+        schedule(Math.min(VALIDATION_POLL_MS, remaining));
+      };
+      wake = (): void => {
+        if (finished) { return; }
+        if (timer >= 0) { clearTimeout(timer); timer = -1; }
+        check();
+      };
+      NetworkWatcher.readinessWaiters.add(wake);
+      check();
+    });
+  }
+
+  private static notifyReadinessWaiters(): void {
+    const waiters: Array<() => void> = [];
+    NetworkWatcher.readinessWaiters.forEach((waiter: () => void): void => { waiters.push(waiter); });
+    waiters.forEach((waiter: () => void): void => { waiter(); });
+  }
+
+  /** Evaluate NET_CAPABILITY_VALIDATED (and not still checking connectivity). */
+  private static validatedCapabilityState(caps: connection.NetCapabilities | undefined): boolean | undefined {
+    if (caps === undefined || caps === null) { return undefined; }
+    const networkCaps: Array<connection.NetCap> | undefined = caps.networkCap;
+    if (networkCaps === undefined) { return undefined; }
+    // Documented SDK enum values; overridden by connection.NetCap when present.
+    let validatedCap: number = 16;
+    let checkingCap: number = 31;
+    try {
+      const netCapObject: Object | null | undefined = connection.NetCap;
+      if (netCapObject !== undefined && netCapObject !== null) {
+        validatedCap = connection.NetCap.NET_CAPABILITY_VALIDATED as number;
+        const configuredChecking: number | undefined =
+          connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY as number | undefined;
+        if (configuredChecking !== undefined) { checkingCap = configuredChecking; }
+      }
+    } catch (err) {
+      // Older SDKs / test doubles may omit the enum object.
+    }
+    let validated: boolean = false;
+    let checking: boolean = false;
+    for (let i = 0; i < networkCaps.length; i++) {
+      const cap: number = networkCaps[i] as number;
+      if (cap === validatedCap) { validated = true; }
+      if (cap === checkingCap) { checking = true; }
+    }
+    return validated && !checking;
+  }
+
+  private static noteValidatedCapabilities(handleId: number,
+    caps: connection.NetCapabilities | undefined): void {
+    if (handleId <= 0) { return; }
+    const state: boolean | undefined = NetworkWatcher.validatedCapabilityState(caps);
+    if (state === undefined) { return; }
+    const previous: boolean | undefined = NetworkWatcher.validatedByNetId.get(handleId);
+    if (previous === false && state) {
+      NetworkWatcher.validatedUpgradeNetId = handleId;
+    }
+    NetworkWatcher.validatedByNetId.set(handleId, state);
+    if (state) {
+      NetworkWatcher.markValidatedSince(handleId);
+    } else {
+      NetworkWatcher.clearValidatedSince(handleId);
+    }
+  }
+
+  private static markValidatedSince(netId: number): void {
+    if (netId <= 0) { return; }
+    if (NetworkWatcher.validatedNetId !== netId) {
+      NetworkWatcher.validatedNetId = netId;
+      NetworkWatcher.validatedSinceAt = Date.now();
+    } else if (NetworkWatcher.validatedSinceAt <= 0) {
+      NetworkWatcher.validatedSinceAt = Date.now();
+    }
+  }
+
+  private static clearValidatedSince(netId: number): void {
+    if (NetworkWatcher.validatedNetId === netId) {
+      NetworkWatcher.validatedNetId = 0;
+      NetworkWatcher.validatedSinceAt = 0;
+    }
   }
 
   /** A -> B -> A can collapse to one notification, but a manual exception
@@ -701,14 +928,20 @@ export class NetworkWatcher {
     if (caps === undefined || caps === null) {
       return offline;
     }
-    const capabilities: Array<connection.NetCap> | undefined = caps.networkCap;
-    const validated: boolean = capabilities !== undefined &&
-      capabilities.indexOf(connection.NetCap.NET_CAPABILITY_VALIDATED) >= 0;
+    const validatedState: boolean | undefined = NetworkWatcher.validatedCapabilityState(caps);
+    const validated: boolean = validatedState === true;
     const previousValidation: boolean | undefined = NetworkWatcher.validatedByNetId.get(handle.netId);
     if (previousValidation === false && validated) {
       NetworkWatcher.validatedUpgradeNetId = handle.netId;
     }
-    NetworkWatcher.validatedByNetId.set(handle.netId, validated);
+    if (validatedState !== undefined) {
+      NetworkWatcher.validatedByNetId.set(handle.netId, validated);
+    }
+    if (validated) {
+      NetworkWatcher.markValidatedSince(handle.netId);
+    } else {
+      NetworkWatcher.clearValidatedSince(handle.netId);
+    }
     const bearers: Array<connection.NetBearType> = caps.bearerTypes;
     if (bearers === undefined || bearers.length === 0) {
       const unknown: BearerProbe = {
