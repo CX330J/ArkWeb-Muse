@@ -5,20 +5,22 @@
  */
 
 /**
- * Latency probes use HTTPS HEAD against Google's empty 204 endpoint.
- * Mihomo sends no request body and does not download page resources.
+ * Latency probes use Cloudflare's trace endpoint over HTTPS.
  * The reported latency remains a network measurement, separate from page load.
  */
 export const PRIMARY_PROBE_URL: string = 'https://1.1.1.1/cdn-cgi/trace';
 
 /**
  * Cloudflare's independent empty 204 endpoint is tried after a failed probe.
- * Both endpoints answer without a response body.
+ * Both endpoints are operated by Cloudflare and answer without a page body.
  */
 export const FALLBACK_PROBE_URL: string = 'http://cp.cloudflare.com/generate_204';
 
-/** Fresh, empty-body Google HTTPS response proves a selected proxy egress route. */
+/** Fresh Cloudflare HTTPS trace response proves a selected proxy egress route. */
 export const WEB_ROUTE_PROOF_URL: string = PRIMARY_PROBE_URL;
+
+/** Secondary Cloudflare 204 endpoint for web-route proof fallback. */
+export const SECONDARY_WEB_ROUTE_PROOF_URL: string = 'https://cp.cloudflare.com/generate_204';
 
 /** Timeout used by manual catalogue screening before the fallback URL. */
 export const BATCH_PROBE_TIMEOUT_MS: number = 5000;
@@ -64,3 +66,15 @@ export const LEGACY_DEFAULT_CANDIDATE_POOL_SIZE: number = 60;
 
 /** Legacy per-host cap persisted by earlier builds (migrated to 4). */
 export const LEGACY_MAX_SLOTS_PER_HOST: number = 2;
+
+/** Upper bound for a live chained candidate pool admitted from the catalogue. */
+export const LIVE_POOL_MAX_CANDIDATES: number = 60;
+
+/** Short proof budget once a nearby reserve candidate has a fresh delay sample. */
+export const HANDOFF_RESERVE_FAIL_FAST_MS: number = 1500;
+
+/** Per-probe timeout for user-triggered chained catalogue screening. */
+export const MANUAL_CHAINED_PROBE_TIMEOUT_MS: number = 5000;
+
+/** Per-probe timeout for silent background chained screening. */
+export const SILENT_CHAINED_PROBE_TIMEOUT_MS: number = 4000;
