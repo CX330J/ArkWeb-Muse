@@ -115,9 +115,10 @@ async function test(name, body) {
       now = 1000;
       const early = new HandoffProofDeadline(now, 500, 2000);
       early.finish();
+      assert.equal(early.isExpired(), false, 'finish before the wall deadline is not expired');
       now += 3000;
       early.finish();
-      assert.equal(early.isExpired(), false, 'successful early finish stays finished');
+      assert.equal(early.isExpired(), true, 'a repeated late finish also records the wall deadline');
     } finally { Date.now = previousNow; }
   });
 
