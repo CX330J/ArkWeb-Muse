@@ -109,9 +109,11 @@ const { SubscriptionLoader, parseSubscriptionTextFallback, cancelActiveSubscript
   load('subscription/SubscriptionLoader');
 const { Subscriptions } = load('subscription/Subscriptions');
 const { SubscriptionUpdater, SUBSCRIPTION_CHECK_IDLE_TTL_MS } = load('subscription/SubscriptionUpdater');
+const { defaultFilterConfig, applyStaticFilters, applyStaticFiltersNeverEmpty,
+  REASON_DUPLICATE, REASON_INVALID_PROXY, REASON_METADATA } = load('filter/FilterEngine');
 const validYaml = [
   'proxies:', '  - name: US Fixture', '    type: ss', '    server: edge.example.net',
-  '    port: 443', '    cipher: aes-128-gcm', '    password: synthetic-test-value', ''
+  '    port: 443', '    cipher: aes-128-gcm', '    password: offline-fixture-value', ''
 ].join('\n');
 const response = (result, responseCode = 200, header = {}) => ({ result, responseCode, header });
 const validNative = () => JSON.stringify({ ok: true, yaml: validYaml, providers: [] });
@@ -427,6 +429,90 @@ test('updater reports cached refresh failure, skips kernel reload and retries af
   assert.ok(nextCheck >= start + 10 * 60 * 1000);
   assert.ok(nextCheck <= Date.now() + 10 * 60 * 1000);
   assert.equal(SubscriptionUpdater.inFlight, null);
+});
+
+const makeNode = (name = 'US Fixture', type = 'ss', server = 'edge.example.net', port = 443) => ({
+  name, type, server, port, lines: [], airport: 'Fixture', regionCode: '', regionLabel: '',
+  regionTier: 'other', isNativeTag: false, delayMs: -1, alive: false
+});
+const clone = value => JSON.parse(JSON.stringify(value));
+
+test('never-empty filtering equals ordinary filtering whenever ordinary keeps nodes', () => {
+  for (const advanced of [true, false, undefined]) {
+    const config = defaultFilterConfig();
+    config.enableAdvancedRules = advanced;
+    const nodes = [makeNode(), makeNode(), makeNode('JP Fixture', 'vless', 'jp.example.net')];
+    assert.deepEqual(applyStaticFiltersNeverEmpty(clone(nodes), config), applyStaticFilters(clone(nodes), config));
+  }
+});
+
+test('never-empty relaxes restrictive region/ISP/native/multiplier gates without mutating config', () => {
+  const config = defaultFilterConfig();
+  Object.assign(config, { enableAdvancedRules: true, blockedRegions: ['US'],
+    ispFilter: 'CN2', nativeOnly: true, maxMultiplier: 0.1 });
+  const saved = clone(config);
+  const nodes = [makeNode('US Fixture 2x'), makeNode('US Fixture 2x')];
+  assert.equal(applyStaticFilters(clone(nodes), config).kept.length, 0);
+  const report = applyStaticFiltersNeverEmpty(clone(nodes), config);
+  assert.equal(report.kept.length, 1);
+  assert.equal(report.rejected[0].reason, REASON_DUPLICATE);
+  assert.equal(report.kept[0].regionCode, 'US');
+  assert.deepEqual(config, saved);
+});
+
+test('last-resort protocol recovery preserves endpoint dedupe and metadata exclusion', () => {
+  const config = defaultFilterConfig();
+  config.allowedProtocols = [];
+  config.dedupeMode = 'server_port';
+  const nodes = [makeNode('US One', 'tuic'), makeNode('US Two', 'tuic'),
+    makeNode('\u5269\u4f59\u6d41\u91cf: 120GB', 'tuic', 'meta.example.net')];
+  const report = applyStaticFiltersNeverEmpty(nodes, config);
+  assert.equal(report.kept.length, 1);
+  assert.equal(report.kept[0].regionCode, 'US');
+  assert.deepEqual(report.rejected.map(item => item.reason), [REASON_DUPLICATE, REASON_METADATA]);
+  const expectedConfig = defaultFilterConfig();
+  expectedConfig.allowedProtocols = ['tuic'];
+  expectedConfig.dedupeMode = 'server_port';
+  assert.deepEqual(report, applyStaticFilters(clone(nodes), expectedConfig));
+  assert.deepEqual(config.allowedProtocols, []);
+});
+
+test('last-resort recovery respects structured chains sharing an endpoint', () => {
+  const config = defaultFilterConfig();
+  config.allowedProtocols = [];
+  config.dedupeMode = 'server_port';
+  const first = makeNode('\u843d\u5730\u51fa\u53e3 | Fixture | US One', 'tuic');
+  const second = makeNode('\u843d\u5730\u51fa\u53e3 | Fixture | JP Two', 'tuic');
+  const report = applyStaticFiltersNeverEmpty([first, second, clone(first)], config);
+  assert.equal(report.kept.length, 2);
+  assert.equal(report.rejected.length, 1);
+  assert.equal(report.rejected[0].reason, REASON_DUPLICATE);
+});
+
+test('filter fallback cannot resurrect invalid endpoints, unsupported protocols or builtins', () => {
+  const config = defaultFilterConfig();
+  config.allowedProtocols = [];
+  const junk = [makeNode('DIRECT'), makeNode('GLOBAL'), makeNode('REJECT'), makeNode(''),
+    makeNode('US Missing', 'ss', ''), makeNode('US Local', 'ss', 'localhost'),
+    makeNode('US Zero', 'ss', 'edge.example.net', 0),
+    makeNode('US Fractional', 'ss', 'edge.example.net', 443.5),
+    makeNode('US NaN', 'ss', 'edge.example.net', NaN),
+    makeNode('US Invalid', 'unsupported'), makeNode('US Direct', 'direct')];
+  const empty = applyStaticFiltersNeverEmpty(junk, config);
+  assert.equal(empty.kept.length, 0);
+  assert.ok(empty.rejected.every(item => item.reason === REASON_INVALID_PROXY));
+  const rescued = applyStaticFiltersNeverEmpty([...junk, makeNode('US Valid', 'tuic')], config);
+  assert.equal(rescued.kept.length, 1);
+  assert.equal(rescued.kept[0].name, 'US Valid');
+  assert.equal(rescued.rejected.length, junk.length);
+});
+
+test('empty and metadata-only pools remain empty', () => {
+  const config = defaultFilterConfig();
+  assert.deepEqual(applyStaticFiltersNeverEmpty([], config), { kept: [], rejected: [] });
+  const report = applyStaticFiltersNeverEmpty([makeNode('\u5269\u4f59\u6d41\u91cf: 120GB')], config);
+  assert.equal(report.kept.length, 0);
+  assert.equal(report.rejected[0].reason, REASON_METADATA);
 });
 
 (async () => {

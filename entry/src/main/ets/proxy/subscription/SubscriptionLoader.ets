@@ -30,6 +30,8 @@ import {
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   isNativeOrResidentialTag,
+  isReservedBuiltinNodeName,
+  isSafeProxyType,
   parseIspTag,
   parseMultiplier
 } from '../filter/FilterEngine';
@@ -366,22 +368,6 @@ function vmessJsonString(value: VmessJsonValue | undefined): string {
   if (typeof value === 'string') { return value; }
   if (typeof value === 'number' || typeof value === 'boolean') { return value.toString(); }
   return '';
-}
-
-const SAFE_PROXY_TYPES: Array<string> = [
-  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard',
-  'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
-];
-
-function isSafeProxyType(type: string): boolean {
-  return SAFE_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
-}
-
-/** Builtin outbound names that must never be imported as proxy nodes. */
-function isReservedBuiltinNodeName(name: string): boolean {
-  const upper: string = name.trim().toUpperCase();
-  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
-    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
 }
 
 /**
