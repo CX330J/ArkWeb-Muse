@@ -30,6 +30,8 @@ import {
 import { classifyNodeRegion } from '../filter/RegionDict';
 import {
   isNativeOrResidentialTag,
+  isReservedBuiltinNodeName,
+  isSafeProxyType,
   parseIspTag,
   parseMultiplier
 } from '../filter/FilterEngine';
@@ -95,6 +97,21 @@ function utf8ByteLength(value: string): number {
 function exceedsSubscriptionLimit(value: string): boolean {
   return value.length > Math.floor(MAX_SUBSCRIPTION_BODY_BYTES / 3) &&
     utf8ByteLength(value) > MAX_SUBSCRIPTION_BODY_BYTES;
+}
+
+/** Shared ingress cleanup for native, fallback and cached YAML parsing. */
+function normalizeSubscriptionBody(body: string): string {
+  return body.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+}
+
+/** Stable diagnostics without including remote body text or credentials. */
+function subscriptionBodyError(body: string): string {
+  if (body.trim().length === 0) { return 'subscription body is empty'; }
+  const prefix: string = body.trimStart().substring(0, 1024).toLowerCase();
+  if (prefix.startsWith('<') && /<(?:!doctype\s+html|html\b|head\b|body\b)/.test(prefix)) {
+    return 'subscription response is HTML (login or block page)';
+  }
+  return '';
 }
 
 /** Host component of an http(s) URL ('' when unparseable). */
@@ -353,22 +370,6 @@ function vmessJsonString(value: VmessJsonValue | undefined): string {
   return '';
 }
 
-const SAFE_PROXY_TYPES: Array<string> = [
-  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard',
-  'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
-];
-
-function isSafeProxyType(type: string): boolean {
-  return SAFE_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
-}
-
-/** Builtin outbound names that must never be imported as proxy nodes. */
-function isReservedBuiltinNodeName(name: string): boolean {
-  const upper: string = name.trim().toUpperCase();
-  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
-    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
-}
-
 /**
  * Group members that would resolve to a real-IP or non-routing builtin.
  * REJECT / REJECT-DROP stay legal (fail-closed targets); DIRECT / PASS /
@@ -442,6 +443,10 @@ function utf8DecodeBytes(bytes: Uint8Array, byteLength: number): string {
       }
       cp = (cp << 6) | (b & 0x3F);
     }
+    if ((extra === 1 && cp < 0x80) || (extra === 2 && cp < 0x800) ||
+      (extra === 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      return '';
+    }
     out += String.fromCodePoint(cp);
     i += extra + 1;
   }
@@ -469,7 +474,8 @@ function base64DecodeText(input: string): string {
       text += ch;
     }
   }
-  if (text.length === 0) {
+  if (text.length === 0 || text.length % 4 === 1 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(text) || (text.includes('=') && text.length % 4 !== 0)) {
     return '';
   }
   while (text.length % 4 !== 0) {
@@ -497,6 +503,9 @@ function base64DecodeText(input: string): string {
     const c2: number = ch2 === '=' ? 0 : base64Value(ch2);
     const c3: number = ch3 === '=' ? 0 : base64Value(ch3);
     if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      return '';
+    }
+    if ((ch2 === '=' && (c1 & 15) !== 0) || (ch3 === '=' && (c2 & 3) !== 0)) {
       return '';
     }
     bytes[byteLength] = ((c0 << 2) | (c1 >> 4)) & 0xFF;
@@ -1396,19 +1405,9 @@ function normalizeFallbackText(text: string, depth: number): FallbackNormalizati
   if (exceedsSubscriptionLimit(text)) {
     return { ok: false, yaml: '', error: 'subscription body exceeds the 8 MB limit' };
   }
-  let body: string = text;
-  // Strip a UTF-8 BOM that airports sometimes prepend.
-  if (body.length > 0 && body.charCodeAt(0) === 0xFEFF) {
-    body = body.substring(1);
-  }
-  if (body.trim().length === 0) {
-    const empty: FallbackNormalizationResult = {
-      ok: false,
-      yaml: '',
-      error: 'subscription body is empty'
-    };
-    return empty;
-  }
+  const body: string = normalizeSubscriptionBody(text);
+  const bodyError: string = subscriptionBodyError(body);
+  if (bodyError.length > 0) { return { ok: false, yaml: '', error: bodyError }; }
   // Split ONCE per dispatch: the YAML-key probe, URI probe and URI emitter all
   // scan the same line array (previously each call re-split the full body).
   const lines: Array<string> = body.split('\n');
@@ -1434,9 +1433,7 @@ function normalizeFallbackText(text: string, depth: number): FallbackNormalizati
     const decoded: string = base64DecodeText(body);
     if (decoded.length > 0 && decoded.trim().length > 0 && decoded !== body) {
       const nested: FallbackNormalizationResult = normalizeFallbackText(decoded, depth + 1);
-      if (nested.ok) {
-        return nested;
-      }
+      return nested;
     }
   }
   const invalid: FallbackNormalizationResult = {
@@ -1478,7 +1475,7 @@ export function parseSubscriptionTextFallback(text: string): SubscriptionParseRe
   }
   const parsed: ParsedSubscriptionData = SubscriptionLoader.parseYaml(normalized.yaml);
   if (parsed.proxies.length === 0) {
-    failed.error = 'no nodes parsed from subscription';
+    failed.error = 'no nodes parsed from subscription (empty proxies or invalid node fields)';
     return failed;
   }
   const result: SubscriptionParseResult = {
@@ -1938,6 +1935,11 @@ interface SubscriptionProxyRoute {
   generation: number;
 }
 
+interface SubscriptionFetchContext {
+  generation: number;
+  isCurrent: () => boolean;
+}
+
 async function subscriptionProxy(): Promise<SubscriptionProxyRoute> {
   const gate = await import('../core/WebEgressGate');
   const native: MihomoNativeApi = (await import('libmihomo.so')).default;
@@ -2066,28 +2068,33 @@ function waitForSubscriptionResponse(operation: Promise<http.HttpResponse>,
 }
 
 /** Fetch a URL as text with subscription-friendly headers. */
-async function httpGetText(url: string, intervalOut: IntervalBox): Promise<string> {
+async function httpGetText(url: string, intervalOut: IntervalBox,
+  context?: SubscriptionFetchContext): Promise<string> {
   let currentUrl: string = url.trim();
   if (!isAllowedProviderUrl(currentUrl)) {
     throw new Error('subscription url rejected (must be public http/https)');
   }
   const route: SubscriptionProxyRoute = await subscriptionProxy();
   const gate = await import('../core/WebEgressGate');
+  if (context !== undefined && (!context.isCurrent() || route.generation !== context.generation)) {
+    throw new Error('subscription request canceled by network handoff');
+  }
   if (!gate.WebEgressGate.isProtected() || !gate.WebEgressGate.isOpen() ||
     gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
     throw new Error('subscription egress unavailable');
   }
-  const req = http.createHttp();
-  let destroyed: boolean = false;
+  let activeRequest: http.HttpRequest | null = null;
   let canceled: boolean = false;
   const waiters: Set<() => void> = new Set<() => void>();
   const destroyRequest = (): void => {
-    if (destroyed) { return; }
-    destroyed = true;
+    const request: http.HttpRequest | null = activeRequest;
+    if (request === null) { return; }
+    // Release ownership BEFORE destroy, including reentrant handoff callbacks.
+    activeRequest = null;
     try {
-      req.destroy();
+      request.destroy();
     } catch (err) {
-      // destroy() is idempotent on the platform; never mask the real outcome.
+      // Cleanup must not mask the original HTTP/cancellation outcome.
     }
   };
   const cancelRequest = (): void => {
@@ -2122,6 +2129,12 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
         gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
         throw new Error('subscription egress unavailable');
       }
+      // A platform HttpRequest owns one task; redirects need fresh clients.
+      const req: http.HttpRequest = http.createHttp();
+      activeRequest = req;
+      if (canceled || gate.WebEgressGate.generation() !== route.generation) {
+        throw new Error('subscription request canceled by network handoff');
+      }
       const operation: Promise<http.HttpResponse> = req.request(currentUrl, {
         method: http.RequestMethod.GET,
         header: {
@@ -2144,7 +2157,9 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
         gate.WebEgressGate.isWaitingForRoute() || gate.WebEgressGate.generation() !== route.generation) {
         throw new Error('subscription egress unavailable');
       }
-      if (resp.responseCode === 301 || resp.responseCode === 302) {
+      destroyRequest();
+      if (resp.responseCode === 301 || resp.responseCode === 302 || resp.responseCode === 303 ||
+        resp.responseCode === 307 || resp.responseCode === 308) {
         if (redirectCount >= MAX_SUBSCRIPTION_REDIRECTS) {
           throw new Error('too many subscription redirects');
         }
@@ -2166,23 +2181,31 @@ async function httpGetText(url: string, intervalOut: IntervalBox): Promise<strin
       }
       intervalOut.hours = intervalFromHeaders(resp.header);
       const result: string | Object = resp.result;
-      return typeof result === 'string' ? result : JSON.stringify(result);
+      if (typeof result !== 'string') {
+        throw new Error('subscription response body is not text');
+      }
+      const body: string = normalizeSubscriptionBody(result);
+      const bodyError: string = subscriptionBodyError(body);
+      if (bodyError.length > 0) { throw new Error(bodyError); }
+      return body;
     }
   } catch (err) {
     if (canceled) {
       throw new Error('subscription request canceled by network handoff');
     }
-    // Keep only a numeric status code (safe, never the URL). Any other
-    // failure text may quote the URL — token in query or path — and this
-    // string reaches the UI/log, so it is never propagated verbatim.
-    if (err instanceof Error && /^HTTP \d{3}$/.test(err.message)) {
+    // Preserve only fixed local diagnostics or a numeric HTTP status. Raw
+    // platform errors may embed subscription credentials and are not exposed.
+    if (err instanceof Error && /^(?:HTTP \d{3}|too many subscription redirects|subscription redirect (?:rejected|downgrade rejected)|subscription egress unavailable|subscription response body is not text|subscription body is empty|subscription response is HTML \(login or block page\))$/.test(err.message)) {
       throw err;
     }
     throw new Error('http request failed');
   } finally {
     activeSubscriptionRequests.delete(cancelRequest);
-    if (detachEpoch !== null) { detachEpoch(); }
-    destroyRequest();
+    try {
+      if (detachEpoch !== null) { detachEpoch(); }
+    } finally {
+      destroyRequest();
+    }
   }
 }
 
@@ -2225,8 +2248,14 @@ export class SubscriptionLoader {
     }
     let body: string = '';
     const interval: IntervalBox = new IntervalBox();
+    const gate = await import('../core/WebEgressGate');
+    const generation: number = gate.WebEgressGate.generation();
+    const isCurrent = (): boolean => gate.WebEgressGate.generation() === generation &&
+      gate.WebEgressGate.isProtected() && gate.WebEgressGate.isOpen() &&
+      !gate.WebEgressGate.isWaitingForRoute();
+    const context: SubscriptionFetchContext = { generation: generation, isCurrent: isCurrent };
     try {
-      body = await httpGetText(trimmedUrl, interval);
+      body = await httpGetText(trimmedUrl, interval, context);
     } catch (err) {
       failed.error = 'fetch failed: ' + (err instanceof Error ? err.message : JSON.stringify(err));
       return failed;
@@ -2240,7 +2269,11 @@ export class SubscriptionLoader {
       return failed;
     }
     const result: SubscriptionParseResult =
-      await SubscriptionLoader.normalizeAndParse(body);
+      await SubscriptionLoader.normalizeAndParse(body, context);
+    if (!isCurrent()) {
+      failed.error = 'subscription request canceled by network handoff';
+      return failed;
+    }
     result.updateIntervalHours = interval.hours;
     return result;
   }
@@ -2272,12 +2305,20 @@ export class SubscriptionLoader {
   }
 
   /** Shared normalize (incl. proxy-providers 2-pass) + parse pipeline. */
-  private static async normalizeAndParse(body: string): Promise<SubscriptionParseResult> {
+  private static async normalizeAndParse(body: string,
+    context?: SubscriptionFetchContext): Promise<SubscriptionParseResult> {
     const failed: SubscriptionParseResult = emptyResult();
     // Hard body cap applies to BOTH the network fetch and direct paste paths,
     // before any parsing / decoding work can allocate on a hostile payload.
     if (exceedsSubscriptionLimit(body)) {
       failed.error = 'subscription body exceeds the 8 MB limit';
+      return failed;
+    }
+    body = normalizeSubscriptionBody(body);
+    const bodyError: string = subscriptionBodyError(body);
+    if (bodyError.length > 0) { failed.error = bodyError; return failed; }
+    if (context !== undefined && !context.isCurrent()) {
+      failed.error = 'subscription request canceled by network handoff';
       return failed;
     }
     let yamlText: string = '';
@@ -2300,6 +2341,10 @@ export class SubscriptionLoader {
         }
         let providerBytes: number = 0;
         for (let i = 0; i < normalized.providers.length; i++) {
+          if (context !== undefined && !context.isCurrent()) {
+            failed.error = 'subscription request canceled by network handoff';
+            return failed;
+          }
           const provider: ProviderRequest = normalized.providers[i];
           if (!isAllowedProviderUrl(provider.url)) {
             // SSRF guard: never fetch loopback / LAN / non-http provider URLs.
@@ -2309,7 +2354,7 @@ export class SubscriptionLoader {
           const providerInterval: IntervalBox = new IntervalBox();
           let providerBody: string = '';
           try {
-            providerBody = await httpGetText(provider.url, providerInterval);
+            providerBody = await httpGetText(provider.url, providerInterval, context);
           } catch (err) {
             failed.error = 'proxy-provider fetch failed: ' +
               (err instanceof Error ? err.message : JSON.stringify(err));
@@ -2331,6 +2376,10 @@ export class SubscriptionLoader {
           });
         }
         if (input.providers.length > 0) {
+          if (context !== undefined && !context.isCurrent()) {
+            failed.error = 'subscription request canceled by network handoff';
+            return failed;
+          }
           normalized = await SubscriptionLoader.normalize(input);
           if (!normalized.ok || normalized.yaml.length === 0 || normalized.providers.length > 0) {
             failed.error = normalized.error !== undefined ? normalized.error : 'proxy-providers incomplete';
@@ -2383,7 +2432,7 @@ export class SubscriptionLoader {
     }
     const parsed: ParsedSubscriptionData = await parseSubscriptionYamlAsync(yamlText);
     if (parsed.proxies.length === 0) {
-      failed.error = 'no nodes parsed from subscription';
+      failed.error = 'no nodes parsed from subscription (empty proxies or invalid node fields)';
       return failed;
     }
     return {
@@ -2400,7 +2449,7 @@ export class SubscriptionLoader {
     // P1-6: split the (200–500 KB) subscription YAML exactly ONCE and feed
     // the SAME line array to every section parser — previously each of the
     // four public parsers re-split the whole body on every cold start.
-    const lines: Array<string> = yaml.split('\n');
+    const lines: Array<string> = normalizeSubscriptionBody(yaml).split('\n');
     return {
       proxies: SubscriptionLoader.parseProxiesFromLines(lines),
       groups: SubscriptionLoader.parseGroupsFromLines(lines),
@@ -2412,7 +2461,7 @@ export class SubscriptionLoader {
   /** Parse the `proxies:` section into strict ProxyNode models. */
   static parseProxies(yaml: string): Array<ProxyNode> {
     if (exceedsSubscriptionLimit(yaml)) { return []; }
-    return SubscriptionLoader.parseProxiesFromLines(yaml.split('\n'));
+    return SubscriptionLoader.parseProxiesFromLines(normalizeSubscriptionBody(yaml).split('\n'));
   }
 
   private static parseProxiesFromLines(lines: Array<string>): Array<ProxyNode> {
@@ -2524,7 +2573,7 @@ export class SubscriptionLoader {
   /** Parse the `proxy-groups:` section into strict ProxyGroup models. */
   static parseGroups(yaml: string): Array<ProxyGroup> {
     if (exceedsSubscriptionLimit(yaml)) { return []; }
-    return SubscriptionLoader.parseGroupsFromLines(yaml.split('\n'));
+    return SubscriptionLoader.parseGroupsFromLines(normalizeSubscriptionBody(yaml).split('\n'));
   }
 
   private static parseGroupsFromLines(lines: Array<string>): Array<ProxyGroup> {
@@ -2629,7 +2678,7 @@ export class SubscriptionLoader {
    */
   static parseRuleProviders(yaml: string): Array<string> {
     if (exceedsSubscriptionLimit(yaml)) { return []; }
-    return SubscriptionLoader.parseRuleProvidersFromLines(yaml.split('\n'));
+    return SubscriptionLoader.parseRuleProvidersFromLines(normalizeSubscriptionBody(yaml).split('\n'));
   }
 
   private static parseRuleProvidersFromLines(lines: Array<string>): Array<string> {
@@ -2666,7 +2715,7 @@ export class SubscriptionLoader {
   /** Parse the `rules:` section into raw rule strings. */
   static parseRules(yaml: string): Array<string> {
     if (exceedsSubscriptionLimit(yaml)) { return []; }
-    return SubscriptionLoader.parseRulesFromLines(yaml.split('\n'));
+    return SubscriptionLoader.parseRulesFromLines(normalizeSubscriptionBody(yaml).split('\n'));
   }
 
   private static parseRulesFromLines(lines: Array<string>): Array<string> {

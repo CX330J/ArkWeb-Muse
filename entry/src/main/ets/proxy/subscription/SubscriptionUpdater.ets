@@ -143,11 +143,14 @@ export class SubscriptionUpdater {
         const sub: SubscriptionRecord = due[i];
         const result = await subs.refreshSubscription(sub.id);
         if (result.ok) {
-          updatedAny = true;
+          // Cache fallback is usable data, but it is not a pool update and
+          // must never restart the kernel or report a successful refresh.
+          if (result.fromCache !== true) { updatedAny = true; }
           if (result.error === undefined) {
             freshAny = true;
           }
           if (result.error !== undefined) {
+            errorText = result.error;
             // Fetch failed but the last-known-good cache was kept: surface it
             // (redacted) without failing the round.
             appLogger.warn('SubscriptionUpdater', redactUrlSecrets('SubscriptionUpdater: [' + sub.name + '] ' + result.error));

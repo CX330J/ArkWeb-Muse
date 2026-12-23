@@ -22,6 +22,8 @@ export const IPURE_MAX_REPORT_AGE_SEC = 10800;
 export const IPCECE_MAX_REPORT_AGE_SEC = 86400;
 /** Max cached IPs (LRU eviction). */
 export const CACHE_MAX_IPS = 128;
+/** Cached samples are fresh for 30 minutes; backoff has its own lifetime. */
+export const CACHE_TTL_SEC = 1800;
 /** Backoff: HTTP 429. */
 export const BACKOFF_RATE_LIMIT_SEC = 3600;
 /** Backoff: semantic failure (stale_or_unverified_report). */
@@ -184,9 +186,10 @@ export function parseIPureResponse(jsonText: string, expectedIp: string, nowSec:
   // Negative timestamps are legal in tests/JSON; any non-zero generated_at wins.
   const reportAge = generatedAt !== 0 ? nowSec - generatedAt : nowSec - checkedAt;
   const stale = reportAge > IPURE_MAX_REPORT_AGE_SEC;
-  const lowConfidence = confidence === 'low';
+  const lowConfidence = confidence.trim().toLowerCase() === 'low';
   const ipMismatch = ip !== expectedIp;
-  const sample = buildSample('ipure', ip, purity, !ipMismatch && !stale, stale || lowConfidence || ipMismatch,
+  const sample = buildSample('ipure', ip, purity, !ipMismatch && !stale && !lowConfidence,
+    stale || lowConfidence || ipMismatch,
     hardVeto, riskFlag, purity, checkedAt > 0 ? checkedAt : nowSec);
   const outcome: PurityParseOutcome = { sample: sample, usableForRanking: false, rejectReason: '' };
   if (ipMismatch) {
@@ -267,7 +270,8 @@ export function parseIpceceResponse(jsonText: string, expectedIp: string, nowSec
   const hardVeto = boolOr(flags.tor) || boolOr(flags.bogon);
   const riskFlag = boolOr(flags.proxy) || boolOr(flags.vpn) || boolOr(flags.abuser);
 
-  const sample = buildSample('ipcece', ip, purity, complete, !complete || stale || ipMismatch,
+  const sample = buildSample('ipcece', ip, purity, complete && !stale && !ipMismatch,
+    !complete || stale || ipMismatch,
     hardVeto, riskFlag, purity, checkedAt > 0 ? checkedAt : nowSec);
   const outcome: PurityParseOutcome = { sample: sample, usableForRanking: false, rejectReason: '' };
   if (ipMismatch) {
@@ -305,6 +309,19 @@ export class PurityCache {
   get(ip: string, nowSec: number): PurityCacheEntry | undefined {
     const entry = this.entries.get(ip);
     if (entry === undefined) {
+      return undefined;
+    }
+    // Reads never renew freshness. Keep a longer rate-limit backoff even
+    // after its associated samples expire, without returning stale scores.
+    const ageSec: number = nowSec - entry.cachedAtSec;
+    if (!Number.isFinite(ageSec) || ageSec < 0 || ageSec >= CACHE_TTL_SEC) {
+      entry.ipure = undefined;
+      entry.ipcece = undefined;
+      if (nowSec >= entry.notBeforeSec) {
+        this.entries.delete(ip);
+        const index: number = this.order.indexOf(ip);
+        if (index >= 0) { this.order.splice(index, 1); }
+      }
       return undefined;
     }
     this.touch(ip);

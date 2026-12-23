@@ -23,6 +23,7 @@ import {
 } from './RegionDict';
 import { parseStructuredName, StructuredNodeName } from '../chain/ChainModel';
 import { defaultAutoSelectScoreWeights, normalizeAutoSelectScoreWeights } from '../core/AutoSelectScorePolicy';
+import { isInfoOrJunkNode } from '../config/ConfigBuilder';
 
 /** Reason strings emitted for dropped nodes (stable, unit-tested). */
 export const REASON_METADATA = 'metadata';
@@ -33,6 +34,24 @@ export const REASON_MULTIPLIER = 'multiplier';
 export const REASON_ISP = 'isp';
 export const REASON_NOT_NATIVE = 'not_native';
 export const REASON_DUPLICATE = 'duplicate';
+export const REASON_INVALID_PROXY = 'invalid_proxy';
+
+/** Supported proxy types shared by parsing and the final filter fallback. */
+const SAFE_PROXY_TYPES: Array<string> = [
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard',
+  'anytls', 'snell', 'mieru', 'socks5', 'http', 'ssh'
+];
+
+export function isSafeProxyType(type: string): boolean {
+  return SAFE_PROXY_TYPES.indexOf(type.trim().toLowerCase()) >= 0;
+}
+
+/** A proxy name must never shadow a built-in outbound. */
+export function isReservedBuiltinNodeName(name: string): boolean {
+  const upper: string = name.trim().toUpperCase();
+  return upper === 'DIRECT' || upper === 'REJECT' || upper === 'REJECT-DROP' ||
+    upper === 'PASS' || upper === 'COMPATIBLE' || upper === 'GLOBAL';
+}
 
 /** One dropped node and the exact reason it was dropped. */
 export interface RejectedNodeEntry {
@@ -220,7 +239,11 @@ export function isMetadataNode(name: string): boolean {
 
 /** Stage 1 (Stack B): node type must be in the allowed protocol list. */
 export function isProtocolAllowed(nodeType: string, allowedProtocols: Array<string>): boolean {
-  return allowedProtocols.indexOf(nodeType) >= 0;
+  const normalized: string = nodeType.trim().toLowerCase();
+  for (const allowed of allowedProtocols) {
+    if (allowed.trim().toLowerCase() === normalized) { return true; }
+  }
+  return false;
 }
 
 /** Extend the former complete default list when restoring older preferences. */
@@ -469,7 +492,7 @@ export function enrichNodeMetadata(node: ProxyNode, config: NodeFilterConfig): P
  * → dedupe by name or server:port. Every dropped node carries its exact
  * reason string.
  *
- * Basic hygiene ALWAYS runs: metadata exclusion, protocol allow-list,
+ * Basic hygiene ALWAYS runs: valid proxy structure, protocol allow-list,
  * metadata enrichment, `nativeOnly` (when explicitly true) and dedupe.
  * The strict bonus rules — blocked regions, ambiguous-region drop and the
  * multiplier cap — are gated by `enableAdvancedRules`:
@@ -504,6 +527,11 @@ export function applyStaticFilters(nodes: Array<ProxyNode>, config: NodeFilterCo
   for (const node of nodes) {
     if (config.excludeMetadataNodes && isMetadataNode(node.name)) {
       rejected.push({ node: node, reason: REASON_METADATA });
+      continue;
+    }
+    if (node.name.trim().length === 0 || isReservedBuiltinNodeName(node.name) ||
+      !isSafeProxyType(node.type) || !Number.isInteger(node.port) || isInfoOrJunkNode(node)) {
+      rejected.push({ node: node, reason: REASON_INVALID_PROXY });
       continue;
     }
     if (!isProtocolAllowed(node.type, config.allowedProtocols)) {
@@ -602,9 +630,10 @@ function relaxedFilterConfig(config: NodeFilterConfig): NodeFilterConfig {
  * dropped and the input pool was non-empty, re-run with the strict bonus
  * rules relaxed (`enableAdvancedRules: false`, `nativeOnly: false`,
  * `ispFilter: ''`, `maxMultiplier: 0`) while STILL excluding metadata/junk
- * nodes. If even that keeps nothing (e.g. every node carries an unlisted
- * protocol), the non-metadata nodes are returned verbatim so the candidate
- * pool never collapses to zero.
+ * nodes. If the allow-list still excludes all usable nodes, the final pass
+ * admits every supported proxy type. All passes use the same validity,
+ * enrichment and dedupe pipeline; invalid/built-in outbounds never return.
+ * A pool containing only junk may stay empty; a valid proxy pool may not.
  */
 export function applyStaticFiltersNeverEmpty(nodes: Array<ProxyNode>,
   config: NodeFilterConfig): StaticFilterReport {
@@ -617,18 +646,6 @@ export function applyStaticFiltersNeverEmpty(nodes: Array<ProxyNode>,
   if (relaxedReport.kept.length > 0) {
     return relaxedReport;
   }
-  // Last resort: keep every non-metadata node regardless of protocol so the
-  // pool never collapses to zero.
-  const kept: Array<ProxyNode> = [];
-  const rejected: Array<RejectedNodeEntry> = [];
-  for (const node of nodes) {
-    if (isMetadataNode(node.name)) {
-      rejected.push({ node: node, reason: REASON_METADATA });
-      continue;
-    }
-    enrichNodeMetadata(node, relaxedConfig);
-    kept.push(node);
-  }
-  const out: StaticFilterReport = { kept: kept, rejected: rejected };
-  return out;
+  relaxedConfig.allowedProtocols = SAFE_PROXY_TYPES.slice();
+  return applyStaticFilters(nodes, relaxedConfig);
 }
