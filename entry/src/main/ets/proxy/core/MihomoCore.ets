@@ -42,6 +42,7 @@ import {
 
 /** Aligned with napi_init.cpp STOP_OPERATION_WAIT_TIMEOUT_MS (10000 ms). */
 const CORE_STOP_TIMEOUT_MS: number = 10000;
+const CORE_STOP_WAIT_CAP_MS: number = 4000;
 const CORE_STATUS_TIMEOUT_MS: number = 2000;
 const CORE_STATUS_TIMEOUT_ERROR: string = '内核无响应，请重启应用';
 const CORE_STOP_TIMEOUT_ERROR: string = '内核停止超时，已暂缓新的启动';
@@ -87,9 +88,9 @@ export class MihomoCore {
   /** Timestamp of the last `stop()`; feeds the socket-release grace. */
   private static lastStopAtMs: number = 0;
   /**
-   * Non-poisoning stop barrier: a timed-out native stop keeps the next start
-   * waiting until that exact native operation actually settles, then the
-   * barrier clears itself. No permanent poison flag bricks later recovery.
+   * Non-poisoning stop barrier: starts wait at most CORE_STOP_WAIT_CAP_MS,
+   * then fail closed while that native stop remains unsettled. Once it
+   * settles, later attempts can recover without a permanent poison flag.
    */
   private static stopBarrier: Promise<void> = Promise.resolve();
 
@@ -263,9 +264,12 @@ export class MihomoCore {
   }
 
   private static async startWithRetry(configPath: string, stopEpoch: number): Promise<CoreOpResult> {
-    // A slow native stop must finish draining before a replacement kernel
-    // claims the singleton; waiting is recoverable, poisoning is not.
-    await MihomoCore.stopBarrier;
+    // Bound the caller's wait without letting it overlap an unsettled stop.
+    const barrier: Promise<void> = MihomoCore.stopBarrier;
+    const drained: void | null = await MihomoCore.withTimeout<void>(barrier, CORE_STOP_WAIT_CAP_MS);
+    if (drained === null) {
+      return { ok: false, error: CORE_STOP_TIMEOUT_ERROR };
+    }
     await MihomoCore.awaitPortReleaseGrace();
     let retries: number = 0;
     while (stopEpoch === MihomoCore.stopEpoch) {

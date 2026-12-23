@@ -163,6 +163,10 @@ export class ProxyProbeScheduler {
   cancelAll(): void {
     this.cancelledBackgroundGeneration++;
     this.closeRoundOnState();
+    this.activeRound = null;
+    this.activeRoundState = null;
+    this.activeRoundKey = '';
+    this.cancelRound = null;
     const flights: Array<ProbeRunFlight> = Array.from(this.requestFlights.values());
     for (const flight of flights) {
       flight.pending.forEach((cancel: () => void): void => cancel());

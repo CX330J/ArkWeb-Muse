@@ -93,6 +93,7 @@ import {
   isEmergencyFailoverReason,
   isLifecycleKernelOwned,
   isPortConflictError,
+  isRecoverableStartupFailure,
   resetRouteProjection,
   shouldAutoRecoverKernel,
   shouldCloseConnectionsOnSwitch
@@ -756,6 +757,7 @@ const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const MANUAL_CHAINED_TOTAL_BUDGET_MS: number = 25000;
 const AUTO_SELECT_FALLBACK_RESERVE_MS: number = 1500;
 const STARTUP_FALLBACK_RESERVE_MS: number = 500;
+const CHAINED_FALLBACK_URL_RESERVE_MS: number = 2500;
 const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 5500;
 const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
 const MANUAL_CHAINED_ROUTE_PROOF_RESERVE_MS: number = 8500;
@@ -2580,6 +2582,8 @@ export class ProxyManagerImpl implements IProxyManager {
   private snapshot: ProxySnapshot = ProxyManagerImpl.emptySnapshot();
   /** Generation counter invalidating in-flight lifecycle ops after shutdown. */
   private lifecycleGeneration: number = 0;
+  /** Tracks native start ownership even within the same lifecycle generation. */
+  private kernelStartRevision: number = 0;
   /** True while a probe-and-select pass is in flight (prevents overlap). */
   private autoSelecting: boolean = false;
   /** Monotonic intent token: a user tap invalidates uncommitted auto-picks. */
@@ -2990,7 +2994,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const generation: number = this.lifecycleGeneration;
     const configPath: string = this.filesDir + ACTIVE_CONFIG_FILENAME;
     this.preArmHandoffInFlight = true;
-    ProxyManagerImpl.startKernelBounded(configPath).then((result: CoreOpResult): void => {
+    this.startOwnedKernelBounded(configPath).then((result: CoreOpResult): void => {
       if (generation !== this.lifecycleGeneration || this.poolTasksStopped) { return; }
       if (result.ok) {
         this.logInfo('Wi-Fi DISABLING pre-armed mihomo from cached active YAML');
@@ -3727,6 +3731,9 @@ export class ProxyManagerImpl implements IProxyManager {
       return false;
     }
     const generation: number = ++this.standbyProbeGeneration;
+    const lifecycle: number = this.lifecycleGeneration;
+    let kernelOwner: number = -1;
+    let kernelStarted: boolean = false;
     const prevMode: ProxyMode = this.mode;
     const configRevisionAtStart: number = this.configRevision;
     this.standbyPrevMixedPort = this.snapshot.mixedPort;
@@ -3786,9 +3793,12 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // NEVER applyWebProxy(): the kernel listens on 127.0.0.1 but ArkWeb is
       // deliberately left untouched, so every page request stays direct.
-      const started: CoreOpResult = await ProxyManagerImpl.startKernelBounded(cfg.configPath);
+      const start: Promise<CoreOpResult> = this.startOwnedKernelBounded(cfg.configPath);
+      kernelOwner = this.kernelStartRevision;
+      const started: CoreOpResult = await start;
+      kernelStarted = started.ok;
       if (this.standbyStartStale(generation)) {
-        // Preempted by a real lifecycle: it owns the kernel/ports from here.
+        // The finally block releases only an orphan still owned by this boot.
         return false;
       }
       if (!started.ok) {
@@ -3823,8 +3833,7 @@ export class ProxyManagerImpl implements IProxyManager {
             await this.fetchGroupMembers(GROUP_FALLBACK));
         }
         if (this.standbyStartStale(generation)) {
-          // Preempted while reading the chain pool: leave teardown to the
-          // lifecycle op that now owns the kernel.
+          // Ownership is checked again by the shared orphan cleanup below.
           return false;
         }
         this.liveChainMembers = chains.slice();
@@ -3867,6 +3876,15 @@ export class ProxyManagerImpl implements IProxyManager {
         this.restoreStandbyPorts();
       }
       return false;
+    } finally {
+      if (kernelStarted && this.standbyStartStale(generation) &&
+        lifecycle === this.lifecycleGeneration && kernelOwner === this.kernelStartRevision &&
+        this.state === ProxyRuntimeState.IDLE && !this.busy && !this.standbyProbeActive &&
+        (generation === this.standbyProbeGeneration || this.standbyProbeStartPromise === null)) {
+        // stopAsync invalidates starts synchronously. Never await it here or
+        // let an old completion stop a replacement native singleton later.
+        void MihomoCore.stopAsync();
+      }
     }
   }
 
@@ -5727,7 +5745,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (names.length <= 1) { return names.slice(); }
     const lastGood: string = this.stickyHealth.getLastGoodNode();
     const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
-      this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now());
+      this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now(),
+      this.getCurrentNetwork().networkKey);
     const alive: Array<string> = [];
     const unprobed: Array<string> = [];
     const failed: Array<string> = [];
@@ -7209,6 +7228,11 @@ export class ProxyManagerImpl implements IProxyManager {
    * latched forever; on timeout the kernel is stopped (the native bridge
    * cancels a pending start) and the caller fails closed.
    */
+  private startOwnedKernelBounded(configPath: string): Promise<CoreOpResult> {
+    this.kernelStartRevision++;
+    return ProxyManagerImpl.startKernelBounded(configPath);
+  }
+
   private static async startKernelBounded(configPath: string): Promise<CoreOpResult> {
     let timer: number = -1;
     const timeoutPromise: Promise<CoreOpResult> = new Promise<CoreOpResult>(
@@ -7459,7 +7483,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!stopped.ok) { return this.failEnable('cannot stop previous kernel instance'); }
     }
     let started: CoreOpResult = reusedStandbyKernel
-      ? { ok: true } : await ProxyManagerImpl.startKernelBounded(configPath);
+      ? { ok: true } : await this.startOwnedKernelBounded(configPath);
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -7477,7 +7501,7 @@ export class ProxyManagerImpl implements IProxyManager {
         if (generation !== this.lifecycleGeneration) {
           return { ok: false, error: 'start canceled' };
         }
-        started = await ProxyManagerImpl.startKernelBounded(configPath);
+        started = await this.startOwnedKernelBounded(configPath);
         if (generation !== this.lifecycleGeneration) {
           return { ok: false, error: 'start canceled' };
         }
@@ -8876,7 +8900,7 @@ export class ProxyManagerImpl implements IProxyManager {
   historicalProbeCosts(mode: ProxyMode): Map<string, number> {
     const costs: Map<string, number> = new Map<string, number>();
     const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
-      mode.toString(), this.poolTopologyFingerprint(), Date.now());
+      mode.toString(), this.poolTopologyFingerprint(), Date.now(), this.getCurrentNetwork().networkKey);
     history.forEach((delay: number, name: string): void => {
       if (this.measuredDelays.has(name) || !this.stickyHealth.eligible(name) ||
         (mode === ProxyMode.CHAINED && !isStrictLandingChainName(name))) { return; }
@@ -9328,8 +9352,10 @@ export class ProxyManagerImpl implements IProxyManager {
     // not starve Wave 1/2 into zero real network probes. Extend only the
     // comparison/proof budget for this pending-transition boot.
     if (initial && this.snapshot.networkTransitionPending === true) {
+      const fallbackUrlReserve: number = this.mode === ProxyMode.CHAINED
+        ? CHAINED_FALLBACK_URL_RESERVE_MS : STARTUP_FALLBACK_RESERVE_MS;
       const minimumWindow: number = STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS +
-        STARTUP_ROUTE_PROOF_RESERVE_MS + STARTUP_FALLBACK_RESERVE_MS;
+        STARTUP_ROUTE_PROOF_RESERVE_MS + fallbackUrlReserve;
       if (wallBudget < minimumWindow) { wallBudget = minimumWindow; }
     }
     const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(operationStartedAt, wallBudget, wallBudget);
@@ -9492,7 +9518,7 @@ export class ProxyManagerImpl implements IProxyManager {
           for (const url of [PRIMARY_PROBE_URL, FALLBACK_PROBE_URL]) {
             if (url === PRIMARY_PROBE_URL && primaryTargets.length === 0) { continue; }
             const targets: Array<string> = url === PRIMARY_PROBE_URL ? primaryTargets : selectedTargets.slice();
-            const reserve: number = url === PRIMARY_PROBE_URL ? STARTUP_FALLBACK_RESERVE_MS : 0;
+            const reserve: number = url === PRIMARY_PROBE_URL ? CHAINED_FALLBACK_URL_RESERVE_MS : 0;
             const result: ScreenedFastProbeResult = await this.probeScreenedChainedWaves(targets, url,
               end, reserve, probeTimeoutMs, comparisonGrace, workers, firstWaveSize, current);
             if (!current()) { return false; }
@@ -9538,8 +9564,8 @@ export class ProxyManagerImpl implements IProxyManager {
             const workers: number = initial && this.snapshot.networkTransitionPending && !this.appForeground
               ? Math.min(concurrency, HIDDEN_HANDOFF_PROBES) : concurrency;
             const remainingWall: number = end - Date.now();
-            const fallbackReserve: number = initial || chained
-              ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS;
+            const fallbackReserve: number = chained ? CHAINED_FALLBACK_URL_RESERVE_MS :
+              (initial ? STARTUP_FALLBACK_RESERVE_MS : AUTO_SELECT_FALLBACK_RESERVE_MS);
             const phaseBudget: number = url === PRIMARY_PROBE_URL
               ? Math.max(0, remainingWall - fallbackReserve) : remainingWall;
             if (phaseBudget <= 0) { continue; }
@@ -11182,10 +11208,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private isRecoverableHandoffError(message: string): boolean {
-    return message.indexOf('新网络的代理出口验证失败') >= 0 ||
-      message.indexOf('网络切换后的代理启动失败') >= 0 ||
-      message.indexOf('网络切换后的出口') >= 0 ||
-      message.indexOf('代理节点/链式出口测速均不可用') >= 0;
+    return isRecoverableStartupFailure(message);
   }
 
   /** Cancel the bounded recoverable-handoff auto-retry and reset its bookkeeping. */
@@ -11323,6 +11346,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.probeScheduler.cancelAll();
       this.silentScreenRunning = false;
       if (this.standbyProbeStartPromise !== null) {
+        MihomoCore.cancelStart();
         this.standbyProbeGeneration++;
         this.standbyProbeStartPromise = null;
       }
