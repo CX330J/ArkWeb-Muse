@@ -295,23 +295,65 @@ function createEnv(options = {}) {
 // 3. Structural fallback: a fixed bottom bar container with icon buttons.
 {
   const env = createEnv({ innerHeight: 814, visualHeight: 455 });
-  const bar = env.makeBar(435, 3);
+  const bar = env.makeBar(435, 4);
   vm.runInNewContext(scripts.IME_BOTTOM_NAV_GUARD_JS, env.context);
   env.window.__museSetImeActive(true);
   assert.equal(bar.style.getPropertyValue('visibility'), 'hidden',
-    'fixed bottom bar with multiple icon buttons is locked as a structural fallback');
+    'fixed bottom bar with >=4 nav buttons is locked as a structural fallback');
   env.window.__museSetImeActive(false);
   assert.equal(bar.style.getPropertyValue('visibility'), '', 'structural bar restores on close');
 }
 {
   const env = createEnv({ innerHeight: 814, visualHeight: 455 });
-  const bar = env.makeBar(435, 3);
+  const bar = env.makeBar(435, 4);
   bar.containsElement = env.editor;
   vm.runInNewContext(scripts.IME_BOTTOM_NAV_GUARD_JS, env.context);
   env.document.activeElement = env.editor;
   env.fire('document:focusin', { target: env.editor });
   assert.equal(bar.style.getPropertyValue('visibility'), '',
     'a fixed bar containing the composer editor is never hidden');
+}
+
+// 3b. Visual-viewport-only keyboard dismissal must restore the nav even while
+//     focus stays inside the editor (native IME height callback absent).
+{
+  const env = createEnv({ innerHeight: 844, visualHeight: 844 });
+  const nav = env.makeNav(760);
+  vm.runInNewContext(scripts.IME_BOTTOM_NAV_GUARD_JS, env.context);
+  env.document.activeElement = env.editor;
+  env.fire('document:focusin', { target: env.editor });
+  assert.equal(nav.style.getPropertyValue('visibility'), 'hidden', 'nav hides before keyboard opens');
+  env.setViewport(814, 455);
+  env.fire('vv:resize');
+  assert.equal(nav.style.getPropertyValue('visibility'), 'hidden', 'nav stays hidden while keyboard is up');
+  env.setViewport(814, 810);
+  env.fire('vv:resize');
+  assert.equal(nav.style.getPropertyValue('visibility'), '',
+    'visual-viewport-only keyboard dismissal restores the nav while focus stays in the editor');
+  assert.equal(env.document.activeElement, env.editor, 'the editor keeps focus across dismissal');
+}
+
+// 3c. A generic toolbar/footer without a real bottom-nav signature is not hidden.
+{
+  const env = createEnv({ innerHeight: 814, visualHeight: 455 });
+  const toolbar = env.makeBar(435, 3);
+  vm.runInNewContext(scripts.IME_BOTTOM_NAV_GUARD_JS, env.context);
+  env.window.__museSetImeActive(true);
+  assert.equal(toolbar.style.getPropertyValue('visibility'), '',
+    'a 3-control fixed toolbar is not a bottom navigation bar');
+  env.window.__museSetImeActive(false);
+}
+
+// 3d. Dialogs/sheets are strictly excluded even when they look like a nav.
+{
+  const env = createEnv({ innerHeight: 814, visualHeight: 455 });
+  const sheetBar = env.makeBar(435, 4);
+  sheetBar.closest = selector => selector && selector.indexOf('dialog') >= 0 ? sheetBar : null;
+  vm.runInNewContext(scripts.IME_BOTTOM_NAV_GUARD_JS, env.context);
+  env.window.__museSetImeActive(true);
+  assert.equal(sheetBar.style.getPropertyValue('visibility'), '',
+    'a docked 4-control sheet toolbar inside a dialog is never hidden');
+  env.window.__museSetImeActive(false);
 }
 
 // 4. Icon snapshot overlays are revoked/suppressed while IME is active.

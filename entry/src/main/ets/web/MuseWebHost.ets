@@ -287,6 +287,62 @@ interface MuseWebThemeReport {
   epoch: number;
 }
 
+/** Live pre-reload safety snapshot read from the retained page itself. */
+interface RetainedPageLiveSafety {
+  hasDraftInput: boolean;
+  hasActiveStream: boolean;
+  isEditing: boolean;
+}
+
+/**
+ * Second, synchronous-in-page safety read taken immediately before a retained
+ * page is reloaded. The background probe may be seconds old; this confirms the
+ * user is not mid-draft, mid-stream or actively editing RIGHT NOW. Returns a
+ * compact `"draft,stream,editing"` string of 0/1 flags ("" on failure, which
+ * callers treat as unsafe).
+ */
+export const RETAINED_PAGE_LIVE_SAFETY_PROBE_SCRIPT: string = [
+  '(function(){try{',
+  'var hasDraftInput=false,hasActiveStream=false,isEditing=false;',
+  'var stream="[aria-busy=true],[data-is-streaming=true],[data-streaming=true],[data-status=streaming],[data-message-status=streaming],button[aria-label*=stop i],button[title*=stop i],button[data-testid*=stop i],[role=button][aria-label*=stop i]";',
+  'try{if(document.querySelector&&document.querySelector(stream)){hasActiveStream=true;}}catch(e){}',
+  'try{var focused=document.activeElement;isEditing=!!(focused&&(focused.isContentEditable===true||(focused.closest&&focused.closest("input,textarea,[contenteditable=true],[role=textbox]"))));}catch(e){}',
+  'var inputs=document.querySelectorAll?document.querySelectorAll("textarea,input,[contenteditable=true],[role=textbox]"):[];',
+  'for(var i=0;i<inputs.length;i++){',
+  'var el=inputs[i];if(!el||el.disabled===true||el.readOnly===true)continue;',
+  'var tag=String(el.tagName||"").toUpperCase();',
+  'var type=String(el.type||"").toLowerCase();',
+  'if(tag==="INPUT"){',
+  'if(type==="hidden"||type==="button"||type==="submit"||type==="reset"||type==="checkbox"||type==="radio"||type==="file"||type==="range"||type==="color"||type==="image"){continue;}',
+  'if(String(el.value||"").trim().length>0){hasDraftInput=true;break;}',
+  '}else if(tag==="TEXTAREA"){',
+  'if(String(el.value||"").trim().length>0){hasDraftInput=true;break;}',
+  '}else{',
+  'if(String(el.textContent||el.value||"").trim().length>0){hasDraftInput=true;break;}',
+  '}',
+  '}',
+  'return (hasDraftInput?1:0)+","+(hasActiveStream?1:0)+","+(isEditing?1:0);',
+  '}catch(e){return "";}})();'
+].join('');
+
+/** Parse the compact live-safety result; null means "unknown" → fail closed. */
+function parseRetainedPageLiveSafety(raw: string): RetainedPageLiveSafety | null {
+  let text: string = raw.trim();
+  if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+    text = text.slice(1, text.length - 1);
+  }
+  const parts: Array<string> = text.split(',');
+  if (parts.length !== 3) {
+    return null;
+  }
+  const safety: RetainedPageLiveSafety = {
+    hasDraftInput: parts[0].trim() === '1',
+    hasActiveStream: parts[1].trim() === '1',
+    isEditing: parts[2].trim() === '1'
+  };
+  return safety;
+}
+
 /** Idle window (ms) after the last touch sample that keeps 120 Hz on. */
 /** Same-URL prefetch throttle (ms); ArkWeb itself honours one per 500 ms. */
 export const PREFETCH_MIN_INTERVAL_MS: number = 500;
@@ -1828,7 +1884,7 @@ export struct MuseWebHost {
         if (normalized !== HANDOFF_RECOVERY_PROBE_RELOAD) {
           return;
         }
-        this.controlledReloadRetainedPage(epoch);
+        this.recheckRetainedPageLiveSafety(epoch);
       }).catch((): void => {
         appLogger.debug(TAG, 'retained page recovery probe skipped');
       });
@@ -1838,11 +1894,39 @@ export struct MuseWebHost {
   }
 
   /**
+   * Re-read live draft/stream/edit state from the retained page before the
+   * controlled reload fires. The earlier probe can be stale; hardcoding the
+   * safety flags would reload over an unsent draft or an active stream.
+   */
+  private recheckRetainedPageLiveSafety(epoch: number): void {
+    if (this.disposed || !this.canTouchController() || !WebEgressGate.isOpen() ||
+      WebEgressGate.generation() !== epoch) {
+      return;
+    }
+    try {
+      this.controller.runJavaScript(RETAINED_PAGE_LIVE_SAFETY_PROBE_SCRIPT)
+        .then((result: string): void => {
+          const safety: RetainedPageLiveSafety | null = parseRetainedPageLiveSafety(result);
+          if (safety === null) {
+            // Unknown safety is unsafe: never reload without a live clean read.
+            appLogger.debug(TAG, 'retained page live safety unavailable');
+            return;
+          }
+          this.controlledReloadRetainedPage(epoch, safety);
+        }).catch((): void => {
+          appLogger.debug(TAG, 'retained page live safety probe skipped');
+        });
+    } catch (err) {
+      appLogger.debug(TAG, 'retained page live safety probe skipped');
+    }
+  }
+
+  /**
    * Single controlled reload of a retained page after a fatal chunk/network
    * failure. Hard-gated by live gate state, same epoch, safe GET Muse URL and
    * foreground visibility; never replays POST/OAuth/API navigations.
    */
-  private controlledReloadRetainedPage(epoch: number): void {
+  private controlledReloadRetainedPage(epoch: number, liveSafety?: RetainedPageLiveSafety): void {
     if (this.disposed || !this.nativeForeground || !this.webSurfaceVisible || isFilePickerActive() ||
       !this.proxyGateReady || !WebEgressGate.isOpen() || !this.canTouchController()) {
       return;
@@ -1854,8 +1938,11 @@ export struct MuseWebHost {
     const current: string = this.currentUrlSafe();
     const safeGetUrl: boolean = isMuseOrigin(current) && this.isRetryableDocument(current) &&
       this.navigation.hasSafeReloadMethod();
+    const unsavedInput: boolean = liveSafety !== undefined && liveSafety.hasDraftInput;
+    const activeStream: boolean = liveSafety !== undefined && liveSafety.hasActiveStream;
+    const editing: boolean = liveSafety !== undefined && liveSafety.isEditing;
     if (!shouldControlledReloadRetainedPage(true, WebEgressGate.isOpen(), true, safeGetUrl,
-      false, false, epoch, this.controlledReloadEpoch)) {
+      unsavedInput || editing, activeStream, epoch, this.controlledReloadEpoch)) {
       return;
     }
     this.controlledReloadEpoch = epoch;

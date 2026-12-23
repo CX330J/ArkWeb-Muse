@@ -209,6 +209,7 @@ import {
   decodeYamlUnicodeEscapes
 } from '../proxy/chain/ChainModel';
 import { attributeChainHealth, PROBE_OFFLINE } from '../proxy/chain/HopAttribution';
+import { STICKY_PROBE_BUDGET_EXHAUSTED } from '../proxy/chain/StickyHealthController';
 import {
   applyStaticFilters,
   applyStaticFiltersNeverEmpty,
@@ -4558,6 +4559,13 @@ export class AppCoordinator {
         ? '完整链路暂不可测，请检查中转和落地配置' : '代理控制接口暂时无响应，请稍后重试');
       return;
     }
+    if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+      // The probe never ran (its own time budget was exhausted before a packet
+      // could be sent). Distinct from offline (-2): never persist a 0 / 超时.
+      this.publish();
+      this.toast('测速预算不足，请稍后重试');
+      return;
+    }
     // Sync back so background rotation + the node list both keep the value.
     this.proxyManager.syncDelayFromExternalProbe(nodeName, delay);
     this.applyNodeDelay(nodeName, delay);
@@ -4892,6 +4900,7 @@ export class AppCoordinator {
       const previous: number = names.length - scanRemaining.length;
       let finished: number = previous;
       let unavailable: number = 0;
+      let budgetExhausted: number = 0;
       let alive: number = 0;
       let lastUpdate: number = 0;
       let firstSuccessPublished: boolean = false;
@@ -4922,13 +4931,19 @@ export class AppCoordinator {
             try { delay = await plan.measure(name); } catch (_) { delay = PROBE_OFFLINE; }
             if (!plan.current()) { return; }
             if (delay === PROBE_OFFLINE) { unavailable++; }
+            else if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+              // Not a node verdict and not offline: the probe never ran.
+              budgetExhausted++;
+              unavailable++;
+            }
             else {
               finished++;
               if (delay > 0) { alive++; }
               collector.record(name, delay);
             }
             const now: number = Date.now();
-            const firstSuccess: boolean = delay !== PROBE_OFFLINE && !firstSuccessPublished;
+            const firstSuccess: boolean = delay !== PROBE_OFFLINE &&
+              delay !== STICKY_PROBE_BUDGET_EXHAUSTED && !firstSuccessPublished;
             if (finished < names.length && (firstSuccess || now - lastUpdate >= 200)) {
               lastUpdate = now;
               if (firstSuccess) { firstSuccessPublished = true; }
@@ -4937,7 +4952,7 @@ export class AppCoordinator {
               if (collector.hasPending()) { this.flushPingBatch(collector); }
               else { this.publish(); }
             }
-          }, this.proxyManager.screeningMode() === ProxyMode.CHAINED);
+          }, this.proxySnapshot.mode === ProxyMode.CHAINED);
         if (!plan.current()) {
           const reason: string = stopped() ? '测速已停止' : plan.stopReason();
           this.batchTestStatusText = stopped() && finished === 0 ? reason :
@@ -4947,8 +4962,9 @@ export class AppCoordinator {
         }
         if (collector.hasPending()) { this.flushPingBatch(collector); }
         if (unavailable > 0) {
-          this.batchTestStatusText = finished === 0 ? '控制接口暂不可用，请稍后重试' :
-            '已测 ' + finished.toString() + '/' + names.length.toString() + ' · 未完成 ' + unavailable.toString();
+          this.batchTestStatusText = finished === 0
+            ? (budgetExhausted > 0 ? '测速预算不足，请稍后重试' : '控制接口暂不可用，请稍后重试')
+            : '已测 ' + finished.toString() + '/' + names.length.toString() + ' · 未完成 ' + unavailable.toString();
         } else if (previous > 0) {
           // Keep historical coverage separate from this network's fresh sample count.
           this.batchTestStatusText = '累计已测 ' + finished.toString() + '/' + names.length.toString() +
@@ -5045,6 +5061,11 @@ export class AppCoordinator {
   }
 
   private applyNodeDelay(nodeName: string, delayMs: number): void {
+    // Offline (-2) and budget-exhausted (-3) are NOT node verdicts: a probe
+    // that never ran must never paint a red 0 ms 超时 row.
+    if (delayMs === PROBE_OFFLINE || delayMs === STICKY_PROBE_BUDGET_EXHAUSTED) {
+      return;
+    }
     const delays: Map<string, number> = new Map<string, number>();
     // Probe timeout (-1) is stored as 0 (超时), distinct from 未测速 (-1).
     delays.set(nodeName, delayMs < 0 ? 0 : delayMs);
@@ -6190,7 +6211,8 @@ export class AppCoordinator {
           if (!current()) { return PROBE_OFFLINE; }
           const delay: number = await this.proxyManager.probeDelay(name, url, timeoutMs, false, pendingProbes);
           if (!current()) { return PROBE_OFFLINE; }
-          if (delay !== PROBE_OFFLINE && (delay > 0 || !measured.has(name))) { measured.set(name, delay); }
+          if (delay !== PROBE_OFFLINE && delay !== STICKY_PROBE_BUDGET_EXHAUSTED &&
+            (delay > 0 || !measured.has(name))) { measured.set(name, delay); }
           return delay;
         }, token, undefined, undefined, (progress: ScreeningProgress): void => {
           if (!current()) { return; }

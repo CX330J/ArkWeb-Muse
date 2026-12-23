@@ -35,6 +35,13 @@ export class WebEgressGate {
   private static waiting: boolean = false;
   /** Absolute ms deadline of the current native pause window; 0 = none. */
   static handoffWaitDeadlineAt: number = 0;
+  /**
+   * Epoch at which the current handoff already exhausted its one bounded pause
+   * window. A repeated beginHandoff() for that same epoch must stay hard-blocked
+   * instead of re-arming a fresh 15 s wait. A successful open() clears it; any
+   * real epoch advance (block() while a route/pause is live) makes it stale.
+   */
+  private static handoffExpiredEpoch: number = -1;
   private static epoch: number = 0;
   private static openedOnce: boolean = false;
   private static coldAttempted: boolean = false;
@@ -118,6 +125,9 @@ export class WebEgressGate {
     // not keep reporting a paused route after that window has passed.
     if (WebEgressGate.handoffWaitDeadlineAt > 0 &&
       Date.now() >= WebEgressGate.handoffWaitDeadlineAt) {
+      // Remember this epoch: the one allowed pause window is spent. Later
+      // beginHandoff() calls for the same epoch must hard-block, never re-arm.
+      WebEgressGate.handoffExpiredEpoch = WebEgressGate.epoch;
       WebEgressGate.waiting = false;
       WebEgressGate.pausedRouteKey = '';
       WebEgressGate.pausedPort = -1;
@@ -182,6 +192,12 @@ export class WebEgressGate {
           return;
         }
         if (failure !== undefined) {
+          if (WebEgressGate.ingressAttempt === attempt) {
+            // applyProxyOverride failure/timeout is a fail-closed event: tear
+            // down any native route and keep the transport barrier armed until
+            // a later initialize() succeeds.
+            WebEgressGate.block();
+          }
           reject(failure);
           return;
         }
@@ -283,6 +299,16 @@ export class WebEgressGate {
     if (WebEgressGate.isWaitingForRoute()) {
       return;
     }
+    // The 15 s handoff window is one-shot. If this same transition already hit
+    // its native hard-stop deadline, AppCoordinator/managers may keep calling
+    // beginHandoff() until a verified route opens. Re-arming would extend the
+    // paused old-route window indefinitely, so stay hard-blocked instead.
+    if (WebEgressGate.handoffExpiredEpoch >= 0 &&
+      WebEgressGate.handoffExpiredEpoch === WebEgressGate.epoch) {
+      WebEgressGate.block();
+      appLogger.info('WebEgressGate', 'handoff window already expired; staying blocked');
+      return;
+    }
     WebEgressGate.epoch++;
     WebEgressGate.notifyEpochChange();
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
@@ -304,6 +330,29 @@ export class WebEgressGate {
    */
   static open(proxyRequired: boolean, mixedPort: number, directNetworkId: number, key: string = ''): boolean {
     if (!WebEgressGate.ingressApplied) {
+      return false;
+    }
+    // The loopback listener is process-owned and may restart on a different
+    // ephemeral port (renderer/account reset). ArkWeb's applied override still
+    // points at the dead port, so routing here would fail open. Detect the
+    // drift, re-arm the barrier and reapply the override asynchronously.
+    let livePort: number = 0;
+    try {
+      livePort = mihomoNative.webEgressPort();
+    } catch (err) {
+      livePort = 0;
+    }
+    if (!Number.isInteger(livePort) || livePort <= 0 || livePort > 65535) {
+      WebEgressGate.block();
+      return false;
+    }
+    if (livePort !== WebEgressGate.port) {
+      WebEgressGate.port = livePort;
+      WebEgressGate.block();
+      WebEgressGate.reapplyProxyOverride().catch((err: Object): void => {
+        appLogger.error('WebEgressGate', 'proxy override reapply after ingress restart failed');
+      });
+      appLogger.warn('WebEgressGate', 'native ingress restarted; reapplying proxy override');
       return false;
     }
     if (proxyRequired && !WebEgressGate.advancedSecurityReady()) {
@@ -370,6 +419,8 @@ export class WebEgressGate {
     }
     WebEgressGate.openedRouteKey = proxyRequired ? key : '';
     WebEgressGate.openedOnce = true;
+    // A verified route has opened: the spent handoff window no longer latches.
+    WebEgressGate.handoffExpiredEpoch = -1;
     if (opened && WebEgressGate.lastOpenedPort !== port) {
       WebEgressGate.lastOpenedPort = port;
       appLogger.info('WebEgressGate', 'route opened mode=' + (port === 0 ? 'direct' : 'proxy')

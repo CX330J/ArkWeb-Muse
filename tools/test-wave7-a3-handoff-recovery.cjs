@@ -198,6 +198,9 @@ const Host = helperModule.exports.Host;
         scripts.push(script);
         return Promise.resolve(script.indexOf('__museHandoffFatal') >= 0 ? '"2"' : '1');
       } },
+      // The live safety re-read is a separate second probe; this harness only
+      // exercises the first probe → reload handoff, so promote directly.
+      recheckRetainedPageLiveSafety(epoch) { this.controlledReloadRetainedPage(epoch); },
       controlledReloadRetainedPage(epoch) { reloads.push(epoch); }
     });
     h.signalRetainedPageRecovery(true, 5);

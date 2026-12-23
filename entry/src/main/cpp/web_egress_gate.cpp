@@ -123,7 +123,8 @@ bool CurrentLocked(const Gate &gate, const Route &route)
     return gate.route.epoch == route.epoch && gate.route.upstreamPort >= 0;
 }
 
-// A repeated proxy handoff can extend the pause while a worker is asleep.
+// A worker waits out the paused window, but the window itself is bounded:
+// repeated handoffs must never slide `resumeBy` forward.
 bool WaitForApproval(Gate &gate, std::unique_lock<std::mutex> &lock, const Route &route, int64_t deadline)
 {
     while (gate.waitingForRoute && gate.route.epoch == route.epoch) {
@@ -1592,11 +1593,24 @@ void BlockWebEgressGate(bool handoff)
 {
     Gate &gate = State();
     std::lock_guard<std::mutex> lock(gate.mutex);
-    if (handoff && (gate.route.upstreamPort > 0 || gate.pausedProxyPort > 0)) {
-        if (gate.route.upstreamPort > 0) {
-            gate.pausedProxyPort = gate.route.upstreamPort;
+    const int64_t now = NowMs();
+    if (handoff && gate.pausedProxyPort > 0) {
+        // Re-entrant handoff during an existing paused proxy window. The
+        // 15 s pause is a one-shot, fail-closed budget: never slide the
+        // original deadline forward. Once it has elapsed, hard-block now so
+        // repeated gate refreshes cannot extend the old-route window.
+        if (gate.resumeBy <= 0 || now >= gate.resumeBy) {
+            BlockLocked(gate);
+            return;
         }
-        gate.resumeBy = NowMs() + HANDOFF_WAIT_MS;
+        gate.route.upstreamPort = -1;
+        gate.waitingForRoute = true;
+        gate.routeChanged.notify_all();
+        return;
+    }
+    if (handoff && gate.route.upstreamPort > 0) {
+        gate.pausedProxyPort = gate.route.upstreamPort;
+        gate.resumeBy = now + HANDOFF_WAIT_MS;
         gate.route.upstreamPort = -1;
         gate.waitingForRoute = true;
         gate.routeChanged.notify_all();

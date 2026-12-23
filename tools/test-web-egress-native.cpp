@@ -1020,6 +1020,36 @@ void TestWatchdogExpiryReopen(int gate, FixtureServer &proxy, const std::string 
         "drain poll never receives a negative timeout across watchdog expiry and reopen");
 }
 
+// A repeated handoff during an existing paused proxy window must never slide
+// the original 15 s hard-stop forward. Re-arming it would extend the paused
+// old-route window indefinitely.
+void TestHandoffReArmNeverExtendsDeadline(int gate, FixtureServer &proxy, const std::string &authority)
+{
+    muse::BlockWebEgressGate();
+    Require(muse::OpenWebEgressGate(proxy.port, 0), "re-arm fixture opens a verified proxy");
+    const int proxyBefore = proxy.accepted.load();
+    muse::BlockWebEgressGate(true);
+    const int waiting = Dial(gate);
+    const std::string handshake = "CONNECT " + authority + " HTTP/1.1\r\n\r\n";
+    Require(waiting >= 0 && Send(waiting, handshake), "re-arm fixture queues a CONNECT during pause");
+    pollfd pending{waiting, POLLIN, 0};
+    const int quietMs = std::max(1, std::min(100, HANDOFF_WAIT_MS / 4));
+    Require(poll(&pending, 1, quietMs) == 0, "re-arm fixture holds the CONNECT before deadline");
+    // Cross roughly half of the ORIGINAL window, then repeat the handoff.
+    usleep(static_cast<useconds_t>(HANDOFF_WAIT_MS / 2) * 1000);
+    muse::BlockWebEgressGate(true);
+    Require(poll(&pending, 1, HANDOFF_PROBE_MS) == 0,
+        "repeated handoff still holds the tunnel before the original deadline");
+    // Only the REMAINING half (plus margin) may elapse. If the repeat had slid
+    // the deadline forward, the tunnel would still be open here.
+    const int remainingMs = HANDOFF_WAIT_MS / 2 + std::max(500, HANDOFF_WAIT_MS / 10);
+    Require(poll(&pending, 1, remainingMs) > 0 && AtClosed(waiting),
+        "repeated handoff never extends the original 15 s hard-stop");
+    Require(proxy.accepted.load() == proxyBefore, "bounded re-arm never reaches the proxy");
+    Require(muse::OpenWebEgressGate(proxy.port, 0), "reopen after bounded re-arm publishes a new route");
+    close(waiting);
+}
+
 #ifdef MUSE_TEST_LISTENER_FAULTS
 void TestListenerFaults()
 {
@@ -1237,6 +1267,7 @@ int main()
     TestDirectHeaders(gate);
     TestNoPortHandoffDeadline(gate, authority);
     TestWatchdogExpiryReopen(gate, *proxy, authority);
+    TestHandoffReArmNeverExtendsDeadline(gate, *proxy, authority);
     int constrained[2] = {-1, -1};
     Require(socketpair(AF_UNIX, SOCK_STREAM, 0, constrained) == 0,
         "create constrained send-loop test sockets");
@@ -1306,17 +1337,9 @@ int main()
     muse::BlockWebEgressGate(true);
     Require(Send(waiting, "hold"), "queue data on a protected tunnel");
     Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0, "no forwarding while revalidation is pending");
-#ifdef MUSE_TEST_LISTENER_FAULTS
-    const int pauseHoldMs = std::max(1, HANDOFF_WAIT_MS * 3 / 4);
-    // Cross the original deadline but remain within the renewed one.
-    Require(poll(&held, 1, pauseHoldMs) == 0, "original pause keeps the proxy tunnel alive");
-#endif
     muse::BlockWebEgressGate(true);
     Require(poll(&held, 1, HANDOFF_PROBE_MS) == 0,
         "second handoff keeps the protected tunnel paused");
-#ifdef MUSE_TEST_LISTENER_FAULTS
-    Require(poll(&held, 1, pauseHoldMs) == 0, "refreshed pause survives the original resume deadline");
-#endif
     Require(muse::OpenWebEgressGate(proxy->port, 0) && Read(waiting) == "hold" &&
         proxy->accepted == oldProxyCount + 1, "same approved proxy resumes original tunnel after two pauses");
     const std::string wsFrame = "GET /stream HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
