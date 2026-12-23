@@ -93,6 +93,7 @@ import {
   isEmergencyFailoverReason,
   isLifecycleKernelOwned,
   isPortConflictError,
+  isRecoverableStartupFailure,
   resetRouteProjection,
   shouldAutoRecoverKernel,
   shouldCloseConnectionsOnSwitch
@@ -11182,10 +11183,7 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   private isRecoverableHandoffError(message: string): boolean {
-    return message.indexOf('新网络的代理出口验证失败') >= 0 ||
-      message.indexOf('网络切换后的代理启动失败') >= 0 ||
-      message.indexOf('网络切换后的出口') >= 0 ||
-      message.indexOf('代理节点/链式出口测速均不可用') >= 0;
+    return isRecoverableStartupFailure(message);
   }
 
   /** Cancel the bounded recoverable-handoff auto-retry and reset its bookkeeping. */

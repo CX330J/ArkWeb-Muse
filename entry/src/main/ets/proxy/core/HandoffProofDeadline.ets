@@ -39,7 +39,9 @@ export class HandoffProofDeadline {
   }
 
   finish(): void {
-    const wasExpired: boolean = this.expired;
+    const budget: number = this.reserveReady ? this.withReserveMs : this.hardMs;
+    const wasExpired: boolean = this.expired ||
+      (!this.closed && Date.now() >= this.started + budget);
     this.closed = true;
     this.cancels.clear();
     this.clearTimer();
