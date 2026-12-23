@@ -67,15 +67,15 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
   assert.equal(gate.open(true, 17890, 0, 'verified-cellular'), true);
   assert.equal(forwarded, 4, 'a repeated open never duplicates requests');
   console.log('PASS direct cut followed by one verified proxy release, four queued requests delivered once');
-  for (const [proxy, key, expected] of [
-    [true, 'verified-cellular', ['pause', 'proxy']],
-    [true, 'changed-route', ['pause', 'block', 'proxy']],
-    [true, '', ['pause', 'block', 'proxy']],
-    [false, '', ['pause', 'block', 'direct']]
+  for (const [proxy, key, expected, expectedOpen] of [
+    [true, 'verified-cellular', ['pause', 'proxy'], true],
+    [true, 'changed-route', ['pause', 'block', 'proxy'], true],
+    [true, '', ['pause', 'block'], false],
+    [false, '', ['pause', 'block', 'direct'], true]
   ]) {
     events.length = 0; gate.beginHandoff(); enqueue();
     const beforeForwarded = forwarded, beforeDropped = dropped;
-    assert.equal(gate.open(proxy, 17890, 74, key), true);
+    assert.equal(gate.open(proxy, 17890, 74, key), expectedOpen);
     assert.deepEqual(events, expected);
     assert.equal(forwarded - beforeForwarded, expected.includes('block') ? 0 : 1);
     assert.equal(dropped - beforeDropped, expected.includes('block') ? 1 : 0);
@@ -86,7 +86,8 @@ process.on('beforeExit', () => { if (!complete && !process.exitCode) throw Error
     const before = forwarded;
     events.length = 0; gate.beginHandoff(); enqueue();
     if (kind === 'invalid') assert.equal(gate.open(true, -1, 31, 'valid'), false);
-    if (kind === 'empty') assert.equal(gate.open(true, 17890, 0, ''), true);
+    if (kind === 'empty') assert.equal(gate.open(true, 17890, 0, ''), false,
+      'a proxy route without a verified key fails closed');
     if (kind === 'denied') {
       deny = true; assert.equal(gate.open(true, 17890, 0, 'valid'), false); deny = false;
     }

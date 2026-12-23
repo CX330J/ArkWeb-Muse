@@ -8,6 +8,10 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import mihomoNative from 'libmihomo.so';
 import { appLogger } from '../../core/logging/SafeLogger';
 
+/** Mirrors native HANDOFF_WAIT_MS (web_egress_gate.cpp): the paused handoff
+ * window after which the native watchdog hard-blocks the paused route. */
+export const HANDOFF_WAIT_MS: number = 15000;
+
 /** Leaf identity is deliberately absent: selector changes preserve established tunnels. */
 export function stableProxyIngressKey(mixedPort: number, networkEpoch: number,
   lifecycleGeneration: number, verified: boolean): string {
@@ -22,11 +26,15 @@ export class WebEgressGate {
   private static port: number = 0;
   private static ingressApplied: boolean = false;
   private static initializing: Promise<void> | null = null;
+  private static cancelIngress: (() => void) | null = null;
+  private static ingressAttempt: number = 0;
   private static lastOpenedPort: number = -1;
   private static openedRouteKey: string = '';
   private static pausedRouteKey: string = '';
   private static pausedPort: number = -1;
   private static waiting: boolean = false;
+  /** Absolute ms deadline of the current native pause window; 0 = none. */
+  static handoffWaitDeadlineAt: number = 0;
   private static epoch: number = 0;
   private static openedOnce: boolean = false;
   private static coldAttempted: boolean = false;
@@ -56,6 +64,7 @@ export class WebEgressGate {
     WebEgressGate.coldApproved = false;
     WebEgressGate.cancelCold = cancel;
     WebEgressGate.waiting = true;
+    WebEgressGate.handoffWaitDeadlineAt = 0;
     appLogger.info('WebEgressGate', 'cold navigation warmup transport=proxy ready=0');
     return true;
   }
@@ -104,7 +113,18 @@ export class WebEgressGate {
   }
 
   static isWaitingForRoute(): boolean {
-    return WebEgressGate.waiting;
+    if (!WebEgressGate.waiting) { return false; }
+    // The native PauseWatchdog hard-blocks once HANDOFF_WAIT_MS elapses. Do
+    // not keep reporting a paused route after that window has passed.
+    if (WebEgressGate.handoffWaitDeadlineAt > 0 &&
+      Date.now() >= WebEgressGate.handoffWaitDeadlineAt) {
+      WebEgressGate.waiting = false;
+      WebEgressGate.pausedRouteKey = '';
+      WebEgressGate.pausedPort = -1;
+      WebEgressGate.handoffWaitDeadlineAt = 0;
+      return false;
+    }
+    return true;
   }
 
   static isProtected(): boolean {
@@ -129,19 +149,50 @@ export class WebEgressGate {
     const attempt: Promise<void> = WebEgressGate.applyIngress();
     WebEgressGate.initializing = attempt;
     const release = (): void => {
-      WebEgressGate.initializing = null;
+      if (WebEgressGate.initializing === attempt) {
+        WebEgressGate.initializing = null;
+      }
     };
     attempt.then(release, release);
     return attempt;
   }
 
+  /** A browser reset invalidates the last acknowledgement and any pending IPC.
+   * Re-reads native webEgressPort() and reapplies the loopback override. */
+  static reapplyProxyOverride(): Promise<void> {
+    WebEgressGate.block(true);
+    return WebEgressGate.initialize();
+  }
+
   private static applyIngress(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      const attempt: number = ++WebEgressGate.ingressAttempt;
       WebEgressGate.ingressApplied = false;
+      let settled: boolean = false;
+      let timer: number = -1;
+      const finish = (failure?: Error): void => {
+        if (settled) { return; }
+        settled = true;
+        if (timer >= 0) { clearTimeout(timer); timer = -1; }
+        if (WebEgressGate.ingressAttempt === attempt) {
+          WebEgressGate.cancelIngress = null;
+        }
+        if (WebEgressGate.ingressAttempt !== attempt) {
+          reject(new Error('本地网络保护入口已重置'));
+          return;
+        }
+        if (failure !== undefined) {
+          reject(failure);
+          return;
+        }
+        WebEgressGate.ingressApplied = true;
+        resolve();
+        appLogger.info('WebEgressGate', 'ingress ready=1');
+      };
       try {
         const port: number = mihomoNative.webEgressPort();
         if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-          reject(new Error('本地网络保护入口启动失败'));
+          finish(new Error('本地网络保护入口启动失败'));
           return;
         }
         WebEgressGate.port = port;
@@ -151,47 +202,48 @@ export class WebEgressGate {
         // One HTTP proxy also tunnels HTTPS with CONNECT. Never install
         // DIRECT fallback or bypass rules, including localhost defaults.
         config.insertProxyRule('http://127.0.0.1:' + port.toString());
-        let settled: boolean = false;
-        const fail = (message: string): void => {
-          if (settled) { return; }
-          settled = true;
-          WebEgressGate.ingressApplied = false;
-          reject(new Error(message));
-          try {
-            WebEgressGate.block();
-          } catch (err) {
-            appLogger.error('WebEgressGate', 'native block failed');
-          }
+        WebEgressGate.cancelIngress = (): void => {
+          finish(new Error('本地网络保护入口已重置'));
         };
-        const timer: number = setTimeout((): void => {
-          fail('本地网络保护入口配置超时');
+        timer = setTimeout((): void => {
+          finish(new Error('本地网络保护入口配置超时'));
         }, 5000);
         try {
           // The SDK also supports a no-argument success notification.
           webview.ProxyController.applyProxyOverride(config, (error?: BusinessError): void => {
-            if (settled) { return; }
-            clearTimeout(timer);
-            if (error !== undefined && error !== null) {
-              fail('本地网络保护入口配置失败');
+            if (WebEgressGate.ingressAttempt !== attempt) {
+              finish(new Error('本地网络保护入口已重置'));
               return;
             }
-            settled = true;
-            WebEgressGate.ingressApplied = true;
-            appLogger.info('WebEgressGate', 'ingress ready=1');
-            resolve();
+            if (error !== undefined && error !== null) {
+              finish(new Error('本地网络保护入口配置失败'));
+              return;
+            }
+            finish();
           });
         } catch (err) {
-          clearTimeout(timer);
-          fail('本地网络保护入口配置失败');
+          finish(new Error('本地网络保护入口配置失败'));
         }
       } catch (err) {
-        reject(new Error('本地网络保护模块不可用'));
+        finish(new Error('本地网络保护模块不可用'));
       }
     });
   }
 
-  /** Native and synchronous: invalidates socket workers before returning. */
-  static block(): void {
+  /** Native and synchronous: invalidates socket workers before returning.
+   * `browserReset` also invalidates the ArkWeb override acknowledgement and
+   * any pending applyProxyOverride IPC so reapplyProxyOverride() starts fresh. */
+  static block(browserReset: boolean = false): void {
+    if (browserReset) {
+      WebEgressGate.ingressAttempt++;
+      WebEgressGate.ingressApplied = false;
+      WebEgressGate.initializing = null;
+      const cancelIngress: (() => void) | null = WebEgressGate.cancelIngress;
+      WebEgressGate.cancelIngress = null;
+      if (cancelIngress !== null) {
+        cancelIngress();
+      }
+    }
     let epochChanged: boolean = false;
     if (WebEgressGate.isOpen() || WebEgressGate.waiting || WebEgressGate.coldPort > 0) {
       WebEgressGate.epoch++;
@@ -203,6 +255,7 @@ export class WebEgressGate {
     WebEgressGate.coldKey = '';
     WebEgressGate.coldApproved = false;
     WebEgressGate.waiting = false;
+    WebEgressGate.handoffWaitDeadlineAt = 0;
     // Native may already own sockets even if ArkTS has not learned its port.
     // Always close it; clear the local projection even when native throws.
     const wasOpen: boolean = WebEgressGate.lastOpenedPort >= 0;
@@ -225,13 +278,16 @@ export class WebEgressGate {
     if (WebEgressGate.coldPort > 0) { WebEgressGate.block(); }
     // A second raw network event can arrive while the same handoff is already
     // paused. Keep the original paused route/streams; a repeated native block
-    // can otherwise turn the pause into a destructive close.
-    if (WebEgressGate.waiting) {
+    // can otherwise turn the pause into a destructive close. An expired native
+    // wait window is not a live pause, so it may be re-armed.
+    if (WebEgressGate.isWaitingForRoute()) {
       return;
     }
     WebEgressGate.epoch++;
     WebEgressGate.notifyEpochChange();
     WebEgressGate.waiting = WebEgressGate.ingressApplied;
+    WebEgressGate.handoffWaitDeadlineAt = WebEgressGate.waiting
+      ? Date.now() + HANDOFF_WAIT_MS : 0;
     WebEgressGate.pausedRouteKey = WebEgressGate.openedRouteKey;
     WebEgressGate.pausedPort = WebEgressGate.lastOpenedPort;
     WebEgressGate.openedRouteKey = '';
@@ -264,6 +320,11 @@ export class WebEgressGate {
       WebEgressGate.block();
       return false;
     }
+    if (proxyRequired && key.length === 0) {
+      // A proxy route without a verified stable ingress key must fail closed.
+      WebEgressGate.block();
+      return false;
+    }
     if (WebEgressGate.coldPort > 0) {
       if (!proxyRequired || port !== WebEgressGate.coldPort || key !== WebEgressGate.coldKey ||
         !WebEgressGate.coldApproved) { WebEgressGate.block(); return false; }
@@ -276,12 +337,13 @@ export class WebEgressGate {
     // a different ingress or network must retain the strict hard-cut policy.
     // With no paused proxy route, only unsent queued requests can survive;
     // let their first verified proxy route release them without a second cut.
+    const waiting: boolean = WebEgressGate.isWaitingForRoute();
     const canResume: boolean = proxyRequired && key.length > 0 &&
       (WebEgressGate.pausedPort <= 0 ||
         (key === WebEgressGate.pausedRouteKey && port === WebEgressGate.pausedPort));
     const routeChanged: boolean = WebEgressGate.lastOpenedPort > 0 &&
       WebEgressGate.openedRouteKey !== key;
-    if ((WebEgressGate.waiting && !canResume) || routeChanged) {
+    if ((waiting && !canResume) || routeChanged) {
       WebEgressGate.block();
     }
     let opened: boolean = false;
@@ -295,6 +357,7 @@ export class WebEgressGate {
     WebEgressGate.waiting = false;
     WebEgressGate.pausedRouteKey = '';
     WebEgressGate.pausedPort = -1;
+    WebEgressGate.handoffWaitDeadlineAt = 0;
     if (!opened) {
       WebEgressGate.block();
       return false;

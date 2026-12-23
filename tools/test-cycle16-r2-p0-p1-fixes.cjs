@@ -58,7 +58,7 @@ test('override errors, throws, timeout and late callbacks keep ingress closed un
   }, { AppStorage, setTimeout(fn) { timers.set(++seq, fn); return seq; }, clearTimeout(id) { timers.delete(id); } });
   function closed() {
     assert.equal(gate.isProtected(), false);
-    assert.equal(gate.open(true, 31000, 1), false);
+    assert.equal(gate.open(true, 31000, 1, 'cycle16-route'), false);
     assert.equal(gate.open(false, 0, 1), false);
     assert.equal(gate.isOpen(), false);
     assert.equal(routes, 0);
@@ -68,7 +68,9 @@ test('override errors, throws, timeout and late callbacks keep ingress closed un
   closed();
   callbacks[0]({ code: 401 });
   await assert.rejects(first);
-  assert.ok(blocks >= 2);
+  // The native route is blocked once before applyProxyOverride. A failed
+  // acknowledgement leaves it blocked (no second redundant block needed).
+  assert.ok(blocks >= 1);
   assert.equal(timers.size, 0);
   callbacks[0]();
   closed();
@@ -85,10 +87,10 @@ test('override errors, throws, timeout and late callbacks keep ingress closed un
   await retry;
   assert.equal(gate.isProtected(), true);
   advancedSecurity = false;
-  assert.equal(gate.open(true, 31000, 1), false, 'protected ingress still needs advanced security');
+  assert.equal(gate.open(true, 31000, 1, 'cycle16-route'), false, 'protected ingress still needs advanced security');
   assert.equal(routes, 0);
   advancedSecurity = true;
-  assert.equal(gate.open(true, 31000, 1), true);
+  assert.equal(gate.open(true, 31000, 1, 'cycle16-route'), true);
   assert.equal(routes, 1);
 });
 
