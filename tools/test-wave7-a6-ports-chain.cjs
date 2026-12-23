@@ -223,3 +223,74 @@ test('validator retains depth/dangling checks and handles long acyclic graphs wi
   pairs[9999] = chainPair('t9999', 'l9999', 't5000');
   assert.equal(validate(pairs).filter(issue => issue.code === validator.ISSUE_DIALER_PROXY_CYCLE).length, 5000);
 });
+
+function diagnosticsFixture() {
+  const files = new Map();
+  const fileIo = {
+    OpenMode: { CREATE: 1, READ_WRITE: 2, TRUNC: 4 },
+    async open(file) { return { fd: file }; },
+    async write(fd, data) { files.set(fd, data); return Buffer.byteLength(data); },
+    async close() {}, async fsync() {},
+    async readText(file) { if (!files.has(file)) throw Error('ENOENT'); return files.get(file); },
+    async unlink(file) { files.delete(file); },
+    async rename(from, to) { files.set(to, files.get(from)); files.delete(from); }
+  };
+  // No real timers or disk IO; flush still executes the real persistence queue.
+  return { files, ...load('proxy/core/ProxyDiagnostics', { '@kit.CoreFileKit': { fileIo } },
+    { setTimeout: () => 1, clearTimeout() {} }) };
+}
+
+test('diagnostic stages accept only anonymous policy tags with conservative aliases', () => {
+  const { classifyDiagStage } = diagnosticsFixture();
+  for (const stage of ['DNS', 'TRANSIT_DIAL', 'LANDING_CONNECT', 'TARGET_TLS',
+    'BUDGET_EXHAUSTED', 'CANCELED', 'OFFLINE']) {
+    assert.equal(classifyDiagStage(stage), stage);
+    assert.equal(classifyDiagStage(' ' + stage.toLowerCase() + ' '), stage);
+  }
+  assert.equal(classifyDiagStage('FRONT_FAIL'), 'TRANSIT_DIAL');
+  assert.equal(classifyDiagStage('EXIT_OR_TRANSIT_FAIL'), 'LANDING_CONNECT');
+  assert.equal(classifyDiagStage('cancelled'), 'CANCELED');
+  for (const raw of ['', 'unknown', 'timeout', 'TLS', 'TRANSIENT', 'OK', 'my-node',
+    'DNS https://user:credential@fixture.invalid', 'TARGET_TLS password=fixture-value',
+    'OFFLINE\nprivate-node', '203.0.113.7', 'TRANSIT_DIAL:my-node']) {
+    assert.equal(classifyDiagStage(raw), undefined, 'never infer from private or ambiguous text');
+  }
+});
+
+test('diagnostic stages survive record/list/export/persist/hydrate without leaking raw hints', async () => {
+  const fixture = diagnosticsFixture();
+  const { ProxyDiagnostics: store, files, PROXY_DIAG_FILENAME: filename } = fixture;
+  await store.configure('/fixture');
+  const stages = ['DNS', 'TRANSIT_DIAL', 'LANDING_CONNECT', 'TARGET_TLS',
+    'BUDGET_EXHAUSTED', 'CANCELED', 'OFFLINE'];
+  for (const stage of stages) {
+    store.record('control_fail', false, -1, 10, 'https://user:credential@fixture.invalid', stage);
+  }
+  store.record('control_fail', false, -1, 0, '', 'private-node');
+  store.record('control_fail', false, -1, 0, '', 'TARGET_TLS password=fixture-value');
+  store.record('control_fail', false, -1, 0, 'offline');
+  assert.equal(store.list()[0].stage, 'OFFLINE', 'legacy policy-tag callers are classified');
+  assert.equal(store.list()[1].stage, undefined);
+  assert.equal(store.list()[2].stage, undefined);
+  const exported = store.exportText();
+  for (const stage of stages) assert.ok(exported.includes('stage=' + stage));
+  assert.doesNotMatch(exported, /fixture\.invalid|credential|private-node|password/);
+  const snapshot = store.list();
+  await store.flush();
+  const disk = files.get('/fixture' + filename);
+  assert.doesNotMatch(disk, /fixture\.invalid|credential|private-node|password/);
+  assert.deepEqual(JSON.parse(disk.split('\n')[0]).stage, 'DNS');
+  await store.configure('');
+  await store.configure('/fixture');
+  assert.deepEqual(store.list(), snapshot);
+  const legacy = JSON.stringify({ ts: 1, event: 'control_fail', ok: false, detail: 'offline' });
+  const tampered = JSON.stringify({ ts: 2, event: 'control_fail', ok: false, detail: '',
+    stage: 'DNS https://credential@fixture.invalid' });
+  const nonString = JSON.stringify({ ts: 3, event: 'control_fail', ok: false, stage: { raw: 'private' } });
+  files.set('/legacy' + filename, [legacy, tampered, nonString].join('\n'));
+  await store.configure('/legacy');
+  assert.deepEqual(store.list().map(row => row.stage), [undefined, undefined, 'OFFLINE']);
+  store.record('control_fail', false);
+  await store.flush();
+  assert.doesNotMatch(files.get('/legacy' + filename), /credential|fixture\.invalid|private/);
+});

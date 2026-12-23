@@ -62,6 +62,27 @@ const ALLOWED_EVENTS: Set<string> = new Set<string>([
   'kernel_recovery_fail'
 ]);
 
+export type ProxyDiagStage = 'DNS' | 'TRANSIT_DIAL' | 'LANDING_CONNECT' | 'TARGET_TLS' |
+  'BUDGET_EXHAUSTED' | 'CANCELED' | 'OFFLINE';
+
+// Accept explicit policy tags only. Never parse or retain free-form errors,
+// URLs or node labels to infer a stage. Unknown evidence stays unclassified.
+export function classifyDiagStage(tag: string): ProxyDiagStage | undefined {
+  switch (tag.trim().toUpperCase()) {
+    case 'DNS': return 'DNS';
+    case 'TRANSIT_DIAL':
+    case 'FRONT_FAIL': return 'TRANSIT_DIAL';
+    case 'LANDING_CONNECT':
+    case 'EXIT_OR_TRANSIT_FAIL': return 'LANDING_CONNECT';
+    case 'TARGET_TLS': return 'TARGET_TLS';
+    case 'BUDGET_EXHAUSTED': return 'BUDGET_EXHAUSTED';
+    case 'CANCELED':
+    case 'CANCELLED': return 'CANCELED';
+    case 'OFFLINE': return 'OFFLINE';
+    default: return undefined;
+  }
+}
+
 export interface ProxyDiagEntry {
   ts: number;
   event: string;
@@ -69,6 +90,7 @@ export interface ProxyDiagEntry {
   code: number;
   durationMs: number;
   detail: string;
+  stage?: ProxyDiagStage;
 }
 
 interface RawDiagEntry {
@@ -78,6 +100,7 @@ interface RawDiagEntry {
   code?: number;
   durationMs?: number;
   detail?: string;
+  stage?: string;
 }
 
 /** Normalize a local controller path to a safe route category (never a node name). */
@@ -152,6 +175,10 @@ export function formatDiagTime(ts: number): string {
 /** Compact single-line representation for UI / clipboard export. */
 export function formatDiagEntryLine(entry: ProxyDiagEntry): string {
   let line: string = formatDiagTime(entry.ts) + ' [' + (entry.ok ? 'OK' : 'ERR') + '] ' + entry.event;
+  const stage: ProxyDiagStage | undefined = classifyDiagStage(entry.stage ?? '');
+  if (stage !== undefined) {
+    line += ' stage=' + stage;
+  }
   if (entry.code !== 0) {
     line += ' code=' + entry.code.toString();
   }
@@ -211,12 +238,13 @@ class ProxyDiagnosticsStore {
   }
 
   record(event: string, ok: boolean, code: number = 0, durationMs: number = 0,
-    detail: string = ''): void {
+    detail: string = '', stageHint: string = ''): void {
     const entry: ProxyDiagEntry = {
       ts: Date.now(), event: ALLOWED_EVENTS.has(event) ? event : 'unknown', ok: ok,
       code: Number.isFinite(code) ? Math.trunc(code) : 0,
       durationMs: Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : 0,
-      detail: sanitizeDiagDetail(detail)
+      detail: sanitizeDiagDetail(detail),
+      stage: classifyDiagStage(stageHint) ?? classifyDiagStage(detail)
     };
     this.session.append(entry);
     this.schedulePersist();
@@ -243,7 +271,7 @@ class ProxyDiagnosticsStore {
     for (let i = entries.length - 1; i >= 0 && out.length < maxCount; i--) {
       const row: ProxyDiagEntry = entries[i];
       out.push({ ts: row.ts, event: row.event, ok: row.ok, code: row.code,
-        durationMs: row.durationMs, detail: row.detail });
+        durationMs: row.durationMs, detail: row.detail, stage: row.stage });
     }
     return out;
   }
@@ -299,7 +327,9 @@ class ProxyDiagnosticsStore {
             code: typeof row.code === 'number' && Number.isFinite(row.code) ? Math.trunc(row.code) : 0,
             durationMs: typeof row.durationMs === 'number' && Number.isFinite(row.durationMs)
               ? Math.max(0, Math.round(row.durationMs)) : 0,
-            detail: typeof row.detail === 'string' ? sanitizeDiagDetail(row.detail) : ''
+            detail: typeof row.detail === 'string' ? sanitizeDiagDetail(row.detail) : '',
+            stage: classifyDiagStage(typeof row.stage === 'string' ? row.stage : '') ??
+              classifyDiagStage(typeof row.detail === 'string' ? row.detail : '')
           };
           session.append(entry);
         } catch (_) { /* skip malformed rows */ }
