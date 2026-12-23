@@ -74,25 +74,40 @@ function occupied(err: BusinessError): boolean {
 // unknown listener. A successful bind can silently return a different port.
 async function probe(requested: number, avoid: number, mixed: boolean, automatic: boolean): Promise<number> {
   for (let i: number = 0; i < (automatic ? ATTEMPTS : 1); i++) {
-    const tcp: socket.TCPSocket = socket.constructTCPSocketInstance();
+    let tcp: socket.TCPSocket | undefined = undefined;
     let udp: socket.UDPSocket | undefined = undefined;
+    let tcpBound: boolean = false;
+    let udpBound: boolean = false;
+    let tcpClosed: boolean = false;
+    let udpClosed: boolean = false;
     try {
+      tcp = socket.constructTCPSocketInstance();
       const address: socket.NetAddress = { address: '127.0.0.1', family: 1, port: i === 0 ? requested : 0 };
       await tcp.bind(address);
+      tcpBound = true;
       const actual: number = (await tcp.getLocalAddress()).port ?? 0;
       if (!isListenerPort(actual)) { throw new Error('未能读取本地端口'); }
       if (actual === avoid || (!automatic && actual !== requested)) { continue; }
       if (mixed) {
         udp = socket.constructUDPSocketInstance();
         await udp.bind({ address: '127.0.0.1', family: 1, port: actual });
+        udpBound = true;
         if ((await udp.getLocalAddress()).port !== actual) { continue; }
       }
       return actual;
     } catch (err) {
       if (!occupied(err as BusinessError)) { throw new Error('无法检查本地端口'); }
     } finally {
-      if (udp) { try { await udp.close(); } catch (err) { /* bind failed before socket creation */ } }
-      try { await tcp.close(); } catch (err) { /* bind failed before socket creation */ }
+      // A rejected bind can leave no native fd. Only this finally block owns
+      // successfully bound sockets; mark closed before awaiting native work.
+      if (udp !== undefined && udpBound && !udpClosed) {
+        udpClosed = true;
+        try { await udp.close(); } catch (_) { /* best-effort release, never retry close */ }
+      }
+      if (tcp !== undefined && tcpBound && !tcpClosed) {
+        tcpClosed = true;
+        try { await tcp.close(); } catch (_) { /* best-effort release, never retry close */ }
+      }
     }
   }
   throw new Error(mixed ? '代理端口已被占用' : '控制端口已被占用');
