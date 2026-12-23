@@ -5728,7 +5728,8 @@ export class ProxyManagerImpl implements IProxyManager {
     if (names.length <= 1) { return names.slice(); }
     const lastGood: string = this.stickyHealth.getLastGoodNode();
     const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
-      this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now());
+      this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now(),
+      this.getCurrentNetwork().networkKey);
     const alive: Array<string> = [];
     const unprobed: Array<string> = [];
     const failed: Array<string> = [];
@@ -8877,7 +8878,7 @@ export class ProxyManagerImpl implements IProxyManager {
   historicalProbeCosts(mode: ProxyMode): Map<string, number> {
     const costs: Map<string, number> = new Map<string, number>();
     const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
-      mode.toString(), this.poolTopologyFingerprint(), Date.now());
+      mode.toString(), this.poolTopologyFingerprint(), Date.now(), this.getCurrentNetwork().networkKey);
     history.forEach((delay: number, name: string): void => {
       if (this.measuredDelays.has(name) || !this.stickyHealth.eligible(name) ||
         (mode === ProxyMode.CHAINED && !isStrictLandingChainName(name))) { return; }

@@ -98,5 +98,32 @@ async function test(name, body) {
     assert.equal(manager.isRecoverableHandoffError('invalid yaml config'), false);
   });
 
+  await test('P1-3: both manager history readers prefer exact-network samples over newer cross-network hints', async () => {
+    const manager = await managerFixture();
+    const node = { name: 'A', type: 'trojan', server: 'a.invalid', port: 443,
+      airport: 'fixture', lines: ['type: trojan'] };
+    const now = Date.now();
+    manager.mode = manager.snapshot.mode = ProxyMode.STANDARD;
+    manager.getLoadedNodes = () => [node];
+    manager.getCurrentNetwork = () => ({ networkKey: 'cellular:current' });
+    manager.poolTopologyFingerprint = () => 'topology';
+    manager.validatedPool.record(node, 'A', 900, 'cellular:current', 'standard', 'topology', now - 100);
+    manager.validatedPool.record(node, 'A', 10, 'wifi:previous', 'standard', 'topology', now - 1);
+    const original = manager.validatedPool.orderingSamples.bind(manager.validatedPool);
+    let reads = 0;
+    manager.validatedPool.orderingSamples = (...args) => {
+      reads++;
+      assert.equal(args[4], 'cellular:current');
+      const result = original(...args);
+      assert.equal(result.get('A'), 900, 'exact sample wins even over a faster, newer cross-network hint');
+      return result;
+    };
+    manager.orderScreenedFirst(['unknown', 'A']);
+    assert.equal(manager.historicalProbeCosts(ProxyMode.STANDARD).get('A'),
+      manager.stickyHealth.liveRouteCost('A', 900));
+    assert.equal(reads, 2);
+    assert.equal(manager.measuredDelays.has('A'), false, 'history must remain a hint, not live proof');
+  });
+
   console.log('Wave C1: ' + passed + ' regression tests passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
