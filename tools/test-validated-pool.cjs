@@ -21,8 +21,10 @@ assert.equal(restored.restore([node('original')], 'wifi:fixture', 'standard', 'c
 assert.equal(restored.restore([node('original')], 'wifi:fixture', 'standard', 'topology', now + 86400001).size, 0);
 assert.equal(restored.restore([node('original', 'new-secret')], 'wifi:fixture', 'standard', 'topology', now).size, 0);
 restored.importJson(json);
-restored.restore([], 'wifi:fixture', 'standard', 'topology', now);
-assert.equal(JSON.parse(restored.exportJson()).samples.length, 0);
+assert.equal(restored.restore([], 'wifi:fixture', 'standard', 'topology', now).size, 0,
+  'an empty identity subset yields an empty restored view');
+assert.equal(JSON.parse(restored.exportJson()).samples.length, 1,
+  'a truncated identity subset must not destructively delete still-fresh samples');
 restored.importJson('{broken'); assert.equal(JSON.parse(restored.exportJson()).samples.length, 0);
 const duplicateEnvelope = JSON.parse(json);
 duplicateEnvelope.samples.push({ ...duplicateEnvelope.samples[0], delayMs: 70, testedAt: now + 1 });
