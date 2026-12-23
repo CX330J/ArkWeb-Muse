@@ -270,5 +270,41 @@ async function test(name, body) {
     }
   });
 
+  await test('P1-4: wedged stop bounds each start to 4s, preserves the 10s stop deadline, and later recovers', async () => {
+    const clock = installClock();
+    const stopped = deferred();
+    let nativeStarts = 0, stopSettled = false;
+    try {
+      MihomoCore.resetForTests();
+      MihomoCore.testHooks = {
+        start: async () => { nativeStarts++; return { ok: true }; },
+        stop: () => {}, stopAsync: () => stopped.promise
+      };
+      const stopTask = MihomoCore.stopAsync();
+      stopTask.then(() => { stopSettled = true; });
+      await flush();
+      const began = clock.now();
+      const first = await clock.complete(MihomoCore.start('first.yaml'));
+      assert.equal(clock.now() - began, 4000);
+      assert.equal(first.ok, false, 'a pending stop keeps the start fail-closed');
+      assert.equal(nativeStarts, 0, 'must never overlap a pending native stop');
+      assert.equal(stopSettled, false, 'start cap must not shorten stopAsync itself');
+      assert.equal((await clock.complete(stopTask)).ok, false);
+      assert.equal(clock.now() - began, 10000, 'stopAsync keeps its native-aligned 10s timeout');
+      const retryAt = clock.now();
+      assert.equal((await clock.complete(MihomoCore.start('second.yaml'))).ok, false);
+      assert.equal(clock.now() - retryAt, 4000, 'an already timed-out native stop is still bounded');
+      assert.equal(nativeStarts, 0);
+      stopped.resolve({ ok: true });
+      await flush();
+      assert.equal((await clock.complete(MihomoCore.start('recovered.yaml'))).ok, true);
+      assert.equal(nativeStarts, 1, 'settling the original stop unblocks future attempts');
+    } finally {
+      MihomoCore.testHooks = null;
+      MihomoCore.resetForTests();
+      clock.restore();
+    }
+  });
+
   console.log('Wave C1: ' + passed + ' regression tests passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
