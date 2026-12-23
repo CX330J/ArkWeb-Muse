@@ -113,6 +113,7 @@ async function main() {
     LandingProtocol: { VLESS: 'VLESS' }, TransitSelectionMode: { AUTO_FALLBACK_POOL: 'AUTO_FALLBACK_POOL' },
     SwitchProgressStage: { IDLE: 'IDLE' }, ScreeningPhase: { IDLE: 'IDLE' },
     DEFAULT_MIXED_PORT: 10001, DEFAULT_CONTROLLER_PORT: 10002,
+    DEFAULT_CANDIDATE_POOL_SIZE: 12,
     DEFAULT_AUTO_PROBE_INTERVAL_SEC: 30, DEFAULT_AUTO_SWITCH_COOLDOWN_SEC: 180,
     DEFAULT_AUTO_GAIN_MS: 50, DEFAULT_APP_VERSION: 'synthetic-version',
     defaultFilterConfig: () => ({}), mapAutomationConfig: () => ({}),

@@ -80,7 +80,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
+const UI=Function('env','const {ProxyMode,ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyMode:{CHAINED:'chained',STANDARD:'standard',DIRECT:'direct'},ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));

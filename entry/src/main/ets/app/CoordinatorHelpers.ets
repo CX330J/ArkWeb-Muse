@@ -63,19 +63,36 @@ async function runBatchWorker<T>(items: Array<T>,
 }
 
 /**
+ * Fallback chain-name detection for callers that do not pass `isChained`.
+ * Matches the current `<role> | <airport> | <label>` format produced by
+ * `formatLandingChainName` / `formatTransitChainName` (the label itself may
+ * contain additional ` | ` qualifiers), plus legacy `落地出口` names. A plain
+ * subscription name without two delimiters never matches.
+ */
+export function isStructuredChainName(name: string): boolean {
+  const parts: Array<string> = name.split(' | ');
+  return parts.length >= 3 && parts[0].length > 0 && parts[1].length > 0;
+}
+
+/**
  * Executes `worker` over `items` with at most `concurrency` tasks in flight.
  * Wall time is ~ceil(n / concurrency) rounds instead of n sequential awaits.
  * The worker owns result accumulation; a throw is treated as a failed item.
+ *
+ * `isChained` lets the coordinator pass its authoritative mode instead of
+ * guessing from the first target name; omitted callers fall back to the
+ * structured chain-name format.
  */
 export async function runBoundedBatch<T>(items: Array<T>, concurrency: number,
-  worker: (item: T, index: number) => Promise<void>): Promise<void> {
+  worker: (item: T, index: number) => Promise<void>,
+  isChained?: boolean): Promise<void> {
   const total: number = items.length;
   if (total === 0) {
     return;
   }
   const firstText: string = String(items[0]);
-  const parts: Array<string> = firstText.split(' | ');
-  const chained: boolean = parts.length === 3 && parts[0] === '落地出口';
+  const chained: boolean = isChained === true ||
+    (isChained === undefined && isStructuredChainName(firstText));
   const requested: number = chained ? Math.min(concurrency, 4) : concurrency;
   const limit: number = requested > 0 ? Math.min(requested, total) : 1;
   const state: BatchCursor = new BatchCursor();
@@ -619,6 +636,8 @@ export interface ProxyUiPublishSignals {
   autoSelecting: boolean;
   batchTesting: boolean;
   pingingNodeName: string;
+  /** Optional per-node in-flight probes (additive; legacy fixtures omit it). */
+  pingingNodeNames?: Array<string>;
 }
 
 /** True when a hub-closed snapshot would actually change something visible. */
@@ -636,7 +655,8 @@ export function shouldPublishWhileHubHidden(previous: ProxyUiPublishSignals,
     || previous.screeningPhase !== next.screeningPhase
     || previous.autoSelecting !== next.autoSelecting
     || previous.batchTesting !== next.batchTesting
-    || previous.pingingNodeName !== next.pingingNodeName;
+    || previous.pingingNodeName !== next.pingingNodeName
+    || (previous.pingingNodeNames ?? []).join('|') !== (next.pingingNodeNames ?? []).join('|');
 }
 
 /**

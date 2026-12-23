@@ -88,7 +88,7 @@ import {
   serializeLastSessionIncognito,
   shouldAutomationOverrideLastExit
 } from './LastExitMemory';
-import { DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT, PRIMARY_PROBE_URL } from '../proxy/core/ProxyConstants';
+import { DEFAULT_CANDIDATE_POOL_SIZE, DEFAULT_CONTROLLER_PORT, DEFAULT_MIXED_PORT, PRIMARY_PROBE_URL } from '../proxy/core/ProxyConstants';
 import { HUKS_PAYLOAD_PREFIX } from '../core/security/HuksVault';
 import {
   ILogger,
@@ -156,6 +156,7 @@ import {
   ProxyLifecycleQueue,
   ProxyTransitionCompletion,
   ProxyTransitionOutcome,
+  ProxyTransitionPriority,
   ProxyTransitionResult,
   proxyTransitionBusy,
   proxyTransitionDone,
@@ -414,6 +415,17 @@ const UPDATE_FAILURE_COOLDOWN_MS: number = 300000;
  */
 const DIRECT_PREWARM_TRANSITION_DELAY_MS: number = 800;
 
+/**
+ * Account switches keep the probe kernel paused until the new account paints
+ * or this cap elapses, so background pre-warm cannot steal bandwidth/page
+ * load from the profile the user just switched to.
+ */
+const ACCOUNT_SWITCH_PREWARM_PAUSE_CAP_MS: number = 8000;
+
+/** HarmonyOS freezes long-lived sockets after a few seconds backgrounded. */
+const BACKGROUND_SOCKET_RECOVERY_MS: number = 2000;
+const BACKGROUND_SOCKET_HARD_FREEZE_MS: number = 12000;
+
 /** One immutable UI snapshot pushed to the Index shell. */
 export interface AppUiSnapshot {
   initialized: boolean;
@@ -450,6 +462,8 @@ export interface AppUiSnapshot {
   chainedEligibleNames: Array<string>;
   screeningProgress: ScreeningProgress;
   screeningActive: boolean;
+  /** True while a completed screening result is still being drained/applied. */
+  screeningDraining: boolean;
   /** Top-3 winners of the last screening (`筛选胜出节点`). */
   screeningTopNodes: Array<ScreenedNodeBrief>;
   hasPendingScreeningResult: boolean;
@@ -470,6 +484,8 @@ export interface AppUiSnapshot {
   autoSelecting: boolean;
   /** Node name currently being probed by a manual 测 tap (empty when idle). */
   pingingNodeName: string;
+  /** All node names with a single-row probe in flight (batch-safe UI state). */
+  pingingNodeNames: Array<string>;
   /** Fail-closed gate: ArkWeb/OAuth may only issue requests when true. */
   proxyGateReady: boolean;
   /** Gate overlay progress line (empty while ready). */
@@ -613,7 +629,7 @@ function buildDefaultChainConfig(): ChainAdvancedConfig {
     probeTransitSeparately: true,
     consecutiveFailThreshold: 3,
     switchCooldownSeconds: 180,
-    fallbackPoolSize: 60,
+    fallbackPoolSize: DEFAULT_CANDIDATE_POOL_SIZE,
     maxSlotsPerSharedHost: 4,
     strictProtocolGate: true,
     rejectOverseasQuic: true,
@@ -713,6 +729,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     chainedEligibleNames: [],
     screeningProgress: buildIdleScreeningProgress(),
     screeningActive: false,
+    screeningDraining: false,
     screeningTopNodes: [],
     hasPendingScreeningResult: false,
     autoProbeIntervalSec: DEFAULT_AUTO_PROBE_INTERVAL_SEC,
@@ -729,6 +746,7 @@ export function buildDefaultAppUiSnapshot(): AppUiSnapshot {
     downloadState: buildHiddenDownloadState(),
     autoSelecting: false,
     pingingNodeName: '',
+    pingingNodeNames: [],
     proxyGateReady: false,
     proxyGateStatusText: '正在初始化安全代理环境…',
     proxyGateError: '',
@@ -1430,6 +1448,8 @@ export class AppCoordinator {
   private autoSelecting: boolean = false;
   /** Node name being probed by a manual 测 tap (empty when idle). */
   private pingingNodeName: string = '';
+  /** Every node with a single-row probe in flight (per-node race-free UI). */
+  private pingingNodeNames: Set<string> = new Set<string>();
   /**
    * Fail-closed gate inputs. `proxyRequired` is true whenever the effective
    * policy demands a proxy/chain (automation decision or the saved manual
@@ -1485,6 +1505,12 @@ export class AppCoordinator {
   private directPrewarmRunning: boolean = false;
   private directPrewarmQueued: boolean = false;
   private directPrewarmDueAt: number = 0;
+  /** Pause background DIRECT pre-warm while an account switch paints. */
+  private prewarmPausedForSwitch: boolean = false;
+  private prewarmResumeTimerId: number = -1;
+  /** Background duration tracking for socket-freeze recovery. */
+  private pageHiddenAtMs: number = 0;
+  private backgroundHiddenAtMs: number = 0;
 
   private snapshot: AppUiSnapshot = buildDefaultAppUiSnapshot();
   private listeners: Array<(snap: AppUiSnapshot) => void> = [];
@@ -2951,7 +2977,8 @@ export class AppCoordinator {
     const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
       PROXY_LANE_RECOVERY, 'gate-retry',
       async (seq: number): Promise<ProxyTransitionResult> =>
-        this.runGateRetryTransition(seq));
+        this.runGateRetryTransition(seq), ProxyBusyPolicy.QUEUE_RETRY,
+        ProxyTransitionPriority.URGENT);
     this.refreshProxyData();
     this.refreshGateView();
     this.publish();
@@ -3817,6 +3844,7 @@ export class AppCoordinator {
       return;
     }
     this.switching = true;
+    this.pausePrewarmForAccountSwitch();
     try {
       const current: MuseAccountProfile = this.activeProfile;
       await this.cloudPush.parkProfile(current.id);
@@ -3919,6 +3947,7 @@ export class AppCoordinator {
       this.toast('账号切换失败');
     } finally {
       this.switching = false;
+      this.resumePrewarmAfterAccountSwitch();
       this.publish();
       this.resumeWebNavigation();
       this.refreshCloudPush();
@@ -3949,6 +3978,7 @@ export class AppCoordinator {
       return;
     }
     this.switching = true;
+    this.pausePrewarmForAccountSwitch();
     try {
       const current: MuseAccountProfile = this.activeProfile;
       await this.cloudPush.parkProfile(current.id);
@@ -4006,6 +4036,7 @@ export class AppCoordinator {
         '无痕会话失败：' + this.errText(err), 'incognito');
     } finally {
       this.switching = false;
+      this.resumePrewarmAfterAccountSwitch();
       this.publish();
       this.resumeWebNavigation();
       this.refreshCloudPush();
@@ -4250,6 +4281,13 @@ export class AppCoordinator {
     }
     if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
       this.toast('代理切换繁忙，请稍后重试');
+      // A BUSY refusal means the optimistic gate/UI pre-state may never be
+      // replaced by a snapshot. Re-sync from the real runtime + gate so the
+      // card never stays stuck on 开启中/blocked after the retry hint.
+      this.refreshProxyData();
+      this.syncProxyRequirementFromRuntime();
+      this.refreshGateView();
+      this.publish();
     } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
       this.toast('代理切换失败，请稍后重试');
     }
@@ -4468,6 +4506,21 @@ export class AppCoordinator {
       this.toast('固定中转只检测所选节点');
       return;
     }
+    if (this.batchTesting) {
+      this.toast('批量测速进行中，请稍后再测');
+      return;
+    }
+    if (this.autoSelecting || this.proxyManager.isAutoSelecting()) {
+      this.toast('正在自动选优，请稍候再测');
+      return;
+    }
+    if (this.screeningActive || this.screeningDraining) {
+      this.toast('正在筛查节点，请稍候再测');
+      return;
+    }
+    if (this.pingingNodeNames.has(nodeName)) {
+      return;
+    }
     if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
       return;
     }
@@ -4475,13 +4528,27 @@ export class AppCoordinator {
     // hot-admits an out-of-pool row as a real 2-hop chain with a
     // zero-disconnect config reload, then falls back to the plain 1-hop proxy;
     // a row outside the 60-slot pool is never refused unprobed.
+    this.pingingNodeNames.add(nodeName);
     this.pingingNodeName = nodeName;
     this.publish();
     let delay: number = -1;
+    let threw: boolean = false;
     try {
       delay = await this.proxyManager.pingNode(nodeName);
+    } catch (err) {
+      threw = true;
     } finally {
-      this.pingingNodeName = '';
+      // Always publish the cleared in-flight set, even when the probe throws,
+      // so a failed tap can never leave the row stuck on 测速中.
+      this.pingingNodeNames.delete(nodeName);
+      if (this.pingingNodeName === nodeName) {
+        this.pingingNodeName = '';
+      }
+      this.publish();
+    }
+    if (threw) {
+      this.toast('测速失败，请稍后重试');
+      return;
     }
     if (delay === PROBE_OFFLINE) {
       // Controller-offline is NOT a node verdict: never paint a fake 超时 row
@@ -4550,6 +4617,9 @@ export class AppCoordinator {
    * confirmed alive.
    */
   private shouldStartDirectPrewarm(): boolean {
+    if (this.prewarmPausedForSwitch || this.switching) {
+      return false;
+    }
     if (this.batchTesting || this.autoSelecting || this.screeningActive || this.screeningDraining) {
       return false;
     }
@@ -4570,6 +4640,9 @@ export class AppCoordinator {
    * enable / mode change after scheduling simply makes it a no-op.
    */
   private scheduleDirectPrewarm(delayMs: number): void {
+    if (this.prewarmPausedForSwitch || this.switching) {
+      return;
+    }
     if (this.batchTesting || this.autoSelecting || this.screeningActive || this.screeningDraining) {
       return;
     }
@@ -4618,6 +4691,41 @@ export class AppCoordinator {
   }
 
   /**
+   * Pause automatic DIRECT pre-warm while an account switch captures, wipes,
+   * restores and remounts. Background probes would otherwise compete with the
+   * fresh account's first page load for the same uplink. Resumes on the first
+   * meaningful paint or the 8 s cap, whichever comes first.
+   */
+  private pausePrewarmForAccountSwitch(): void {
+    this.prewarmPausedForSwitch = true;
+    this.cancelDirectPrewarm();
+    if (this.prewarmResumeTimerId !== -1) {
+      clearTimeout(this.prewarmResumeTimerId);
+      this.prewarmResumeTimerId = -1;
+    }
+    this.prewarmResumeTimerId = setTimeout((): void => {
+      this.prewarmResumeTimerId = -1;
+      if (this.switching) { return; }
+      this.resumePrewarmAfterAccountSwitch();
+    }, ACCOUNT_SWITCH_PREWARM_PAUSE_CAP_MS);
+  }
+
+  /** Clears the switch pause and re-arms the normal IDLE pre-warm policy. */
+  private resumePrewarmAfterAccountSwitch(): void {
+    if (!this.prewarmPausedForSwitch) {
+      return;
+    }
+    this.prewarmPausedForSwitch = false;
+    if (this.prewarmResumeTimerId !== -1) {
+      clearTimeout(this.prewarmResumeTimerId);
+      this.prewarmResumeTimerId = -1;
+    }
+    if (!this.disposed && this.pageVisible && !this.switching && this.shouldStartDirectPrewarm()) {
+      this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+    }
+  }
+
+  /**
    * Iter 54: automatic DIRECT (直连) standby pre-warm.
    *
    * Boots the probe-only mihomo kernel via `ensureStandbyProbeKernelReady()`
@@ -4635,7 +4743,7 @@ export class AppCoordinator {
    */
   private async runDirectStandbyPrewarm(generation: number): Promise<void> {
     if (this.disposed || generation !== this.directPrewarmGeneration ||
-      !this.pageVisible) {
+      !this.pageVisible || this.prewarmPausedForSwitch || this.switching) {
       return;
     }
     if (!this.shouldStartDirectPrewarm()) {
@@ -4707,7 +4815,7 @@ export class AppCoordinator {
     }
   }
 
-  async batchPingVisibleNodes(): Promise<void> {
+  async batchPingVisibleNodes(filterNames?: Array<string>): Promise<void> {
     if (this.disposed) { return; }
     if (this.batchTesting) {
       this.cancelBatchScan?.();
@@ -4717,8 +4825,18 @@ export class AppCoordinator {
     }
     // Refuse rather than queue. A second tap after the active scan settles may
     // start normally; manual selection remains an immediate override.
-    if (this.autoSelecting || this.proxyManager.isAutoSelecting() || this.screeningActive ||
-      this.screeningDraining) { return; }
+    if (this.autoSelecting || this.proxyManager.isAutoSelecting()) {
+      this.batchTestStatusText = '正在自动选优，请稍候再测速';
+      this.toast(this.batchTestStatusText);
+      this.publish();
+      return;
+    }
+    if (this.screeningActive || this.screeningDraining) {
+      this.batchTestStatusText = '正在筛查节点，请稍候再测速';
+      this.toast(this.batchTestStatusText);
+      this.publish();
+      return;
+    }
     if (this.subs !== null && this.subs.list().length === 0) {
       this.toast('请先添加订阅');
       return;
@@ -4754,24 +4872,50 @@ export class AppCoordinator {
       const admitted: boolean = await Promise.race([admission, interrupted]);
       if (!admitted || stopped()) { return; }
       const plan: ManualProbeScan = await this.proxyManager.prepareManualProbeScan(stopped, pending);
-      const names: Array<string> = plan.targets;
-      const previous: number = names.length - plan.remaining.length;
+      // Optional subset: NodeExplorer sends the currently filtered/visible
+      // names. Chain targets are matched by their plain `<airport> | <label>`
+      // suffix so both plain and structured probe names work.
+      let scanTargets: Array<string> = plan.targets;
+      let scanRemaining: Array<string> = plan.remaining;
+      if (filterNames !== undefined) {
+        const allow: Set<string> = new Set<string>(filterNames);
+        const labelOf = (target: string): string => {
+          const parts: Array<string> = target.split(' | ');
+          return parts.length >= 3 ? parts.slice(2).join(' | ') : target;
+        };
+        scanTargets = plan.targets.filter((target: string): boolean =>
+          allow.has(target) || allow.has(labelOf(target)));
+        scanRemaining = plan.remaining.filter((target: string): boolean =>
+          allow.has(target) || allow.has(labelOf(target)));
+      }
+      const names: Array<string> = scanTargets;
+      const previous: number = names.length - scanRemaining.length;
       let finished: number = previous;
       let unavailable: number = 0;
       let alive: number = 0;
       let lastUpdate: number = 0;
       let firstSuccessPublished: boolean = false;
       const collector: DelayBatchCollector = new DelayBatchCollector(BATCH_PING_CONCURRENCY);
+      // Separate THIS pass's fresh progress from the cached `previous` count so
+      // `0/27` never reads as `175/202 total` mid-run.
+      const progressLabel = (previousCount: number, freshFinished: number,
+        freshTotal: number, totalCount: number): string => {
+        if (previousCount > 0) {
+          return '正在测速 本次 ' + freshFinished.toString() + '/' + freshTotal.toString() +
+            ' · 累计 ' + (previousCount + freshFinished).toString() + '/' + totalCount.toString() + '…';
+        }
+        return '正在测速 (' + freshFinished.toString() + '/' + totalCount.toString() + ')…';
+      };
       try {
         if (!plan.current()) { this.batchTestStatusText = plan.stopReason(); return; }
         if (names.length === 0) {
-          this.batchTestStatusText = '暂无可测速节点';
+          this.batchTestStatusText = filterNames !== undefined ? '筛选结果暂无可测速节点' : '暂无可测速节点';
           this.toast(this.batchTestStatusText);
           return;
         }
-        this.batchTestStatusText = '正在测速 (' + previous.toString() + '/' + names.length.toString() + ')…';
+        this.batchTestStatusText = progressLabel(previous, 0, scanRemaining.length, names.length);
         this.publish();
-        await runBoundedBatch<string>(plan.remaining, BATCH_PING_CONCURRENCY,
+        await runBoundedBatch<string>(scanRemaining, BATCH_PING_CONCURRENCY,
           async (name: string, _index: number): Promise<void> => {
             if (!plan.current()) { return; }
             let delay: number = PROBE_OFFLINE;
@@ -4788,11 +4932,12 @@ export class AppCoordinator {
             if (finished < names.length && (firstSuccess || now - lastUpdate >= 200)) {
               lastUpdate = now;
               if (firstSuccess) { firstSuccessPublished = true; }
-              this.batchTestStatusText = '正在测速 (' + finished.toString() + '/' + names.length.toString() + ')…';
+              this.batchTestStatusText = progressLabel(previous, finished - previous,
+                scanRemaining.length, names.length);
               if (collector.hasPending()) { this.flushPingBatch(collector); }
               else { this.publish(); }
             }
-          });
+          }, this.proxyManager.screeningMode() === ProxyMode.CHAINED);
         if (!plan.current()) {
           const reason: string = stopped() ? '测速已停止' : plan.stopReason();
           this.batchTestStatusText = stopped() && finished === 0 ? reason :
@@ -4815,8 +4960,8 @@ export class AppCoordinator {
         plan.finish();
       }
       if (stopped()) { return; }
-      const replenished: boolean = previous === 0 && unavailable === 0 && alive > 0 &&
-        await this.replenishChainedPoolAfterBatchPass(names);
+      const replenished: boolean = filterNames === undefined && previous === 0 && unavailable === 0 &&
+        alive > 0 && await this.replenishChainedPoolAfterBatchPass(names);
       if (!replenished && !stopped()) { this.toast(this.batchTestStatusText); }
     } catch (_) {
       if (!stopped()) {
@@ -4861,7 +5006,7 @@ export class AppCoordinator {
         await runBoundedBatch<string>(unseen, BATCH_PING_CONCURRENCY,
           async (name: string, _index: number): Promise<void> => {
             if (current()) { await this.proxyManager.pingNode(name); }
-          });
+          }, this.proxySnapshot.mode === ProxyMode.CHAINED);
       }
       if (!current()) { return false; }
       this.refreshProxyData();
@@ -4922,6 +5067,10 @@ export class AppCoordinator {
       // when it is genuinely empty.
       const reason: string = this.proxyManager.getSnapshot().lastError;
       this.toast(reason.length > 0 ? toUserFacingProxyError(reason) : '节点切换失败');
+    } else if (this.proxySnapshot.state === ProxyRuntimeState.IDLE) {
+      // IDLE selectNode only remembers the preferred exit. Say so explicitly so
+      // the tap never looks like a no-op before the proxy is enabled.
+      this.toast('已记住首选节点，开启代理后生效');
     }
   }
 
@@ -4993,7 +5142,7 @@ export class AppCoordinator {
             'notifyPoolChanged failed; pool reload deferred to next lifecycle op');
         }
         return proxyTransitionDone();
-      });
+      }, ProxyBusyPolicy.QUEUE_RETRY, ProxyTransitionPriority.BACKGROUND);
   }
 
   /**
@@ -5272,8 +5421,8 @@ export class AppCoordinator {
   // network automation
   // --------------------------------------------------------------------------
 
-  async saveNetworkAutomation(uiState: UiNetworkAutomationState): Promise<void> {
-    if (this.disposed) { return; }
+  async saveNetworkAutomation(uiState: UiNetworkAutomationState): Promise<boolean> {
+    if (this.disposed) { return false; }
     const revision: number = ++this.automationSaveRevision;
     const draft: UiNetworkAutomationState = this.cloneAutomationState(uiState);
     const config: NetworkAutomationConfig = mapUiAutomationState(draft);
@@ -5284,18 +5433,31 @@ export class AppCoordinator {
     try {
       await this.proxyManager.saveAutomationConfig(config);
     } catch (err) {
-      if (this.disposed || revision !== this.automationSaveRevision) { return; }
+      if (this.disposed || revision !== this.automationSaveRevision) { return false; }
       this.automationDraft = null;
       if (this.settings !== null) { this.automationConfig = this.settings.getCached().automation; }
-      this.automationState = mapAutomationConfig(this.automationConfig, null);
+      // ProxyManager.saveAutomationConfig revokes the direct grant + arms the
+      // gate BEFORE persisting. A failed write must re-evaluate the last
+      // committed policy so a valid direct grant is restored, never left
+      // irreversibly revoked by a storage error.
+      let restoredDecision: AutomationDecision | null = null;
+      try {
+        restoredDecision = await this.proxyManager.applyAutomationNow(false);
+      } catch (restoreErr) {
+        CoreServices.logger.warn(TAG, 'automation restore after failed save: ' + this.errText(restoreErr));
+      }
+      if (this.disposed || revision !== this.automationSaveRevision) { return false; }
+      this.networkEnv = mapNetworkEnvironment(this.proxyManager.getCurrentNetwork());
+      this.automationState = mapAutomationConfig(this.automationConfig, restoredDecision);
       this.automationState.lastDecisionText = '网络规则保存失败，请重试';
       this.refreshProxyData();
+      this.syncProxyRequirementFromRuntime();
       this.refreshGateView();
       this.toast('网络规则保存失败，请重试');
       this.publish();
-      return;
+      return false;
     }
-    if (this.disposed || revision !== this.automationSaveRevision) { return; }
+    if (this.disposed || revision !== this.automationSaveRevision) { return false; }
     this.automationConfig = config;
     this.automationDraft = null;
     this.automationState = mapAutomationConfig(config, null);
@@ -5304,6 +5466,7 @@ export class AppCoordinator {
     this.manualDirectNetworkKey = '';
     this.publish();
     await this.applySavedAutomation(revision);
+    return true;
   }
 
   /** Re-evaluate on every saved edit, including RUNNING to DIRECT and rule removal. */
@@ -5413,7 +5576,7 @@ export class AppCoordinator {
     await this.saveNetworkAutomation(next);
   }
 
-  async upsertSsidRule(rule: UiWifiSsidRule): Promise<void> {
+  async upsertSsidRule(rule: UiWifiSsidRule): Promise<boolean> {
     const next: UiNetworkAutomationState = this.cloneAutomationState(this.automationDraft ?? this.automationState);
     let replaced: boolean = false;
     for (let i = 0; i < next.ssidRules.length; i++) {
@@ -5426,7 +5589,7 @@ export class AppCoordinator {
     if (!replaced) {
       next.ssidRules.push(rule);
     }
-    await this.saveNetworkAutomation(next);
+    return await this.saveNetworkAutomation(next);
   }
 
   async toggleSsidRule(ruleId: string, enabled: boolean): Promise<void> {
@@ -6433,6 +6596,9 @@ export class AppCoordinator {
     if (!this.switching && !state.isLoading && !state.hasError
       && isMuseOrigin(state.currentUrl)) {
       this.museLoadCompleted = true;
+      // First meaningful paint of the switched account: resume the paused
+      // background pre-warm instead of waiting out the full 8 s cap.
+      this.resumePrewarmAfterAccountSwitch();
     }
     this.clearStorageRestoreAfterFirstMusePageEnd(state);
     // Iter 39: first clean Muse page end certifies the cookie jar (restore +
@@ -6778,7 +6944,14 @@ export class AppCoordinator {
     if (this.disposed || (this.foregroundLifecycleStarted && this.pageVisible)) {
       return;
     }
-    this.onPageShow();
+    const nowMs: number = Date.now();
+    let backgroundedMs: number = 0;
+    if (this.backgroundHiddenAtMs > 0) {
+      backgroundedMs = nowMs - this.backgroundHiddenAtMs;
+    } else if (this.pageHiddenAtMs > 0) {
+      backgroundedMs = nowMs - this.pageHiddenAtMs;
+    }
+    this.onPageShow(backgroundedMs);
   }
 
   /** Start only the bounded local-reply tail before the Ability hides. */
@@ -6786,6 +6959,7 @@ export class AppCoordinator {
     if (this.disposed || (this.foregroundLifecycleStarted && !this.pageVisible)) {
       return;
     }
+    this.backgroundHiddenAtMs = Date.now();
     this.onPageHide();
   }
 
@@ -7887,7 +8061,7 @@ export class AppCoordinator {
           return proxyTransitionFailed(redactSensitiveText(this.errText(err)));
         }
         return proxyTransitionDone();
-      });
+      }, ProxyBusyPolicy.QUEUE_RETRY, ProxyTransitionPriority.BACKGROUND);
   }
 
   /** True while any kernel-owning operation or foreground batch is in flight. */
@@ -7921,7 +8095,7 @@ export class AppCoordinator {
         this.refreshProxyData();
         this.publish();
         return proxyTransitionDone();
-      });
+      }, ProxyBusyPolicy.QUEUE_RETRY, ProxyTransitionPriority.BACKGROUND);
     return restarted;
   }
 
@@ -7980,12 +8154,23 @@ export class AppCoordinator {
     }
   }
 
-  onPageShow(): void {
+  onPageShow(backgroundDurationMs?: number): void {
     if (this.disposed) { return; }
     if (this.foregroundLifecycleStarted && this.pageVisible) { return; }
+    const nowMs: number = Date.now();
+    let backgroundedMs: number = backgroundDurationMs !== undefined ? backgroundDurationMs : 0;
+    if (backgroundedMs <= 0 && this.pageHiddenAtMs > 0) {
+      backgroundedMs = nowMs - this.pageHiddenAtMs;
+    }
+    this.pageHiddenAtMs = 0;
+    this.backgroundHiddenAtMs = 0;
+    // HarmonyOS freezes long-lived sockets after a few seconds in background.
+    // A >=2 s stay (and especially >=12 s) needs a bounded transport liveness
+    // check even when the network identity did not change.
+    const transportFrozen: boolean = backgroundedMs >= BACKGROUND_SOCKET_RECOVERY_MS;
     this.foregroundLifecycleStarted = true;
     this.cancelBackgroundTail();
-    const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && Date.now() - this.lastNetworkResumeAt < 500;
+    const repeated: boolean = this.pageVisible && this.lastNetworkResumeAt > 0 && nowMs - this.lastNetworkResumeAt < 500;
     this.pageVisible = true;
     this.resumeBfCacheRelax();
     if (this.initialized) { this.proxyManager.reconcileNetwork(); }
@@ -8017,11 +8202,19 @@ export class AppCoordinator {
     // Foreground self-heal: revive a kernel frozen by an overnight background
     // freeze, then let the persisted idle-window updater refresh stale
     // providers. Both are fire-and-forget and never block the page show.
-    if (repeated && this.proxySnapshot.networkTransitionPending !== true) { return; }
+    if (repeated && !transportFrozen && this.proxySnapshot.networkTransitionPending !== true) { return; }
     this.lastNetworkResumeAt = Date.now();
     if (this.initialized && this.proxySnapshot.state === ProxyRuntimeState.IDLE &&
       !this.proxySnapshot.networkTransitionPending) {
       this.scheduleDirectPrewarm(DIRECT_PREWARM_TRANSITION_DELAY_MS);
+    }
+    if (transportFrozen && this.initialized &&
+      backgroundedMs >= BACKGROUND_SOCKET_HARD_FREEZE_MS) {
+      // A long background freeze may hold a dead transport even on the same
+      // network; the reconcile above plus healKernelOnForeground() below gives
+      // the bounded liveness/recovery pass. Record it for diagnostics.
+      CoreServices.logger.info(TAG, 'long background ' + backgroundedMs.toString() +
+        'ms: bounded transport recovery');
     }
     this.healKernelOnForeground();
     this.maybeAutoUpdateSubscriptions();
@@ -8054,7 +8247,7 @@ export class AppCoordinator {
           this.refreshGateView();
           this.publish();
           return proxyTransitionDone();
-        });
+        }, ProxyBusyPolicy.QUEUE_RETRY, ProxyTransitionPriority.URGENT);
     }
   }
 
@@ -8063,6 +8256,7 @@ export class AppCoordinator {
     if (this.foregroundLifecycleStarted && !this.pageVisible) { return; }
     this.foregroundLifecycleStarted = true;
     this.pageVisible = false;
+    this.pageHiddenAtMs = Date.now();
     this.cancelCloudPushWarmup();
     this.cancelBatchScan?.();
     this.cancelSmartScreening?.(true);
@@ -8261,6 +8455,11 @@ export class AppCoordinator {
     this.updateCheckDeferredForForeground = false;
     // No DIRECT standby pre-warm may outlive the coordinator either.
     this.cancelDirectPrewarm();
+    if (this.prewarmResumeTimerId !== -1) {
+      clearTimeout(this.prewarmResumeTimerId);
+      this.prewarmResumeTimerId = -1;
+    }
+    this.prewarmPausedForSwitch = false;
     // Memory pressure must never reach a dead coordinator.
     this.clearBfCacheRelax();
     // P2-6 / Iter 16D: no idle prefetch timer may outlive the coordinator.
@@ -8351,6 +8550,11 @@ export class AppCoordinator {
   // --------------------------------------------------------------------------
 
   private buildSnapshot(): AppUiSnapshot {
+    const pingingNames: Array<string> = [];
+    const liveSet: Set<string> | undefined = this.pingingNodeNames;
+    if (liveSet !== undefined && liveSet !== null) {
+      liveSet.forEach((name: string): void => { pingingNames.push(name); });
+    }
     const snap: AppUiSnapshot = {
       initialized: this.initialized,
       edgePillSide: this.edgePillSide,
@@ -8379,6 +8583,7 @@ export class AppCoordinator {
       chainedEligibleNames: this.chainedEligibleNames,
       screeningProgress: this.screeningProgress,
       screeningActive: this.screeningActive,
+      screeningDraining: this.screeningDraining,
       screeningTopNodes: this.screeningTopNodes,
       hasPendingScreeningResult: this.hasPendingScreeningResult,
       autoProbeIntervalSec: this.autoProbeIntervalSec,
@@ -8395,6 +8600,7 @@ export class AppCoordinator {
       downloadState: this.downloadState,
       autoSelecting: this.autoSelecting,
       pingingNodeName: this.pingingNodeName,
+      pingingNodeNames: pingingNames,
       proxyGateReady: this.proxyGateReady,
       proxyGateStatusText: this.proxyGateStatusText,
       proxyGateError: this.proxyGateError,
@@ -8414,6 +8620,11 @@ export class AppCoordinator {
 
   /** UI signals of the CURRENT live state. */
   private liveSignals(): ProxyUiPublishSignals {
+    const pingingNames: Array<string> = [];
+    const liveSet: Set<string> | undefined = this.pingingNodeNames;
+    if (liveSet !== undefined && liveSet !== null) {
+      liveSet.forEach((name: string): void => { pingingNames.push(name); });
+    }
     const signals: ProxyUiPublishSignals = {
       state: this.proxySnapshot.state,
       mode: this.proxySnapshot.mode,
@@ -8427,7 +8638,8 @@ export class AppCoordinator {
       proxyRequired: this.proxyRequired,
       autoSelecting: this.autoSelecting,
       batchTesting: this.batchTesting,
-      pingingNodeName: this.pingingNodeName
+      pingingNodeName: this.pingingNodeName,
+      pingingNodeNames: pingingNames
     };
     return signals;
   }
@@ -8446,7 +8658,8 @@ export class AppCoordinator {
       proxyRequired: snap.proxyRequired,
       autoSelecting: snap.autoSelecting,
       batchTesting: snap.batchTesting,
-      pingingNodeName: snap.pingingNodeName
+      pingingNodeName: snap.pingingNodeName,
+      pingingNodeNames: snap.pingingNodeNames
     };
     return signals;
   }

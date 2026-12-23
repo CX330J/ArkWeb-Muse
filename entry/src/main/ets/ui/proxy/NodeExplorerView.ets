@@ -615,7 +615,9 @@ export struct NodeExplorerView {
   @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
   @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
-  @Prop pingingNodeName: string = '';
+  @Prop @Watch('scheduleDataRebuild') pingingNodeName: string = '';
+  /** Per-node probes in flight; batch-safe replacement for one shared name. */
+  @Prop @Watch('scheduleDataRebuild') pingingNodeNames: Array<string> = [];
   /**
    * Live chained-pool membership (exact node names). When non-empty and
    * `isChainedMode` is true, the header summary reports available/total
@@ -629,7 +631,7 @@ export struct NodeExplorerView {
    */
   @Prop landingDisplayName: string = '';
   /** True while a batch speed test runs (gates the recovery CTA label). */
-  @Prop batchTesting: boolean = false;
+  @Prop @Watch('scheduleDataRebuild') batchTesting: boolean = false;
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
   private appForeground: boolean = true;
@@ -642,6 +644,11 @@ export struct NodeExplorerView {
    * batch speed test. Optional no-op default keeps hosts compiling unchanged.
    */
   onRequestAutoScreen: () => void = () => {};
+  /**
+   * Speed-test only the node names currently matching the explorer filter
+   * (search / region). Optional no-op default keeps hosts compiling unchanged.
+   */
+  onRequestSpeedTest: (nodeNames: Array<string>) => void = () => {};
 
   // ---- filter state -------------------------------------------------------
   @State searchText: string = '';
@@ -1136,8 +1143,17 @@ export struct NodeExplorerView {
 
   private rowSnapshots(rows: Array<ProxyNode>): Array<string> {
     return rows.map((node: ProxyNode): string => buildNodeRowKey(node.name, node.delayMs, node.alive,
-      this.isRowActive(node.name), this.pingingNodeName === node.name,
+      this.isRowActive(node.name), this.isNodePinging(node.name),
       this.purityFor(node.name)) + (this.darkMode ? ":dark" : ":light"));
+  }
+
+  /** True while THIS node has a single-row probe in flight. */
+  private isNodePinging(nodeName: string): boolean {
+    if (this.pingingNodeName === nodeName) {
+      return true;
+    }
+    const names: Array<string> = this.pingingNodeNames;
+    return names !== undefined && names.indexOf(nodeName) >= 0;
   }
 
   private locateActive(): void {
@@ -1438,6 +1454,52 @@ export struct NodeExplorerView {
       })
   }
 
+  /** True when a search query or region pill is narrowing the list. */
+  private hasActiveExplorerFilter(): boolean {
+    return this.countryKey !== 'all' || this.debouncedSearch.trim().length > 0;
+  }
+
+  /**
+   * Node names currently matching the explorer's search + region filter.
+   * Ignores 仅看可用 so a timed-out subset can be re-probed and revived.
+   */
+  private recoveryFilterNames(): Array<string> {
+    const names: Array<string> = [];
+    const search: string = this.debouncedSearch.trim().toLowerCase();
+    for (let i = 0; i < this.nodes.length; i++) {
+      const node: ProxyNode = this.nodes[i];
+      if (nodeMatchesListFilterNormalized(node, this.countryKey, search, false, this.regionMemo)) {
+        names.push(node.name);
+      }
+    }
+    return names;
+  }
+
+  /** CTA copy: make it obvious when only the filtered subset will be tested. */
+  private recoveryActionLabel(): string {
+    if (!this.hasActiveExplorerFilter()) {
+      return '立即筛查测速';
+    }
+    const count: number = this.recoveryFilterNames().length;
+    return count > 0 ? '测速筛选结果 (' + count.toString() + ')' : '立即筛查测速';
+  }
+
+  /** Recovery tap: subscriptions when empty, filtered subset when filtered. */
+  private runRecoveryAction(): void {
+    if (this.nodes.length === 0) {
+      this.onRequestAutoScreen();
+      return;
+    }
+    if (this.hasActiveExplorerFilter()) {
+      const names: Array<string> = this.recoveryFilterNames();
+      if (names.length > 0) {
+        this.onRequestSpeedTest(names);
+        return;
+      }
+    }
+    this.onRequestAutoScreen();
+  }
+
   /** Empty-state title: "all timed out" reads differently from "no rows". */
   private emptyStateTitle(): string {
     if (this.availableOnly || this.timedOutRows.length > 0) {
@@ -1524,7 +1586,7 @@ export struct NodeExplorerView {
             .onClick(() => this.showAllNodes())
             .accessibilityText('显示全部节点，清除筛选')
         }
-        Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : '立即筛查测速'), { type: ButtonType.Normal })
+        Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : this.recoveryActionLabel()), { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_COMPACT)
           .fontWeight(WEIGHT_MEDIUM)
@@ -1537,9 +1599,9 @@ export struct NodeExplorerView {
           .borderRadius(BUTTON_COMPACT_RADIUS)
           .padding(COMPACT_INSETS)
           .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-          .onClick(() => this.onRequestAutoScreen())
+          .onClick(() => this.runRecoveryAction())
           .accessibilityText(this.nodes.length === 0 ? '打开订阅管理' :
-            (this.batchTesting ? '正在筛查测速' : '立即筛查测速'))
+            (this.batchTesting ? '正在筛查测速' : this.recoveryActionLabel()))
       }
       .width('100%')
     }
@@ -1682,7 +1744,7 @@ export struct NodeExplorerView {
 
       // Right-most: dedicated speed-test button. Always visible — including on
       // the active node — so the user can re-probe the current exit.
-      Button(this.pingingNodeName === node.name ? '…' : '测', { type: ButtonType.Normal })
+      Button(this.isNodePinging(node.name) ? '…' : '测', { type: ButtonType.Normal })
         .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontSize(BUTTON_COMPACT)
         .fontWeight(WEIGHT_MEDIUM)
@@ -1695,11 +1757,11 @@ export struct NodeExplorerView {
         .borderRadius(BUTTON_COMPACT_RADIUS)
         .padding(COMPACT_INSETS)
         .responseRegion({ x: -2, y: -6, width: 44, height: 44 })
-        .enabled(this.pingingNodeName !== node.name)
+        .enabled(!this.batchTesting && !this.isNodePinging(node.name))
         .stateEffect(true)
         .onClick(() => this.onPingNode(node.name))
         .accessibilityText('测速节点 ' + node.name
-          + (this.pingingNodeName === node.name ? '，测速中' : ''))
+          + (this.isNodePinging(node.name) ? '，测速中' : ''))
     }
     .width('100%')
     .constraintSize({ minHeight: 54 })

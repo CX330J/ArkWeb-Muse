@@ -167,6 +167,9 @@ export struct ProxyTabHost {
       batchResumeText: this.ui.batchResumeText,
       autoSelecting: this.ui.autoSelecting,
       pingingNodeName: this.ui.pingingNodeName,
+      pingingNodeNames: this.ui.pingingNodeNames,
+      screeningActive: this.ui.screeningActive,
+      screeningDraining: this.ui.screeningDraining,
       nodeList: this.nodeList,
       purityEntries: this.ui.purityEntries,
       automationState: this.ui.automationState,
@@ -211,7 +214,12 @@ export struct ProxyTabHost {
       // Iter 51: the empty-state recovery CTA runs the gentle silent pool
       // screen (bounded concurrency) instead of a full 60-target batch.
       onRequestAutoScreen: (): void => {
-        this.coordinator?.batchPingVisibleNodes();
+        this.coordinator?.triggerSilentPoolScreenNow();
+      },
+      // Empty-state CTA under an active search/region filter tests only the
+      // matching subset instead of rescanning the whole pool.
+      onRequestSpeedTest: (nodeNames: Array<string>): void => {
+        this.coordinator?.batchPingVisibleNodes(nodeNames);
       },
       onRefreshSubscription: (): void => {
         this.coordinator?.refreshActiveSubscription();
@@ -228,8 +236,12 @@ export struct ProxyTabHost {
       onAutomationBaseChange: (transport: string, action: string): void => {
         this.coordinator?.setAutomationBaseAction(transport, action);
       },
-      onAutomationSaveRule: (rule: UiWifiSsidRule): void => {
-        this.coordinator?.upsertSsidRule(rule);
+      onAutomationSaveRule: (rule: UiWifiSsidRule): Promise<boolean> => {
+        const coordinator: AppCoordinator | null = this.coordinator;
+        if (coordinator === null) {
+          return Promise.resolve(false);
+        }
+        return coordinator.upsertSsidRule(rule);
       },
       onAutomationDeleteRule: (ruleId: string): void => {
         this.coordinator?.deleteSsidRule(ruleId);

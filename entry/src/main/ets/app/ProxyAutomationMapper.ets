@@ -15,6 +15,7 @@ import {
   WifiSsidRule
 } from '../contracts/NetworkAutomationContracts';
 import {
+  UiAutomationDecisionSnapshot,
   UiNetworkAutoAction,
   UiNetworkAutomationState,
   UiNetworkEnv,
@@ -194,7 +195,27 @@ export function mapAutomationConfig(config: NetworkAutomationConfig,
     lastDecisionText: formatDecisionText(decision),
     suppressedByManualOverride: decision !== null && decision.suppressedByManualOverride
   };
+  if (decision !== null) {
+    // Preserve the full verdict. Older getLastAutomationDecision copies drop
+    // `holdDirect`, so derive it from the engine's two hold labels to keep the
+    // compact pill truthful (never 直连/链式 while the manager holds egress).
+    const holdDirect: boolean = decision.holdDirect === true ||
+      (decision.action === NetworkAutoAction.KEEP && isHoldDirectLabel(decision.ruleLabel));
+    const meta: UiAutomationDecisionSnapshot = {
+      action: mapActionToUi(decision.action),
+      holdDirect: holdDirect,
+      ruleLabel: decision.ruleLabel,
+      matched: decision.matched,
+      networkKey: decision.networkKey
+    };
+    state.lastDecision = meta;
+  }
   return state;
+}
+
+/** Engine labels that mean "hold egress, do not apply any transport default". */
+function isHoldDirectLabel(label: string): boolean {
+  return label === 'Wi-Fi SSID 待识别' || label === '等待确认网络类型';
 }
 
 /** UI automation state -> persistable contract config (drops decision text). */
