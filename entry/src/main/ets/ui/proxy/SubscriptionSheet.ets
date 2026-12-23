@@ -38,7 +38,10 @@ import {
   computePooledNodeCount,
   didSubscriptionRefreshComplete,
   isAcceptableSubscriptionUrl,
-  isSubscriptionEnabledInPool
+  isSubscriptionEnabledInPool,
+  requiresSubscriptionReimport,
+  subscriptionRefreshActionLabel,
+  SUBSCRIPTION_REFRESH_TIMEOUT_MS
 } from './SubscriptionSheetLogic';
 import {
   DROPDOWN_ANIM_MS, dropdownCurve,
@@ -85,7 +88,7 @@ const SUBSCRIPTION_SOURCE_SEGMENTS: Array<SegmentOption> = [
 ];
 
 /** Safety window after which a refresh spinner clears (ms). */
-const REFRESH_SPINNER_TIMEOUT_MS: number = 6000;
+const REFRESH_SPINNER_TIMEOUT_MS: number = SUBSCRIPTION_REFRESH_TIMEOUT_MS;
 
 /** 120 Hz interpolation window for mode pills and the refresh spinner. */
 const PILL_ANIM_MS: number = 160;
@@ -191,6 +194,7 @@ export struct SubscriptionSheet {
   private refreshStartCount: number = -1;
   private refreshStartUpdatedAt: number = -1;
   private refreshTimer: number = -1;
+  private formScroller: Scroller = new Scroller();
   /** Safety timeout that retires the optimistic 普通 selection. */
   private optimisticTimer: number = -1;
   /** Safety timeout that restores the host chained-pool selection. */
@@ -281,7 +285,7 @@ export struct SubscriptionSheet {
    * Host snapshot arrived: a node-count OR timestamp change (or a deleted
    * record) means the refresh completed, so the per-row spinner can stop.
    * `updatedAt` covers the common "same node count, fresh credentials" case
-   * that used to keep the spinner alive until the 6 s safety timeout.
+   * that used to keep the spinner alive until the safety timeout.
    */
   private onSubscriptionsChanged(): void {
     if (this.disposed || this.refreshingId.length === 0) {
@@ -301,7 +305,17 @@ export struct SubscriptionSheet {
   }
 
   private beginRefresh(record: SubscriptionRecord): void {
-    if (this.disposed) {
+    if (this.disposed || this.submitting || this.refreshingId.length > 0) {
+      return;
+    }
+    if (requiresSubscriptionReimport(record)) {
+      // Route local-only entries to the existing import form, never to fetch.
+      this.addSource = AddSourceKind.PASTE;
+      this.inputName = record.name;
+      this.inputUrl = '';
+      this.inputPaste = '';
+      this.setErrorText('');
+      this.formScroller.scrollEdge(Edge.Bottom);
       return;
     }
     const epoch: number = this.lifecycleEpoch;
@@ -661,7 +675,7 @@ export struct SubscriptionSheet {
       }))
       .accessibilityText('正在更新订阅 ' + record.name)
     } else {
-      Text('更新')
+      Text(subscriptionRefreshActionLabel(record))
         .fontSize(BUTTON_COMPACT)
         .minFontSize(BADGE)
         .maxFontSize(BUTTON_COMPACT)
@@ -677,13 +691,13 @@ export struct SubscriptionSheet {
         .textAlign(TextAlign.Center)
         .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-        .enabled(!this.submitting)
+        .enabled(!this.submitting && this.refreshingId.length === 0)
         .transition(TransitionEffect.OPACITY.animation({
           duration: PILL_ANIM_MS,
           curve: curves.responsiveSpringMotion(0.3, 0.9),
           expectedFrameRateRange: FRAME_RATE_120HZ
         }))
-        .accessibilityText('更新订阅 ' + record.name)
+        .accessibilityText(subscriptionRefreshActionLabel(record) + '订阅 ' + record.name)
         .onClick(() => this.beginRefresh(record))
     }
   }
@@ -882,7 +896,7 @@ export struct SubscriptionSheet {
       .width('100%')
       .padding({ left: 16, right: 12, top: 14, bottom: 6 })
 
-      Scroll() {
+      Scroll(this.formScroller) {
         Column({ space: CARD_GAP }) {
           // Saved subscriptions — one left-aligned elevated card.
           Column({ space: CARD_GAP }) {

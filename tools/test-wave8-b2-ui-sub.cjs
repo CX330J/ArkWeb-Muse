@@ -254,4 +254,90 @@ function testExplorerEmptyState() {
 
 testActiveNodeIdentity();
 testExplorerEmptyState();
+
+function testSubscriptionSheet() {
+  const logic = declarations('ui/proxy/SubscriptionSheetLogic.ets', [
+    'SUBSCRIPTION_REFRESH_TIMEOUT_MS', 'requiresSubscriptionReimport',
+    'subscriptionRefreshActionLabel', 'didSubscriptionRefreshComplete'
+  ]);
+  assert.ok(logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS >= 22000);
+  const urlRecord = { id: 'url', name: 'Fixture', url: 'https://example.test/sub', nodeCount: 5, updatedAt: 100 };
+  const pasted = { ...urlRecord, id: 'paste', url: '', source: 'paste' };
+  assert.equal(logic.subscriptionRefreshActionLabel(urlRecord), '刷新');
+  assert.equal(logic.subscriptionRefreshActionLabel(pasted), '重新导入');
+  assert.equal(logic.requiresSubscriptionReimport({ ...pasted, url: ' ' }), true);
+  assert.equal(logic.didSubscriptionRefreshComplete(5, 100, urlRecord), false);
+  assert.equal(logic.didSubscriptionRefreshComplete(5, 99, urlRecord), true);
+
+  let now = 0;
+  let timerId = 0;
+  const timers = new Map();
+  let requests = 0;
+  let scrolls = 0;
+  const Subject = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
+    'beginRefresh', 'onSubscriptionsChanged', 'clearRefreshTimer', 'finishRefresh', 'setErrorText'
+  ], {
+    ...logic, REFRESH_SPINNER_TIMEOUT_MS: logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS,
+    AddSourceKind: { PASTE: 'paste' }, Edge: { Bottom: 'bottom' }, PILL_ANIM_MS: 1,
+    animateAt120Hz: (context, duration, curve, callback) => callback(),
+    curves: { responsiveSpringMotion() {} },
+    setTimeout(callback, delay) { timers.set(++timerId, { at: now + delay, callback }); return timerId; },
+    clearTimeout(id) { timers.delete(id); }
+  });
+  function advance(ms) {
+    now += ms;
+    for (const [id, timer] of [...timers]) {
+      if (timer.at <= now) { timers.delete(id); timer.callback(); }
+    }
+  }
+  const subject = new Subject();
+  Object.assign(subject, {
+    disposed: false, submitting: false, refreshingId: '', refreshEpoch: 0, lifecycleEpoch: 0,
+    refreshTimer: -1, subscriptions: [urlRecord], getUIContext() {},
+    formScroller: { scrollEdge() { scrolls++; } }, onRefreshSubscription() { requests++; }
+  });
+  subject.beginRefresh(urlRecord);
+  assert.equal(subject.refreshingId, 'url');
+  const staleCallback = [...timers.values()][0].callback;
+  subject.beginRefresh({ ...urlRecord, id: 'other' });
+  assert.equal(requests, 1, 'repeated taps cannot replace an in-flight operation');
+  advance(6000);
+  assert.equal(subject.refreshingId, 'url', 'spinner survives the old six-second cutoff');
+  subject.onSubscriptionsChanged();
+  assert.equal(subject.refreshingId, 'url', 'unchanged metadata is not completion');
+  advance(14500);
+  assert.equal(subject.refreshingId, 'url', 'spinner survives the twenty-second loader timeout');
+  subject.subscriptions = [{ ...urlRecord, updatedAt: 101 }];
+  subject.onSubscriptionsChanged();
+  assert.equal(subject.refreshingId, '', 'same-count credential rotation ends busy state');
+  assert.equal(timers.size, 0, 'completion clears the safety timer');
+
+  subject.beginRefresh(urlRecord);
+  staleCallback();
+  assert.equal(subject.refreshingId, 'url', 'old timeout cannot clear a newer operation');
+  advance(logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS);
+  assert.equal(subject.refreshingId, '', 'failure or no host update ends at the safety ceiling');
+  subject.beginRefresh(urlRecord);
+  subject.subscriptions = [];
+  subject.onSubscriptionsChanged();
+  assert.equal(subject.refreshingId, '', 'deleted row releases its spinner');
+
+  const requestsBeforePaste = requests;
+  subject.errorText = 'old error';
+  subject.beginRefresh(pasted);
+  assert.equal(requests, requestsBeforePaste, 'paste action never invokes network refresh');
+  assert.equal(subject.addSource, 'paste');
+  assert.equal(subject.inputName, pasted.name);
+  assert.equal(subject.inputUrl, '');
+  assert.equal(subject.errorText, '');
+  assert.equal(scrolls, 1, 're-import brings the paste form into view');
+  assert.equal(timers.size, 0);
+  const sheet = read('ui/proxy/SubscriptionSheet.ets');
+  assert.match(sheet, /Text\(subscriptionRefreshActionLabel\(record\)\)/);
+  assert.match(sheet, /\.onClick\(\(\) => this\.beginRefresh\(record\)\)/);
+  assert.match(sheet, /Scroll\(this\.formScroller\)/);
+  console.log('PASS B2 refresh completion, 25-second safety, stale timers and paste re-import UX');
+}
+
+testSubscriptionSheet();
 testAutoRefreshPool().catch(error => { console.error(error); process.exitCode = 1; });

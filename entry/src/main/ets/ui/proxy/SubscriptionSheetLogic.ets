@@ -17,6 +17,18 @@ import { SubscriptionRecord } from '../../contracts/ProxyContracts';
 /** Header shown when no subscription is saved yet (both modes). */
 export const EMPTY_SUBSCRIPTION_HEADER: string = '已保存订阅';
 
+/** Covers the loader's 15 s / 20 s network timeouts plus parse/publish time. */
+export const SUBSCRIPTION_REFRESH_TIMEOUT_MS: number = 25000;
+
+/** Paste imports have no URL in the current SubscriptionRecord contract. */
+export function requiresSubscriptionReimport(record: SubscriptionRecord): boolean {
+  return record.url.trim().length === 0;
+}
+
+export function subscriptionRefreshActionLabel(record: SubscriptionRecord): string {
+  return requiresSubscriptionReimport(record) ? '重新导入' : '刷新';
+}
+
 /**
  * Restricts an explicit selection to ids that still exist, preserving the
  * subscription registry order (stable rendering + stable card keys).
@@ -103,7 +115,7 @@ export function isAcceptableSubscriptionUrl(raw: string): boolean {
  * True once the host snapshot proves a per-row refresh finished: the record's
  * node count OR its updatedAt moved. The timestamp covers a provider that
  * returned the same number of nodes with rotated credentials — the spinner
- * used to stay up until the 6 s safety timeout in that case.
+ * used to stay up until the safety timeout in that case.
  */
 export function didSubscriptionRefreshComplete(startNodeCount: number,
   startUpdatedAt: number, record: SubscriptionRecord): boolean {
