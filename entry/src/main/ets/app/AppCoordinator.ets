@@ -2299,10 +2299,26 @@ export class AppCoordinator {
     // nodes carry delayMs=0, which would otherwise wipe the speed-test column
     // right after the user tested it.
     const measured: Map<string, number> = this.proxyManager.getMeasuredDelays();
+    // A handoff clears live probe results immediately, but the visible node
+    // list can keep its last tested values until the new network settles.
+    // This display-only fallback never feeds route verification or the gate.
+    const displayDelays: Map<string, number> = new Map<string, number>();
+    measured.forEach((delay: number, name: string): void => {
+      if (delay > 0) { displayDelays.set(name, delay); }
+    });
+    if (this.proxySnapshot.networkTransitionPending && this.lastMeasuredDelays !== null) {
+      for (let i = 0; i < loadedNodes.length; i++) {
+        const name: string = loadedNodes[i].name;
+        if (!displayDelays.has(name)) {
+          const previousDelay: number = this.lastMeasuredDelays.get(name) ?? -1;
+          if (previousDelay > 0) { displayDelays.set(name, previousDelay); }
+        }
+      }
+    }
     this.nodes = reuseOrRebuildNodeList(this.nodes, this.lastLoadedNodesRef,
-      this.lastMeasuredDelays, loadedNodes, measured);
+      this.lastMeasuredDelays, loadedNodes, displayDelays);
     this.lastLoadedNodesRef = loadedNodes;
-    this.lastMeasuredDelays = measured;
+    this.lastMeasuredDelays = displayDelays;
     // P1-APP-2/P1-UI-10: live chained-pool membership for row badges and the
     // single-ping eligibility gate. Empty outside CHAINED (fail closed).
     this.chainedEligibleNames = stabilizeNames(this.chainedEligibleNames,
