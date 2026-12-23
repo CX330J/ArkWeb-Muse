@@ -91,10 +91,10 @@ async function testMihomoDeadlines() {
     };
     const stopped = MihomoCore.stopAsync();
     await flush();
-    const stopTimer = [...timers.values()].find(item => item.delay === 6000);
-    assert.ok(stopTimer, 'stopAsync installs a six-second deadline');
+    const stopTimer = [...timers.values()].find(item => item.delay === 10000);
+    assert.ok(stopTimer, 'stopAsync installs a ten-second deadline aligned with native stop');
     stopTimer.callback();
-    assert.equal((await stopped).error, '内核无响应，请重启应用');
+    assert.equal((await stopped).error, '内核停止超时，已暂缓新的启动');
 
     MihomoCore.resetForTests();
     timers.clear();

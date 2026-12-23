@@ -380,3 +380,83 @@ export function formatBatchRefreshSummary(succeeded: number, total: number): str
   }
   return '已刷新 ' + succeeded.toString() + '/' + total.toString() + ' 个订阅';
 }
+
+/**
+ * Structured classification for startup / network-handoff failures.
+ *
+ * Existing call sites still compare human-readable error strings, so the
+ * classifier is additive and never changes the emitted messages. Transient
+ * failures (exit verification, post-handoff startup, port-bind races) remain
+ * recoverable while the gate stays fail-closed; deterministic config errors,
+ * cancelled starts and unknown failures are never retried blindly.
+ */
+export enum HandoffFailureKind {
+  /** Empty message: no failure. */
+  NONE = 'none',
+  /** New network's exit could not be verified yet (transient, retryable). */
+  EXIT_VERIFICATION = 'exit-verification',
+  /** Kernel boot after a network switch failed (transient, retryable). */
+  STARTUP = 'startup',
+  /** Kernel boot lost its socket to a dying previous kernel (retryable). */
+  PORT_CONFLICT = 'port-conflict',
+  /** Deterministic config / subscription / parse failure (not retryable). */
+  CONFIG = 'config',
+  /** Start was superseded by a stop or a newer attempt (not retryable). */
+  CANCELLED = 'cancelled',
+  /** Unrecognised failure: fail closed and do not auto-retry. */
+  UNKNOWN = 'unknown'
+}
+
+/**
+ * Classify a handoff / startup failure message. The Chinese strings match the
+ * exact reasons emitted by ProxyManager's handoff path; English variants cover
+ * the NAPI bridge and future callers.
+ */
+export function classifyHandoffFailure(message: string): HandoffFailureKind {
+  if (message.length === 0) {
+    return HandoffFailureKind.NONE;
+  }
+  const lower: string = message.toLowerCase();
+  if (message.indexOf('新网络的代理出口验证失败') >= 0 ||
+    message.indexOf('网络切换后的出口') >= 0 ||
+    lower.indexOf('exit verification') >= 0 ||
+    lower.indexOf('exit-verification') >= 0 ||
+    lower.indexOf('egress verification') >= 0) {
+    return HandoffFailureKind.EXIT_VERIFICATION;
+  }
+  if (message.indexOf('网络切换后的代理启动失败') >= 0 ||
+    lower.indexOf('handoff startup') >= 0 ||
+    lower.indexOf('startup after network') >= 0) {
+    return HandoffFailureKind.STARTUP;
+  }
+  if (isPortConflictError(message)) {
+    return HandoffFailureKind.PORT_CONFLICT;
+  }
+  if (lower.indexOf('canceled') >= 0 || lower.indexOf('cancelled') >= 0 ||
+    message.indexOf('取消') >= 0) {
+    return HandoffFailureKind.CANCELLED;
+  }
+  if (lower.indexOf('config') >= 0 || lower.indexOf('subscription') >= 0 ||
+    lower.indexOf('yaml') >= 0 || lower.indexOf('parse') >= 0 ||
+    message.indexOf('配置') >= 0 || message.indexOf('订阅') >= 0) {
+    return HandoffFailureKind.CONFIG;
+  }
+  return HandoffFailureKind.UNKNOWN;
+}
+
+/** True when a handoff failure is transient and may be retried fail-closed. */
+export function isRecoverableHandoffFailure(message: string): boolean {
+  const kind: HandoffFailureKind = classifyHandoffFailure(message);
+  return kind === HandoffFailureKind.EXIT_VERIFICATION ||
+    kind === HandoffFailureKind.STARTUP ||
+    kind === HandoffFailureKind.PORT_CONFLICT;
+}
+
+/**
+ * True when a startup failure is transient (post-handoff boot failure, port
+ * race, or exit verification) and a later start attempt may succeed. Config,
+ * cancellation and unknown failures return false so callers fail closed.
+ */
+export function isRecoverableStartupFailure(message: string): boolean {
+  return isRecoverableHandoffFailure(message);
+}
