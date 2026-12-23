@@ -15,6 +15,7 @@
  */
 
 import { ProxyNode } from '../../contracts/ProxyContracts';
+import { parseStructuredName, StructuredNodeName } from '../../proxy/chain/ChainModel';
 import {
   classifyNodeRegion,
   REGION_OTHER,
@@ -50,26 +51,9 @@ export const NODE_REGION_MEMO_CAP: number = 512;
 /** NUL separator so `name + server` memo keys can never collide. */
 const REGION_MEMO_SEP: string = String.fromCharCode(0);
 
-/** Delimiter between structured chain-name fields (`role | airport | label`). */
-const ACTIVE_NAME_DELIMITER: string = '|';
-
 /**
- * Every row name that the active exit label can represent.
- *
- * P2-17: ChainBuilder stamps chains as `role | airport | <label>` and a node
- * LABEL may itself contain the ` | ` delimiter (e.g.
- * `落地出口 | ExampleAirport | 🇯🇵AWS-JP10 | ISP-Recommended`). Splitting on `|` and
- * comparing single segments therefore missed the live row whenever the plain
- * row name was multi-segment. The accepted keys are:
- *
- *   1. the FULL active label (exact match);
- *   2. every ` | `-boundary suffix (the trailing label may be multi-segment);
- *   3. the FULL remainder after stripping the `role | airport | ` header;
- *   4. every individual field (legacy per-field match, preserved for hosts
- *      that pass a bare role/airport/label fragment).
- *
- * Every key is compared by EXACT string equality — never a substring test —
- * so `AWS日本1` can never match `AWS-JP10`.
+ * Accept the exact active name and its complete structured leaf label only.
+ * Roles, airport tokens and fragments of a multi-part label are not node IDs.
  */
 export function activeNodeMatchKeys(activeNodeName: string): Array<string> {
   const active: string = activeNodeName.trim();
@@ -78,28 +62,11 @@ export function activeNodeMatchKeys(activeNodeName: string): Array<string> {
     return keys;
   }
   keys.push(active);
-  const segments: Array<string> = active.split(ACTIVE_NAME_DELIMITER);
-  // (2) ` | `-boundary suffixes: join from each boundary and trim the padding
-  // so `A | B | C` also yields `B | C` (a multi-segment trailing label).
-  for (let i = 1; i < segments.length; i++) {
-    const suffix: string = segments.slice(i).join(ACTIVE_NAME_DELIMITER).trim();
-    if (suffix.length > 0 && keys.indexOf(suffix) < 0) {
-      keys.push(suffix);
-    }
-  }
-  // (3) structured `role | airport | <fullLabel>`: the label is the FULL
-  // remainder after the first two fields — never a single split segment.
-  if (segments.length >= 3) {
-    const fullLabel: string = segments.slice(2).join(ACTIVE_NAME_DELIMITER).trim();
+  const structured: StructuredNodeName = parseStructuredName(active);
+  if (structured.role !== 'plain') {
+    const fullLabel: string = structured.label.trim();
     if (fullLabel.length > 0 && keys.indexOf(fullLabel) < 0) {
       keys.push(fullLabel);
-    }
-  }
-  // (4) individual fields (exact equality only).
-  for (let i = 0; i < segments.length; i++) {
-    const field: string = segments[i].trim();
-    if (field.length > 0 && keys.indexOf(field) < 0) {
-      keys.push(field);
     }
   }
   return keys;

@@ -1454,9 +1454,14 @@ export struct NodeExplorerView {
       })
   }
 
-  /** True when a search query or region pill is narrowing the list. */
+  /** True when search, region or availability is narrowing the list. */
   private hasActiveExplorerFilter(): boolean {
-    return this.countryKey !== 'all' || this.debouncedSearch.trim().length > 0;
+    return this.countryKey !== 'all' || this.debouncedSearch.trim().length > 0 || this.availableOnly;
+  }
+
+  private isFilterEmptyState(): boolean {
+    return this.nodes.length > 0 && this.hasActiveExplorerFilter() &&
+      this.resultCount === 0 && this.timedOutRows.length === 0;
   }
 
   /**
@@ -1486,6 +1491,10 @@ export struct NodeExplorerView {
 
   /** Recovery tap: subscriptions when empty, filtered subset when filtered. */
   private runRecoveryAction(): void {
+    if (this.isFilterEmptyState()) {
+      this.showAllNodes();
+      return;
+    }
     if (this.nodes.length === 0) {
       this.onRequestAutoScreen();
       return;
@@ -1502,6 +1511,9 @@ export struct NodeExplorerView {
 
   /** Empty-state title: "all timed out" reads differently from "no rows". */
   private emptyStateTitle(): string {
+    if (this.isFilterEmptyState()) {
+      return '无匹配节点';
+    }
     if (this.availableOnly || this.timedOutRows.length > 0) {
       return '暂无可用节点';
     }
@@ -1510,6 +1522,9 @@ export struct NodeExplorerView {
 
   /** One calm line explaining WHY the list is empty. */
   private emptyStateHint(): string {
+    if (this.isFilterEmptyState()) {
+      return '当前筛选没有匹配节点，清空筛选后可查看全部节点';
+    }
     if (this.availableOnly) {
       return '当前仅显示已测速可用节点，可能尚未测速';
     }
@@ -1571,7 +1586,7 @@ export struct NodeExplorerView {
         .textAlign(TextAlign.Center)
       Row({ space: 8 }) {
         if (this.nodes.length > 0) {
-          Button('显示全部节点', { type: ButtonType.Normal })
+          Button(this.hasActiveExplorerFilter() ? '清空筛选' : '显示全部节点', { type: ButtonType.Normal })
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontSize(BUTTON_COMPACT)
             .fontWeight(WEIGHT_MEDIUM)
@@ -1584,24 +1599,26 @@ export struct NodeExplorerView {
             .padding(COMPACT_INSETS)
             .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
             .onClick(() => this.showAllNodes())
-            .accessibilityText('显示全部节点，清除筛选')
+            .accessibilityText(this.hasActiveExplorerFilter() ? '清空筛选，显示全部节点' : '显示全部节点')
         }
-        Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : this.recoveryActionLabel()), { type: ButtonType.Normal })
-          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-          .fontSize(BUTTON_COMPACT)
-          .fontWeight(WEIGHT_MEDIUM)
-          .fontColor(ProxyUiColors.primary(this.darkMode))
-          .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-          .layoutWeight(1)
-          .enabled(!this.batchTesting)
-          .stateEffect(true)
-          .height(BUTTON_COMPACT_HEIGHT)
-          .borderRadius(BUTTON_COMPACT_RADIUS)
-          .padding(COMPACT_INSETS)
-          .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
-          .onClick(() => this.runRecoveryAction())
-          .accessibilityText(this.nodes.length === 0 ? '打开订阅管理' :
-            (this.batchTesting ? '正在筛查测速' : this.recoveryActionLabel()))
+        if (!this.isFilterEmptyState()) {
+          Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : this.recoveryActionLabel()), { type: ButtonType.Normal })
+            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+            .fontSize(BUTTON_COMPACT)
+            .fontWeight(WEIGHT_MEDIUM)
+            .fontColor(ProxyUiColors.primary(this.darkMode))
+            .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+            .layoutWeight(1)
+            .enabled(!this.batchTesting)
+            .stateEffect(true)
+            .height(BUTTON_COMPACT_HEIGHT)
+            .borderRadius(BUTTON_COMPACT_RADIUS)
+            .padding(COMPACT_INSETS)
+            .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
+            .onClick(() => this.runRecoveryAction())
+            .accessibilityText(this.nodes.length === 0 ? '打开订阅管理' :
+              (this.batchTesting ? '正在筛查测速' : this.recoveryActionLabel()))
+        }
       }
       .width('100%')
     }

@@ -191,4 +191,67 @@ async function testAutoRefreshPool() {
   console.log('PASS B2 fresh/cache/unchanged auto-refresh, queued sync and pending-apply notification');
 }
 
+function testActiveNodeIdentity() {
+  const chain = declarations('proxy/chain/ChainModel.ets',
+    ['NAME_DELIMITER', 'TRANSIT_ROLE', 'parseStructuredName']);
+  const model = declarations('ui/proxy/NodeListModel.ets', [
+    'activeNodeMatchKeys', 'nodeMatchesActiveKeys', 'isNodeMatchingActive'
+  ], { parseStructuredName: chain.parseStructuredName });
+  for (const role of ['落地出口', '203.0.113.7', 'Custom landing']) {
+    const active = role + ' | Airport | Tokyo | ISP';
+    assert.deepEqual(Array.from(model.activeNodeMatchKeys(active)), [active, 'Tokyo | ISP']);
+    for (const name of [active, 'Tokyo | ISP']) assert.equal(model.isNodeMatchingActive(name, active), true);
+    for (const name of [role, 'Airport', 'Tokyo', 'ISP', 'Airport | Tokyo | ISP']) {
+      assert.equal(model.isNodeMatchingActive(name, active), false, 'fragment is not a node ID: ' + name);
+    }
+  }
+  assert.equal(model.isNodeMatchingActive('Plain | Name', 'Plain | Name'), true);
+  assert.equal(model.isNodeMatchingActive('Name', 'Plain | Name'), false);
+  assert.equal(model.isNodeMatchingActive('Tokyo', 'Landing | Airport | Tokyo'), true);
+  assert.equal(model.isNodeMatchingActive('Tokyo', 'Landing|Airport|Tokyo'), false,
+    'bare pipes are not structured-name delimiters');
+  assert.equal(model.isNodeMatchingActive('', ''), false);
+  console.log('PASS B2 exact chain and complete leaf identity without token highlights');
+}
+
+function testExplorerEmptyState() {
+  const Subject = methods('ui/proxy/NodeExplorerView.ets', 'NodeExplorerView', [
+    'hasActiveExplorerFilter', 'isFilterEmptyState', 'emptyStateTitle', 'emptyStateHint',
+    'runRecoveryAction', 'showAllNodes'
+  ], { animateAt120Hz: (context, duration, curve, callback) => callback(),
+    CHIP_ANIM_MS: 1, curves: { responsiveSpringMotion() {} } });
+  const subject = new Subject();
+  let subscriptionRequests = 0;
+  Object.assign(subject, {
+    nodes: [{ name: 'Tokyo' }], countryKey: 'all', debouncedSearch: '', searchText: '',
+    availableOnly: false, resultCount: 0, timedOutRows: [], lifecycleEpoch: 1, disposed: false,
+    getUIContext() {}, clearSearchDebounce() {},
+    onRequestAutoScreen() { subscriptionRequests++; }
+  });
+  for (const filter of [{ countryKey: 'US' }, { debouncedSearch: 'missing', searchText: 'missing' },
+    { availableOnly: true }]) {
+    Object.assign(subject, { countryKey: 'all', searchText: '', debouncedSearch: '', availableOnly: false }, filter);
+    assert.equal(subject.isFilterEmptyState(), true);
+    assert.equal(subject.emptyStateTitle(), '无匹配节点');
+    assert.match(subject.emptyStateHint(), /清空筛选/);
+    subject.runRecoveryAction();
+    assert.equal(subject.countryKey, 'all');
+    assert.equal(subject.searchText, '');
+    assert.equal(subject.debouncedSearch, '');
+    assert.equal(subject.availableOnly, false);
+  }
+  assert.equal(subscriptionRequests, 0, 'clearing a filter never opens subscriptions or runs a scan');
+  subject.nodes = [];
+  assert.equal(subject.isFilterEmptyState(), false);
+  assert.match(subject.emptyStateHint(), /订阅/);
+  subject.runRecoveryAction();
+  assert.equal(subscriptionRequests, 1, 'truly empty pools keep subscription recovery');
+  assert.match(read('ui/proxy/NodeExplorerView.ets'),
+    /Button\(this\.hasActiveExplorerFilter\(\) \? '清空筛选'[\s\S]*?\.onClick\(\(\) => this\.showAllNodes\(\)\)/,
+    'visible clear-filter CTA reaches the tested reset handler');
+  console.log('PASS B2 search/region/availability empty states and clear-filter action');
+}
+
+testActiveNodeIdentity();
+testExplorerEmptyState();
 testAutoRefreshPool().catch(error => { console.error(error); process.exitCode = 1; });
