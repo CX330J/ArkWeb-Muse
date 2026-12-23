@@ -330,6 +330,8 @@ export struct ChainedProxyCard {
   @State editTls: boolean = false;
   @State editTlsOverride: boolean = false;
   @State editSkipCertVerify: boolean = false;
+  /** Inline validation feedback for an invalid landing port draft. */
+  @State private portError: string = '';
 
   // ---- transit candidate picker ------------------------------------------
   @State private transitSearchText: string = '';
@@ -642,6 +644,16 @@ export struct ChainedProxyCard {
       this.getUIContext().getFocusController().clearFocus();
     } catch (err) {
       // No focused field — nothing to flush.
+    }
+    if (!isValidLandingPortText(this.editPortText)) {
+      const message: string = '端口需为 1–65535 的整数';
+      if (this.portError !== message) {
+        this.portError = message;
+      }
+      return;
+    }
+    if (this.portError.length > 0) {
+      this.portError = '';
     }
     const next: ChainAdvancedConfig = this.emitConfig();
     if (this.preparingChain) {
@@ -994,7 +1006,12 @@ export struct ChainedProxyCard {
         .onChange((value: string) => {
           this.noteLandingEdit();
           if (this.editPortText !== value) this.editPortText = value;
+          if (this.portError.length > 0) this.portError = '';
         })
+
+      if (this.portError.length > 0) {
+        ErrorBanner({ message: this.portError })
+      }
 
       if (protocolHasUsername(this.editProtocol)) {
         TextInput({ placeholder: '用户名', text: this.editUsername })
@@ -1413,6 +1430,16 @@ function parsePortOr(text: string, fallback: number): number {
     return fallback;
   }
   return parsed;
+}
+
+/** Strict port validation for the save path (rejects silent fallback). */
+function isValidLandingPortText(text: string): boolean {
+  const trimmed: string = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const parsed: number = Number(trimmed);
+  return Number.isFinite(parsed) && Math.floor(parsed) === parsed && parsed >= 1 && parsed <= 65535;
 }
 
 /** Clamp-parse an int field with fallback. */

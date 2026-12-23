@@ -16,6 +16,7 @@
 
 import {
   PROXY_UI_DARK_KEY,
+  UiDisplayedAutomationVerdict,
   UiNetworkAutomationState,
   UiNetworkEnv,
   UiNetworkAutoAction,
@@ -23,7 +24,7 @@ import {
   UiWifiSsidRule,
   ProxyUiColors,
   isProxyUiDark,
-  resolveNetworkAction,
+  resolveDisplayedAutomationVerdict,
   readableForegroundOn
 } from './ProxyUiModels';
 import {
@@ -137,7 +138,7 @@ export struct NetworkAutomationCard {
   // ---- callbacks (host wires these to the automation engine) --------------
   onMasterToggle: (enabled: boolean) => void = () => {};
   onBaseActionChange: (transport: string, action: UiNetworkAutoAction) => void = () => {};
-  onSaveSsidRule: (rule: UiWifiSsidRule) => void = () => {};
+  onSaveSsidRule: (rule: UiWifiSsidRule) => Promise<boolean> = (): Promise<boolean> => Promise.resolve(true);
   onDeleteSsidRule: (ruleId: string) => void = () => {};
   onToggleSsidRule: (ruleId: string, enabled: boolean) => void = () => {};
   onManualOverrideToggle: (enabled: boolean) => void = () => {};
@@ -153,6 +154,8 @@ export struct NetworkAutomationCard {
   @State formAction: UiNetworkAutoAction = 'disable_proxy';
   @State formNote: string = '';
   @State formError: string = '';
+  /** True while an async rule save is in flight (keeps the form open). */
+  @State private formSaving: boolean = false;
 
   /** True after unmount — animation callbacks must not mutate state. */
   private disposed: boolean = false;
@@ -215,7 +218,12 @@ export struct NetworkAutomationCard {
    * like a bug; 立即执行一次 clears the override and re-applies the rule.
    */
   private isManualOverrideSuppressed(): boolean {
-    return this.state.enabled && this.state.suppressedByManualOverride === true;
+    return this.displayedVerdict().manualOverride;
+  }
+
+  /** Single authoritative source for pill text/surface/ink. */
+  private displayedVerdict(): UiDisplayedAutomationVerdict {
+    return resolveDisplayedAutomationVerdict(this.state, this.currentEnv);
   }
 
   /** Short transport word for the one-row collapsed pill. */
@@ -259,11 +267,11 @@ export struct NetworkAutomationCard {
     if (!this.state.enabled) {
       return '已关闭';
     }
-    if (this.isManualOverrideSuppressed()) {
+    const verdict: UiDisplayedAutomationVerdict = this.displayedVerdict();
+    if (verdict.manualOverride) {
       return '已手动覆盖';
     }
-    const action: UiNetworkAutoAction = resolveNetworkAction(this.state, this.currentEnv);
-    return this.compactTransportLabel() + ' → ' + this.compactActionLabel(action);
+    return this.compactTransportLabel() + ' → ' + this.compactActionLabel(verdict.action);
   }
 
   /** AA-safe warn ink for the manual-override pill (`warn` on `warnSoft`). */
@@ -271,10 +279,29 @@ export struct NetworkAutomationCard {
     return ProxyUiColors.warn(this.darkMode);
   }
 
-  /** Pill surface: warn while overridden, success when live, neutral otherwise. */
+  /** Pill ink: override warn, hold neutral, live success, offline secondary. */
+  private pillTextColor(verdict: UiDisplayedAutomationVerdict): string {
+    if (!this.state.enabled) {
+      return ProxyUiColors.textTertiary(this.darkMode);
+    }
+    if (verdict.manualOverride) {
+      return this.overridePillInkColor();
+    }
+    if (verdict.holdDirect) {
+      return ProxyUiColors.textSecondary(this.darkMode);
+    }
+    return this.currentEnv.online ? this.pillInkColor()
+      : ProxyUiColors.textSecondary(this.darkMode);
+  }
+
+  /** Pill surface: warn while overridden, neutral while holding, else status. */
   private pillSurfaceColor(): string {
-    if (this.isManualOverrideSuppressed()) {
+    const verdict: UiDisplayedAutomationVerdict = this.displayedVerdict();
+    if (verdict.manualOverride) {
       return ProxyUiColors.warnSoft(this.darkMode);
+    }
+    if (verdict.holdDirect) {
+      return ProxyUiColors.chipRest(this.darkMode);
     }
     return this.state.enabled && this.currentEnv.online
       ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.chipRest(this.darkMode);
@@ -355,7 +382,7 @@ export struct NetworkAutomationCard {
    * One-tap "add current Wi-Fi": exact-match the live SSID and route it to
    * 关闭代理. Reuses an existing exact rule id so repeated taps are idempotent.
    */
-  private addCurrentWifiRule(): void {
+  private async addCurrentWifiRule(): Promise<void> {
     if (this.disposed) { return; }
     const ssid: string = this.currentEnv.ssid.trim();
     if (ssid.length === 0) {
@@ -378,7 +405,18 @@ export struct NetworkAutomationCard {
       enabled: true,
       note: existing !== null ? existing.note : ''
     };
-    this.onSaveSsidRule(saved);
+    let ok: boolean = false;
+    try {
+      ok = (await this.onSaveSsidRule(saved)) !== false;
+    } catch (err) {
+      ok = false;
+    }
+    if (this.disposed || ok) {
+      return;
+    }
+    if (this.formError !== '网络规则保存失败，请重试') {
+      this.formError = '网络规则保存失败，请重试';
+    }
   }
 
   private closeForm(): void {
@@ -407,8 +445,8 @@ export struct NetworkAutomationCard {
       });
   }
 
-  private saveForm(): void {
-    if (this.disposed) {
+  private async saveForm(): Promise<void> {
+    if (this.disposed || this.formSaving) {
       return;
     }
     const pattern: string = this.formPattern.trim();
@@ -438,8 +476,30 @@ export struct NetworkAutomationCard {
       enabled: enabled,
       note: this.formNote.trim()
     };
-    this.onSaveSsidRule(rule);
-    this.closeForm();
+    const epoch: number = this.lifecycleEpoch;
+    this.formSaving = true;
+    if (this.formError.length > 0) {
+      this.formError = '';
+    }
+    let saved: boolean = false;
+    try {
+      saved = (await this.onSaveSsidRule(rule)) !== false;
+    } catch (err) {
+      saved = false;
+    }
+    if (this.disposed || epoch !== this.lifecycleEpoch) {
+      return;
+    }
+    this.formSaving = false;
+    if (saved) {
+      this.closeForm();
+      return;
+    }
+    // Persistence/validation rejected the rule: keep every field so the user
+    // can retry, and spell out the failure instead of silently closing.
+    if (this.formError !== '网络规则保存失败，请重试') {
+      this.formError = '网络规则保存失败，请重试';
+    }
   }
 
   /** Confirms before deleting an SSID rule (pattern shown in the dialog). */
@@ -633,7 +693,7 @@ export struct NetworkAutomationCard {
           .layoutWeight(1)
           .accessibilityText('取消编辑 Wi-Fi 规则')
           .onClick(() => this.closeForm())
-        Button(this.editingRuleId.length > 0 ? '保存修改' : '保存规则', { type: ButtonType.Normal })
+        Button(this.formSaving ? '保存中…' : (this.editingRuleId.length > 0 ? '保存修改' : '保存规则'), { type: ButtonType.Normal })
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontSize(BUTTON_PRIMARY)
           .fontWeight(WEIGHT_MEDIUM)
@@ -642,10 +702,11 @@ export struct NetworkAutomationCard {
           .height(BUTTON_PRIMARY_HEIGHT)
           .borderRadius(BUTTON_PRIMARY_RADIUS)
           .padding(PRIMARY_INSETS)
+          .enabled(!this.formSaving)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .layoutWeight(2)
           .accessibilityText(this.editingRuleId.length > 0 ? '保存修改的 Wi-Fi 规则' : '保存新 Wi-Fi 规则')
-          .onClick(() => this.saveForm())
+          .onClick(() => { this.saveForm(); })
       }
       .width('100%')
     }
@@ -673,12 +734,7 @@ export struct NetworkAutomationCard {
           Text(this.compactPillText())
             .fontSize(BADGE)
             .fontWeight(WEIGHT_MEDIUM)
-            .fontColor(this.isManualOverrideSuppressed()
-              ? this.overridePillInkColor()
-              : (this.state.enabled
-                ? (this.currentEnv.online ? this.pillInkColor()
-                  : ProxyUiColors.textSecondary(this.darkMode))
-                : ProxyUiColors.textTertiary(this.darkMode)))
+            .fontColor(this.pillTextColor(this.displayedVerdict()))
             .backgroundColor(this.pillSurfaceColor())
             .borderRadius(8)
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -912,7 +968,7 @@ export struct NetworkAutomationCard {
                     .padding(PRIMARY_INSETS)
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .accessibilityText('添加当前 Wi-Fi 为直连规则')
-                    .onClick(() => this.addCurrentWifiRule())
+                    .onClick(() => { this.addCurrentWifiRule(); })
                 }
                 Button({ type: ButtonType.Normal }) {
                   Row({ space: SPACE_XS }) {
@@ -945,7 +1001,8 @@ export struct NetworkAutomationCard {
               ForEach(this.state.ssidRules, (rule: UiWifiSsidRule) => {
                 this.ssidRuleRow(rule)
               }, (rule: UiWifiSsidRule) => rule.id + '_' + rule.pattern + '_'
-                + rule.matchMode + '_' + rule.action + '_' + (rule.enabled ? '1' : '0'))
+                + rule.matchMode + '_' + rule.action + '_' + (rule.enabled ? '1' : '0')
+                + '_' + rule.note)
             }
             .width('100%')
             .clip(true)
@@ -994,7 +1051,7 @@ export function defaultAutomationState(): UiNetworkAutomationState {
     cellularAction: 'enable_standard',
     defaultWifiAction: 'keep',
     ethernetAction: 'keep',
-    offlineAction: 'disable_proxy',
+    offlineAction: 'keep',
     ssidRules: [],
     lastDecisionText: '',
     suppressedByManualOverride: false

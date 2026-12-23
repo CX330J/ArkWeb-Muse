@@ -41,6 +41,21 @@ export enum ProxyBusyPolicy {
   EXECUTOR_WAITS = 'executor-waits'
 }
 
+/**
+ * Scheduling priority for a queued intent. Lower value = less urgent.
+ * Foreground user actions and network-handoff enforcement must never wait
+ * behind optional background maintenance (pool reloads, kernel heals); those
+ * background intents are also preemptible while they sit in a long idle wait.
+ */
+export enum ProxyTransitionPriority {
+  /** Optional maintenance that may be deferred/dropped for higher-priority work. */
+  BACKGROUND = 0,
+  /** Interactive or startup transitions (default). */
+  NORMAL = 1,
+  /** Network-handoff / fail-closed recovery: jumps ahead and clears background. */
+  URGENT = 2
+}
+
 /** How one transition settled. */
 export enum ProxyTransitionOutcome {
   /** The executor ran to completion (business failure is reported in-band). */
@@ -157,18 +172,29 @@ class QueuedProxyTransition {
   readonly label: string;
   readonly executor: ProxyTransitionExecutor;
   readonly busyPolicy: ProxyBusyPolicy;
+  readonly priority: ProxyTransitionPriority;
   readonly resolve: (completion: ProxyTransitionCompletion) => void;
+  /** Set when a background intent yields its idle wait to a higher-priority one. */
+  deferred: boolean = false;
 
   constructor(seq: number, lane: string, label: string,
     executor: ProxyTransitionExecutor, busyPolicy: ProxyBusyPolicy,
+    priority: ProxyTransitionPriority,
     resolve: (completion: ProxyTransitionCompletion) => void) {
     this.seq = seq;
     this.lane = lane;
     this.label = label;
     this.executor = executor;
     this.busyPolicy = busyPolicy;
+    this.priority = priority;
     this.resolve = resolve;
   }
+}
+
+/** Internal: one execution attempt's settlement plus whether it was deferred. */
+interface ProxyExecutionOutcome {
+  result: ProxyTransitionResult;
+  requeued: boolean;
 }
 
 /**
@@ -208,7 +234,8 @@ export class ProxyLifecycleQueue {
    */
   enqueue(lane: string, label: string,
     executor: ProxyTransitionExecutor,
-    busyPolicy: ProxyBusyPolicy = ProxyBusyPolicy.QUEUE_RETRY): Promise<ProxyTransitionCompletion> {
+    busyPolicy: ProxyBusyPolicy = ProxyBusyPolicy.QUEUE_RETRY,
+    priority: ProxyTransitionPriority = ProxyTransitionPriority.NORMAL): Promise<ProxyTransitionCompletion> {
     const seq: number = ++this.seqCounter;
     this.latestSeq = seq;
     this.latestSeqByLane.set(lane, seq);
@@ -225,7 +252,7 @@ export class ProxyLifecycleQueue {
       return promise;
     }
     const entry: QueuedProxyTransition =
-      new QueuedProxyTransition(seq, lane, label, executor, busyPolicy, resolveFn);
+      new QueuedProxyTransition(seq, lane, label, executor, busyPolicy, priority, resolveFn);
     // Latest-wins inside the lane: drop the older PENDING intent(s) and let
     // their callers settle immediately as superseded.
     for (let i = this.pending.length - 1; i >= 0; i--) {
@@ -235,9 +262,52 @@ export class ProxyLifecycleQueue {
         dropped.resolve(this.completionOf(dropped.seq, proxyTransitionSuperseded()));
       }
     }
-    this.pending.push(entry);
+    if (priority === ProxyTransitionPriority.URGENT) {
+      // A network-handoff/fail-closed recovery clears optional background
+      // maintenance that is still waiting: it must not queue behind it.
+      for (let i = this.pending.length - 1; i >= 0; i--) {
+        if (this.pending[i].priority === ProxyTransitionPriority.BACKGROUND) {
+          const dropped: QueuedProxyTransition = this.pending[i];
+          this.pending.splice(i, 1);
+          dropped.resolve(this.completionOf(dropped.seq, proxyTransitionSuperseded()));
+        }
+      }
+    }
+    this.insertPending(entry);
     this.kickDrain();
     return promise;
+  }
+
+  /** Convenience wrapper: enqueue a network-handoff / fail-closed recovery. */
+  enqueueUrgent(lane: string, label: string,
+    executor: ProxyTransitionExecutor,
+    busyPolicy: ProxyBusyPolicy = ProxyBusyPolicy.QUEUE_RETRY): Promise<ProxyTransitionCompletion> {
+    return this.enqueue(lane, label, executor, busyPolicy, ProxyTransitionPriority.URGENT);
+  }
+
+  /**
+   * Insert keeping higher priority first and FIFO within a priority band, so a
+   * recovery intent jumps ahead of queued maintenance without reordering peers.
+   */
+  private insertPending(entry: QueuedProxyTransition): void {
+    let index: number = this.pending.length;
+    for (let i = 0; i < this.pending.length; i++) {
+      if (this.pending[i].priority < entry.priority) {
+        index = i;
+        break;
+      }
+    }
+    this.pending.splice(index, 0, entry);
+  }
+
+  /** True when a strictly higher-priority intent is waiting behind `entry`. */
+  private hasHigherPriorityPending(entry: QueuedProxyTransition): boolean {
+    for (let i = 0; i < this.pending.length; i++) {
+      if (this.pending[i].priority > entry.priority) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -340,16 +410,22 @@ export class ProxyLifecycleQueue {
         }
         const entry: QueuedProxyTransition = nextEntry;
         this.active = entry;
-        let result: ProxyTransitionResult;
+        let outcome: ProxyExecutionOutcome;
         try {
-          result = await this.executeWithCooperativeRetry(entry);
+          outcome = await this.executeWithCooperativeRetry(entry);
         } catch (err) {
           // Every enqueue MUST settle: an unexpected wait/delay failure is a
           // failed transition, never a hung caller.
-          result = proxyTransitionFailed(transitionErrorText(err));
+          outcome = { result: proxyTransitionFailed(transitionErrorText(err)), requeued: false };
         }
         this.active = null;
-        entry.resolve(this.completionOf(entry.seq, result));
+        if (outcome.requeued) {
+          // A background intent yielded its idle wait to a higher-priority
+          // intent; re-insert (still bounded, still settles) and keep draining.
+          this.insertPending(entry);
+          continue;
+        }
+        entry.resolve(this.completionOf(entry.seq, outcome.result));
       }
     } finally {
       this.active = null;
@@ -365,24 +441,28 @@ export class ProxyLifecycleQueue {
    * A BUSY refusal is retried once (never immediately surfaced as a failure).
    */
   private async executeWithCooperativeRetry(
-    entry: QueuedProxyTransition): Promise<ProxyTransitionResult> {
+    entry: QueuedProxyTransition): Promise<ProxyExecutionOutcome> {
     let retries: number = 0;
     while (true) {
       if (entry.busyPolicy === ProxyBusyPolicy.EXECUTOR_WAITS) {
         // Preserve same-tick coalescing without adding a second idle budget.
         await Promise.resolve();
       } else {
-        await this.waitForManagerIdle();
+        await this.waitForManagerIdle(entry);
       }
       if (this.disposed) {
-        return proxyTransitionSuperseded();
+        return { result: proxyTransitionSuperseded(), requeued: false };
+      }
+      if (entry.deferred) {
+        entry.deferred = false;
+        return { result: proxyTransitionSuperseded(), requeued: true };
       }
       // Re-check AFTER the idle wait: a newer same-lane intent may have
       // arrived while this one was waiting. Skipping here is what makes a
       // rapid ON→OFF→ON burst collapse to ONE kernel call (latest-wins).
       if (this.isSupersededInLane(entry.lane, entry.seq) &&
         this.hasPendingForLane(entry.lane)) {
-        return proxyTransitionSuperseded();
+        return { result: proxyTransitionSuperseded(), requeued: false };
       }
       let result: ProxyTransitionResult;
       try {
@@ -391,24 +471,34 @@ export class ProxyLifecycleQueue {
         result = proxyTransitionFailed(transitionErrorText(err));
       }
       if (result.outcome !== ProxyTransitionOutcome.BUSY || entry.busyPolicy === ProxyBusyPolicy.EXECUTOR_WAITS) {
-        return result;
+        return { result: result, requeued: false };
       }
       if (retries >= this.maxBusyRetries || this.disposed ||
         this.isSupersededInLane(entry.lane, entry.seq)) {
-        return result;
+        return { result: result, requeued: false };
       }
       retries++;
       await this.delay(this.busyRetryDelayMs);
     }
   }
 
-  /** Short-poll until the manager reports idle or the budget expires. */
-  private async waitForManagerIdle(): Promise<void> {
+  /**
+   * Short-poll until the manager reports idle or the budget expires. A
+   * background intent abandons the wait as soon as a higher-priority intent is
+   * queued, so a network-handoff recovery never starves behind a slow idle
+   * wait; the background intent is then deferred (not lost).
+   */
+  private async waitForManagerIdle(entry: QueuedProxyTransition): Promise<void> {
     if (!this.isManagerBusy()) {
       return;
     }
     const deadline: number = Date.now() + this.idleBudgetMs;
     while (!this.disposed && this.isManagerBusy() && Date.now() < deadline) {
+      if (entry.priority === ProxyTransitionPriority.BACKGROUND &&
+        this.hasHigherPriorityPending(entry)) {
+        entry.deferred = true;
+        return;
+      }
       await this.delay(this.idlePollMs);
     }
   }

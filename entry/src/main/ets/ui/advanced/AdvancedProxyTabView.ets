@@ -255,6 +255,7 @@ export struct AdvancedProxyTabView {
               AutoSelectScoreCard({
                 weights: normalizeAutoSelectScoreWeights(this.filterConfig.autoSelectWeights),
                 saving: this.filterSaving,
+                lastError: this.filterError,
                 onSave: (weights: AutoSelectScoreWeights): void => this.onAutoSelectWeightsSave(weights)
               })
             }

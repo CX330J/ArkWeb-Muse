@@ -397,6 +397,12 @@ export struct ProxyTabView {
   @Prop autoSelecting: boolean = false;
   /** Name of the node whose single-node probe is in flight ('' = none). */
   @Prop pingingNodeName: string = '';
+  /** Per-node probes in flight (batch-safe replacement for one shared name). */
+  @Prop pingingNodeNames: Array<string> = [];
+  /** True while a smart screening run is in progress. */
+  @Prop screeningActive: boolean = false;
+  /** True while a completed screening result is still being drained. */
+  @Prop screeningDraining: boolean = false;
   /**
    * Read-only node-list projection; keep the host array identity intact.
    * `@ObjectLink` requires an `@Observed` class (the wrapper holds the same
@@ -445,13 +451,16 @@ export struct ProxyTabView {
    * (not the full 60-target batch).
    */
   onRequestAutoScreen: () => void = () => {};
+  /** Speed-test only the nodes currently visible under the explorer filter. */
+  onRequestSpeedTest: (nodeNames: Array<string>) => void = () => {};
   onRefreshSubscription: () => void = () => {};
   onSelectNode: (nodeName: string) => void = () => {};
   onPingNode: (nodeName: string) => void = () => {};
   // Network automation passthrough
   onAutomationMasterToggle: (enabled: boolean) => void = () => {};
   onAutomationBaseChange: (transport: string, action: string) => void = () => {};
-  onAutomationSaveRule: (rule: UiWifiSsidRule) => void = () => {};
+  onAutomationSaveRule: (rule: UiWifiSsidRule) => Promise<boolean> =
+    (): Promise<boolean> => Promise.resolve(true);
   onAutomationDeleteRule: (ruleId: string) => void = () => {};
   onAutomationToggleRule: (ruleId: string, enabled: boolean) => void = () => {};
   onAutomationOverrideToggle: (enabled: boolean) => void = () => {};
@@ -588,7 +597,9 @@ export struct ProxyTabView {
     const delayInk: string = hasDelay
       ? readableForegroundOn(delayBackground)
       : ProxyUiColors.neutralText(dark);
-    const busy: boolean = this.autoSelecting || this.batchTesting;
+    const screeningBusy: boolean = this.screeningActive === true ||
+      this.screeningDraining === true;
+    const busy: boolean = this.autoSelecting || this.batchTesting || screeningBusy;
     const resume: boolean = !!this.batchResumeText && hasSource;
     const showErrorBanner: boolean = snapshot.lastError.length > 0 &&
       !(busy && snapshot.lastError === SELECTION_BUSY_ERROR);
@@ -616,8 +627,8 @@ export struct ProxyTabView {
       autoSelectAccessibility: this.autoSelecting ? '正在自动选优' : '自动选优',
       batchLabel: this.batchTesting ? '停止' : (resume ? '继续测速' : '测速'),
       batchAccessibility: this.batchTesting ? '停止测速' : (resume ? '继续测速，' + this.batchResumeText : '测速'),
-      canAutoSelect: running && !this.autoSelecting && !this.batchTesting,
-      canBatchTest: !this.autoSelecting && hasSource,
+      canAutoSelect: running && !this.autoSelecting && !this.batchTesting && !screeningBusy,
+      canBatchTest: !this.autoSelecting && !screeningBusy && hasSource,
       busy: busy,
       progressText: busy ? this.progressStatusText() : '',
       idleSummary: busy ? '' : (this.batchTestStatusText || (resume ? this.batchResumeText : '')),
@@ -933,6 +944,7 @@ export struct ProxyTabView {
               activeNodeName: this.snapshot.activeNode,
               purityEntries: this.purityEntries,
               pingingNodeName: this.pingingNodeName,
+              pingingNodeNames: this.pingingNodeNames,
               chainedEligibleNames: this.chainedEligibleNames,
               isChainedMode: this.isChainedMode,
               landingDisplayName: this.landingDisplayName,
@@ -944,6 +956,8 @@ export struct ProxyTabView {
               if ((this.nodeList?.nodes?.length ?? 0) === 0) { this.onManageSubscriptions(); }
               else { this.onRequestAutoScreen(); }
             },
+              onRequestSpeedTest: (nodeNames: Array<string>): void =>
+                this.onRequestSpeedTest(nodeNames),
               onSelectNode: (nodeName: string) => this.onSelectNode(nodeName),
               onPingNode: (nodeName: string) => this.onPingNode(nodeName)
             })

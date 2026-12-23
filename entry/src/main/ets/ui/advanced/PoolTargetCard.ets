@@ -77,6 +77,23 @@ export struct PoolTargetCard {
     }
   }
 
+  /**
+   * Flushes a focused numeric field before saving. NumberFieldRow debounces
+   * edits by 600ms; blurring via clearFocus commits the pending draft through
+   * updateCount synchronously so Save never persists the stale value.
+   */
+  private flushAndSave(): void {
+    if (this.disposed || this.saving) {
+      return;
+    }
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      // No focused field — nothing to flush.
+    }
+    this.onSave(normalizePoolTargetCount(this.draftCount));
+  }
+
   build() {
     Column({ space: CARD_GAP }) {
       Row({ space: 8 }) {
@@ -130,7 +147,7 @@ export struct PoolTargetCard {
               .padding(PRIMARY_INSETS)
               .width('100%')
               .responseRegion({ x: 0, y: -2, width: '100%', height: 44 })
-              .onClick(() => this.onSave(this.draftCount))
+              .onClick(() => this.flushAndSave())
               .accessibilityText('保存节点池数量')
           }
           .width('100%')

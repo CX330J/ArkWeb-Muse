@@ -57,6 +57,15 @@ export interface UiNetworkEnv {
   online: boolean;
 }
 
+/** Snapshot of the engine's last automation verdict for pill rendering. */
+export interface UiAutomationDecisionSnapshot {
+  action: UiNetworkAutoAction;
+  holdDirect: boolean;
+  ruleLabel: string;
+  matched: boolean;
+  networkKey: string;
+}
+
 /** Full network automation state driven by the engine. */
 export interface UiNetworkAutomationState {
   enabled: boolean;
@@ -74,6 +83,13 @@ export interface UiNetworkAutomationState {
    * fixtures compile unchanged; missing/false both render the normal pill.
    */
   suppressedByManualOverride?: boolean;
+  /**
+   * Full last engine verdict (action/holdDirect/ruleLabel/matched/networkKey)
+   * so the compact pill never contradicts a hold-direct decision. Optional for
+   * backward compatibility with older fixtures; missing falls back to the
+   * config preview in `resolveNetworkAction`.
+   */
+  lastDecision?: UiAutomationDecisionSnapshot;
 }
 
 /** One smart-screening winner shown inside the 智能筛选 card (Top 3). */
@@ -812,6 +828,76 @@ export function resolveNetworkAction(state: UiNetworkAutomationState, env: UiNet
     return state.offlineAction;
   }
   return 'keep';
+}
+
+/** Verdict rendered by the automation card, combining live metadata + rules. */
+export interface UiDisplayedAutomationVerdict {
+  action: UiNetworkAutoAction;
+  holdDirect: boolean;
+  matched: boolean;
+  ruleLabel: string;
+  manualOverride: boolean;
+  fromDecision: boolean;
+}
+
+/**
+ * Resolves the automation verdict shown in the compact pill.
+ *
+ * The engine's last decision carries authoritative action/holdDirect/metadata
+ * (e.g. an unknown-SSID hold or a chained-mode action upgrade). When its
+ * networkKey matches the live environment it wins; stale decisions fall back
+ * to the pure config preview from `resolveNetworkAction`. Legacy states with
+ * no metadata keep the previous suppressed-by-manual-override behavior.
+ */
+export function resolveDisplayedAutomationVerdict(state: UiNetworkAutomationState,
+  env: UiNetworkEnv): UiDisplayedAutomationVerdict {
+  if (!state.enabled) {
+    const off: UiDisplayedAutomationVerdict = {
+      action: 'keep',
+      holdDirect: false,
+      matched: false,
+      ruleLabel: '',
+      manualOverride: false,
+      fromDecision: false
+    };
+    return off;
+  }
+  const meta: UiAutomationDecisionSnapshot | undefined = state.lastDecision;
+  const fresh: boolean = meta !== undefined && meta.networkKey.length > 0 &&
+    meta.networkKey === env.networkKey;
+  const override: boolean = state.suppressedByManualOverride === true &&
+    (meta === undefined || fresh);
+  if (override) {
+    const held: UiDisplayedAutomationVerdict = {
+      action: 'keep',
+      holdDirect: false,
+      matched: false,
+      ruleLabel: '',
+      manualOverride: true,
+      fromDecision: false
+    };
+    return held;
+  }
+  if (fresh && meta !== undefined) {
+    const decided: UiDisplayedAutomationVerdict = {
+      action: meta.holdDirect ? 'keep' : meta.action,
+      holdDirect: meta.holdDirect,
+      matched: meta.matched,
+      ruleLabel: meta.ruleLabel,
+      manualOverride: false,
+      fromDecision: true
+    };
+    return decided;
+  }
+  const fallback: UiDisplayedAutomationVerdict = {
+    action: resolveNetworkAction(state, env),
+    holdDirect: false,
+    matched: false,
+    ruleLabel: '',
+    manualOverride: false,
+    fromDecision: false
+  };
+  return fallback;
 }
 
 /** Human label for a transport value used in pills and rows. */
