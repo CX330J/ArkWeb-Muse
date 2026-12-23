@@ -155,6 +155,33 @@ export class ProxyProbeScheduler {
     return this.cancelledBackgroundGeneration;
   }
 
+  /**
+   * Cancel every in-flight round and probe flight immediately. Used on a
+   * network epoch change so a stale Wi-Fi probe can never block or publish
+   * into the new bearer's round.
+   */
+  cancelAll(): void {
+    this.cancelledBackgroundGeneration++;
+    this.closeRoundOnState();
+    const flights: Array<ProbeRunFlight> = Array.from(this.requestFlights.values());
+    for (const flight of flights) {
+      flight.pending.forEach((cancel: () => void): void => cancel());
+      flight.pending.clear();
+      Array.from(flight.owners).forEach((owner: ProbeRunOwner): void => owner.cancel());
+    }
+    this.requestFlights.clear();
+    this.requests.clear();
+    this.requestOwners.clear();
+  }
+
+  private closeRoundOnState(): void {
+    if (this.activeRoundState !== null) {
+      this.closeRound(this.activeRoundState);
+    } else {
+      this.cancelRound?.();
+    }
+  }
+
   cancelPriority(priority: ProbePriority): void {
     if (this.activeRound !== null && this.activePriority === priority) { this.cancelRound?.(); }
   }

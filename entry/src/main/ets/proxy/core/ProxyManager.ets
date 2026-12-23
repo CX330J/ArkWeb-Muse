@@ -166,6 +166,7 @@ import {
   STICKY_ATTRIBUTION_FRONT_FAIL,
   STICKY_ATTRIBUTION_OFFLINE,
   STICKY_ATTRIBUTION_OK,
+  STICKY_PROBE_BUDGET_EXHAUSTED,
   STICKY_PROBE_OFFLINE,
   StickyProbeFn,
   StickySwitchFn,
@@ -644,17 +645,33 @@ const HANDOFF_SHORT_PROOF_WINDOW_MS: number = 2200;
 const HANDOFF_RESERVE_DELAY_MS: number = 250;
 // Start a small reserve race quickly enough to overlap a stalled primary
 // proof. Successful primaries cancel it before it can compete with web traffic.
-const CROSS_BEARER_RESERVE_DELAY_MS: number = 250;
+const CROSS_BEARER_RESERVE_DELAY_MS: number = 150;
+// Cross-bearer primary proof cap: keeps the handoff fast while still covering
+// a slow 2-hop TLS handshake; reserves take over at the fail-fast boundary.
+const CROSS_BEARER_PRIMARY_PROOF_MS: number = 5500;
+// If every reserve probe fails fast (within this window), stop waiting on a
+// stalled primary and let the caller retry once after the route settles.
+const CROSS_BEARER_RESERVE_FAIL_FAST_MS: number = 1500;
 const HANDOFF_RESERVE_MAX_PROBES: number = 3;
 // A transient first proof can race default-route installation. Allow one
 // delayed proof while the egress gate remains closed; a second failure is
 // terminal for this network epoch.
 const HANDOFF_SETTLE_MS: number = 500;
+// Bounded automatic recovery for a recoverable startup/exit-verification
+// failure during a network transition. Max two attempts while the same bearer
+// stays online; the native egress gate remains blocked throughout.
+const HANDOFF_AUTO_RETRY_DELAYS_MS: Array<number> = [2500, 6000];
+// Guaranteed comparison window for screened fallback waves after handoff proof
+// failure, so Wave 1/2 always execute real network probes instead of being
+// starved by the route-proof reserve.
+const STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS: number = 7000;
 // Several apps can be listening to the same bearer. Keep a full proof in
 // each but let the visible one have priority over speculative measurements.
 const HIDDEN_HANDOFF_RESERVE_DELAY_MS: number = 1000;
 const HIDDEN_HANDOFF_PROBES: number = 2;
 const HANDOFF_RANKING_RECHECK_MS: number = 5000;
+/** Secondary route-proof URL when the primary Cloudflare IP is blocked. */
+const ROUTE_PROOF_FALLBACK_URL: string = 'https://cp.cloudflare.com/generate_204';
 
 /**
  * Iter 44C: pure wall-clock health predicate for the pipelined slot-0 probe.
@@ -721,7 +738,7 @@ const STARTUP_WAVE_SIZE: number = 6;
  * took 5.5–6.1 s on the device. Reserve a separate 8.5 s window for the
  * controller readbacks and the independent web route proof.
  */
-export const STARTUP_TOTAL_BUDGET_MS: number = 18000;
+export const STARTUP_TOTAL_BUDGET_MS: number = 22000;
 /** Manual "自动选优" race: wider wave, crisper (~2-3 s) result. */
 const MANUAL_PROBE_CONCURRENCY: number = 8;
 /**
@@ -737,7 +754,7 @@ const MANUAL_TOTAL_BUDGET_MS: number = 7500;
 const MANUAL_CHAINED_TOTAL_BUDGET_MS: number = 25000;
 const AUTO_SELECT_FALLBACK_RESERVE_MS: number = 1500;
 const STARTUP_FALLBACK_RESERVE_MS: number = 500;
-const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 8500;
+const STARTUP_ROUTE_PROOF_RESERVE_MS: number = 5500;
 const MANUAL_ROUTE_PROOF_RESERVE_MS: number = 2500;
 const MANUAL_CHAINED_ROUTE_PROOF_RESERVE_MS: number = 8500;
 const MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = BATCH_PROBE_TIMEOUT_MS;
@@ -784,7 +801,7 @@ export function fastBootRaceConfig(initial: boolean, chained: boolean = false): 
  * auto-select / warm-reserve rotation stays bounded; explicit full sweeps use
  * the passive probe-only catalogue and Node Explorer keeps every loaded node.
  */
-const AUTO_PROBE_MAX_CANDIDATES: number = DEFAULT_CANDIDATE_POOL_SIZE;
+const AUTO_PROBE_MAX_CANDIDATES: number = Math.max(60, DEFAULT_CANDIDATE_POOL_SIZE);
 
 /**
  * Cold-boot exit-verification retry policy (pure, unit-tested by
@@ -819,7 +836,7 @@ export const COLD_BOOT_VERIFY_RETRY_BACKOFF_MS: number = 250;
  * The retry shares the first attempt's absolute deadline so repeated failures
  * cannot stack another full cellular probe and web-proof window onto startup.
  */
-export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 18000;
+export const COLD_BOOT_VERIFY_RETRY_BUDGET_MS: number = 22000;
 /** On-disk filename of the live kernel config (controller secret inside). */
 const ACTIVE_CONFIG_FILENAME: string = '/mihomo_active.yaml';
 
@@ -1658,7 +1675,10 @@ interface ChainedPoolHealth {
  * chained auto-select can never probe or select a plain node.
  */
 export function filterLandingChainCandidates(members: Array<string>): Array<string> {
-  return filterProbeCandidates(members, true);
+  // The live fallback pool is read in full (up to the 60-node cap). The small
+  // 6/4 sizes are probe-wave limits applied AFTER ranking/diverse selection,
+  // never a pool truncation that would drop far-region chains.
+  return filterProbeCandidates(members, true, true);
 }
 
 /** Decode a YAML scalar quote pair (same rules as ConfigBuilder's `q()`). */
@@ -2081,6 +2101,12 @@ export const DIRECT_PREWARM_MAX_ROUNDS: number = 60;
 export const SILENT_SCREEN_MAX_CONCURRENCY: number = STARTUP_PROBE_CONCURRENCY;
 /** Per-probe budget for silent screening (real 2-hop dial + TLS wall clock). */
 const SILENT_SCREEN_PROBE_TIMEOUT_MS: number = 3000;
+/** Bounded budget for background chained silent/standby passes (ms). */
+const SILENT_SCREEN_CHAINED_PROBE_TIMEOUT_MS: number = 4000;
+/** Hard cap on standby kernel rotations per network (prevents Mihomo thrash). */
+const STANDBY_ROTATION_MAX_PER_NETWORK: number = 4;
+/** Max exponential backoff multiplier for standby rotations. */
+const STANDBY_ROTATION_BACKOFF_CAP: number = 4;
 /** Minimum gap between two automatic silent screening passes (ms). */
 export const SILENT_SCREEN_MIN_GAP_MS: number = 1500;
 /** Delay before the first staggered post-boot warm-up pass (ms). */
@@ -2400,9 +2426,13 @@ export function resolvePreferredBootChain(preferredPlainNode: string,
  *   turn "the local controller never answered" into a stored `0` timeout;
  * - every other non-positive result (timeout / HTTP failure / `0`) is `-1`.
  */
+export function isProbeNonVerdict(delayMs: number): boolean {
+  return delayMs === STICKY_PROBE_OFFLINE || delayMs === STICKY_PROBE_BUDGET_EXHAUSTED;
+}
+
 export function resolvePingVerdict(rawDelayMs: number): number {
-  if (rawDelayMs === STICKY_PROBE_OFFLINE) {
-    return STICKY_PROBE_OFFLINE;
+  if (isProbeNonVerdict(rawDelayMs)) {
+    return rawDelayMs;
   }
   return rawDelayMs > 0 ? rawDelayMs : -1;
 }
@@ -2420,7 +2450,7 @@ export function resolvePingVerdict(rawDelayMs: number): number {
  */
 export function shouldRecordStickyFailure(action: string, delayMs: number): boolean {
   return action === STICKY_ACTION_ACTIVE_FAILING && delayMs <= 0 &&
-    delayMs !== STICKY_PROBE_OFFLINE;
+    !isProbeNonVerdict(delayMs);
 }
 
 /**
@@ -2439,7 +2469,7 @@ export function shouldRecordDeadRouteOnFailover(isEmergencyFailover: boolean,
   if (!isEmergencyFailover) {
     return false;
   }
-  return delayMs <= 0 && delayMs !== STICKY_PROBE_OFFLINE;
+  return delayMs <= 0 && !isProbeNonVerdict(delayMs);
 }
 
 /**
@@ -2589,6 +2619,15 @@ export class ProxyManagerImpl implements IProxyManager {
   private handoffRetryEpoch: number = -1;
   private handoffRetryImmediate: boolean = false;
   private preArmHandoffInFlight: boolean = false;
+  /** Structured transient-handoff flag: survives fail() and blocks enabled=false. */
+  private recoverableHandoffFailure: boolean = false;
+  /** Bounded post-settle auto-retry for a recoverable handoff failure. */
+  private handoffAutoRetryTimer: number = -1;
+  private handoffAutoRetryEpoch: number = -1;
+  private handoffAutoRetryCount: number = 0;
+  /** Cross-bearer handoff fast-failure tracking for the one settle retry. */
+  private lastHandoffFastFailure: boolean = false;
+  private handoffSettleRetryEpoch: number = -1;
 
   // ---- sticky health (OpenWrt v3.1 mobile port) ----
   /** Dual-URL probing, 3-round anti-flap, cooldown/quarantine, diversity. */
@@ -2797,6 +2836,9 @@ export class ProxyManagerImpl implements IProxyManager {
   private silentScreenCycleDoneAt: number = 0;
   private standbyRotationKey: string = '';
   private standbyRotationAt: number = 0;
+  /** Per-network standby rotation count/backoff (stops 15s Mihomo thrash). */
+  private standbyRotationCount: number = 0;
+  private standbyRotationNetworkKey: string = '';
   private silentPolicyRevision: number = 0;
   /** Pending staggered post-boot warm-up timer id (-1 = none). */
   private postBootWarmupTimerId: number = -1;
@@ -2958,6 +3000,9 @@ export class ProxyManagerImpl implements IProxyManager {
       clearTimeout(this.handoffRetryTimer);
       this.handoffRetryTimer = -1;
     }
+    // A stopping watcher must never leave a recoverable-handoff auto-retry
+    // timer running against a lifecycle it no longer owns.
+    this.clearHandoffRecovery();
     // A manual stop can release the UI barrier before a queued watcher
     // evaluation starts. Neither that callback nor an older proof may reopen.
     if (this.watcherStarted || this.snapshot.networkTransitionPending || this.pendingNetworkEvaluation !== null) {
@@ -3151,6 +3196,7 @@ export class ProxyManagerImpl implements IProxyManager {
   private isKernelLifecycleBusy(ownsPoolApply: boolean = false,
     ignoreTimedRefresh: boolean = false): boolean {
     return this.routeWriting || (this.poolApplyRunning && !ownsPoolApply) ||
+      this.standbyProbeStartPromise !== null ||
       isLifecycleKernelOwned(this.busy, this.autoSelecting,
         this.replenishingPool, ignoreTimedRefresh ? false : this.timedRefreshRunning, this.silentScreenRunning,
         this.probeAdmissionRunning);
@@ -3306,10 +3352,29 @@ export class ProxyManagerImpl implements IProxyManager {
       if (this.state !== ProxyRuntimeState.ERROR) {
         this.fail(result.error || '代理启动失败，请重试');
       }
-      await this.settings.saveEnabled(false);
+      // A transient startup/verification failure during a network transition
+      // must NOT persist enabled=false: that is what made cellular recovery
+      // permanently dead. Keep the fail-closed runtime + pending transition so
+      // the bounded auto-retry can recover it.
+      const recoverableHandoff: boolean = this.recoverableHandoffFailure ||
+        (this.snapshot.networkTransitionPending === true &&
+          this.isRecoverableHandoffError(result.error || ''));
+      if (!recoverableHandoff) {
+        await this.settings.saveEnabled(false);
+      }
       return false;
     } catch (err) {
       if (generation !== this.lifecycleGeneration) { return false; }
+      const message: string = this.errText(err);
+      const recoverableHandoff: boolean = this.snapshot.networkTransitionPending === true &&
+        (this.recoverableHandoffFailure || this.isRecoverableHandoffError(message));
+      if (recoverableHandoff) {
+        // Fail closed but keep the kernel + pending transition for the bounded
+        // auto-retry; never persist the user's enabled flag as false.
+        this.recoverableHandoffFailure = true;
+        this.fail(message);
+        return false;
+      }
       try {
         await this.settings.saveEnabled(false);
       } catch (saveError) {
@@ -3318,7 +3383,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (generation !== this.lifecycleGeneration) { return false; }
       await this.cleanupAfterFailure();
       if (generation !== this.lifecycleGeneration) { return false; }
-      return this.failBool(this.errText(err));
+      return this.failBool(message);
     } finally {
       this.busy = false;
       this.schedulePendingLifecycleDrain();
@@ -3355,6 +3420,9 @@ export class ProxyManagerImpl implements IProxyManager {
     // for the fail-closed teardown below).
     this.stopStandbyProbeKernel();
     this.busy = true;
+    // A confirmed disable owns the lifecycle now: cancel any pending
+    // recoverable-handoff retry from the previous state.
+    this.clearHandoffRecovery();
     // Stop the sticky heartbeat before tearing the kernel down.
     this.stopStickyHeartbeat();
     // A pending post-boot self-heal must not outlive the kernel it heals.
@@ -3793,6 +3861,17 @@ export class ProxyManagerImpl implements IProxyManager {
   private standbyStartStale(generation: number): boolean {
     return !this.appForeground || generation !== this.standbyProbeGeneration ||
       this.state !== ProxyRuntimeState.IDLE || this.busy;
+  }
+
+  /**
+   * Wait for an in-flight standby stop to actually settle before a fresh
+   * kernel binds the same ports. Bounded by MihomoCore.stopAsync's deadline.
+   */
+  private async awaitStandbyKernelStopped(): Promise<void> {
+    if (this.state === ProxyRuntimeState.RUNNING) { return; }
+    const status: CoreStatusResult = await MihomoCore.statusAsync();
+    if (status.ok && status.running === 0) { return; }
+    await MihomoCore.stopAsync();
   }
 
   /**
@@ -4770,11 +4849,11 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     const probeTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : PROBE_TIMEOUT_MS;
     let delay: number = await this.probeDelay(measuredName, PRIMARY_PROBE_URL, probeTimeout, false);
-    if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
+    if (!current() || isProbeNonVerdict(delay)) { return delay; }
     if (!validLatency(delay)) {
       delay = await this.probeDelay(measuredName, FALLBACK_PROBE_URL, probeTimeout, false);
     }
-    if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
+    if (!current() || isProbeNonVerdict(delay)) { return delay; }
     this.recordMeasuredDelay(measuredName, delay);
     if (chained && validLatency(delay)) {
       if (this.stickyTopologyNames.has(measuredName)) {
@@ -4985,6 +5064,14 @@ export class ProxyManagerImpl implements IProxyManager {
   private async rotateStandbyCandidates(target: number): Promise<boolean> {
     const now: number = Date.now();
     const chain: ChainAdvancedConfig | undefined = this.settings?.getCached().chainAdvanced;
+    const networkKey: string = this.getCurrentNetwork().networkKey;
+    if (this.standbyRotationNetworkKey !== networkKey) {
+      this.standbyRotationNetworkKey = networkKey;
+      this.standbyRotationCount = 0;
+    }
+    const backoffMultiplier: number = Math.min(STANDBY_ROTATION_BACKOFF_CAP,
+      1 << Math.min(this.standbyRotationCount, 4));
+    const cooldownMs: number = POOL_REPLENISH_COOLDOWN_MS * backoffMultiplier;
     if (this.manualProbePasses > 0 || !chain || chain.transitMode === TransitSelectionMode.SINGLE_NODE ||
       !this.autoSilentScreenEnabled || !this.appForeground || this.poolTasksStopped ||
       this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive ||
@@ -4992,15 +5079,32 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.networkTransitionPending || this.isNetworkOffline() ||
       this.getLiveAliveNodeCount() >= target || !this.standbyRotationKey ||
       this.standbyRotationKey !== this.screeningRunKey() ||
-      (this.standbyRotationAt > 0 && now - this.standbyRotationAt < POOL_REPLENISH_COOLDOWN_MS)) { return false; }
+      this.standbyRotationCount >= STANDBY_ROTATION_MAX_PER_NETWORK ||
+      (this.standbyRotationAt > 0 && now - this.standbyRotationAt < cooldownMs)) { return false; }
     const prior: Set<string> = new Set<string>(this.liveChainMembers);
     const source: string = this.screeningSourceKey();
     const generation: number = this.lifecycleGeneration;
     const tap: number = this.manualSelectionRevision;
     const revision: number = this.silentPolicyRevision;
+    // Pre-check for a genuinely unseen spare BEFORE tearing down the kernel.
+    // If every loaded node is already in the pool (or confirmed dead), a
+    // rotation cannot admit anything new: mark the cycle done and stop.
+    const health: ChainedPoolHealth | null = await this.inspectChainedPoolHealth(this.liveChainMembers.slice());
+    if (health === null || health.unusedSpareCount <= 0 ||
+      this.manualProbePasses > 0 || !this.autoSilentScreenEnabled || !this.appForeground ||
+      this.poolTasksStopped || this.state !== ProxyRuntimeState.IDLE || !this.standbyProbeActive ||
+      this.standbyProbeMode !== ProxyMode.CHAINED || this.snapshot.networkTransitionPending ||
+      this.isNetworkOffline() || generation !== this.lifecycleGeneration ||
+      tap !== this.manualSelectionRevision || revision !== this.silentPolicyRevision ||
+      !source || source !== this.screeningSourceKey()) {
+      this.markSilentScreenCycleDone();
+      return false;
+    }
+    this.standbyRotationCount++;
     this.standbyRotationAt = now;
     this.standbyRotationKey = '';
     this.stopStandbyProbeKernel();
+    await this.awaitStandbyKernelStopped();
     if (!await this.ensureStandbyProbeKernelReady() || this.state !== ProxyRuntimeState.IDLE ||
       !this.standbyProbeActive || this.standbyProbeMode !== ProxyMode.CHAINED || !this.appForeground ||
       generation !== this.lifecycleGeneration || tap !== this.manualSelectionRevision ||
@@ -5021,7 +5125,10 @@ export class ProxyManagerImpl implements IProxyManager {
         this.poolViewMode() === ProxyMode.CHAINED) ||
       this.getLiveAliveNodeCount() >= this.autoSilentScreenMinAlive) { return 0; }
     if (this.standbyRotationKey && this.standbyRotationAt > 0) {
-      return Math.max(500, POOL_REPLENISH_COOLDOWN_MS - (Date.now() - this.standbyRotationAt) + 100);
+      const multiplier: number = Math.min(STANDBY_ROTATION_BACKOFF_CAP,
+        1 << Math.min(this.standbyRotationCount, 4));
+      const cooldownMs: number = POOL_REPLENISH_COOLDOWN_MS * multiplier;
+      return Math.max(500, cooldownMs - (Date.now() - this.standbyRotationAt) + 100);
     }
     if (this.silentScreenCycleDoneAt > 0) {
       return Math.max(1000, SILENT_SCREEN_CYCLE_RESTART_MS - (Date.now() - this.silentScreenCycleDoneAt) + 100);
@@ -5148,8 +5255,35 @@ export class ProxyManagerImpl implements IProxyManager {
       this.applyStickyTopologyIfChanged(members);
     }
     this.prepareSilentScreenCycle(members.join('\n'));
-    const belowFloor: boolean = isSilentScreenBelowThreshold(
+    const initialBelowFloor: boolean = isSilentScreenBelowThreshold(
       this.getLiveAliveNodeCount(), target);
+    // Standby/IDLE silent screening can measure the passive probe-only
+    // catalogue directly: no kernel stop/restart is required to reach it.
+    let probePool: Array<string> = members;
+    if (initialBelowFloor && this.state === ProxyRuntimeState.IDLE && this.standbyProbeActive &&
+      this.standbyProbeMode === ProxyMode.CHAINED) {
+      const passiveRead: GroupMembersFetchResult = await this.fetchGroupMembersDetailed(GROUP_PROBE_ONLY);
+      if (!current()) {
+        return 0;
+      }
+      if (passiveRead.ok) {
+        const seen: Set<string> = new Set<string>(members);
+        const passive: Array<string> = [];
+        for (const name of filterLandingChainCandidates(passiveRead.members)) {
+          if (!seen.has(name)) {
+            seen.add(name);
+            passive.push(name);
+          }
+        }
+        if (passive.length > 0) {
+          probePool = members.concat(passive);
+          this.prepareSilentScreenCycle(probePool.join('\n'));
+        }
+      }
+    }
+    const effectiveTarget: number = Math.min(target, Math.max(1, probePool.length));
+    const belowFloor: boolean = isSilentScreenBelowThreshold(
+      this.getLiveAliveNodeCount(), effectiveTarget);
     // Top up depleted slots FIRST (single-flight + anti-loop cooldown live in
     // replenishDepletedChainedPool). Two independent triggers converge here:
     //  - the user-selected available-node target, and
@@ -5165,7 +5299,7 @@ export class ProxyManagerImpl implements IProxyManager {
     if (health !== null && health.unusedSpareCount > 0) {
       const configuredTarget: number = this.settings !== null
         ? this.settings.getCached().chainAdvanced.fallbackPoolSize : 0;
-      const poolTarget: number = Math.max(target,
+      const poolTarget: number = Math.max(effectiveTarget,
         configuredTarget > 0 ? configuredTarget : DEFAULT_CANDIDATE_POOL_SIZE);
       policyDepleted = shouldReplenishChainedPool(this.effectiveProbeMode(), poolTarget,
         members.length, health.aliveCount, health.deadCount, health.unusedSpareCount);
@@ -5174,16 +5308,16 @@ export class ProxyManagerImpl implements IProxyManager {
     if (health !== null) {
       if (belowFloor) {
         wantTopUp = shouldTopUpChainedPoolForSilentScreen(health.aliveCount,
-          target, health.unusedSpareCount);
+          effectiveTarget, health.unusedSpareCount);
       } else {
         wantTopUp = policyDepleted && health.unusedSpareCount > 0;
       }
     }
     const pinned: boolean = this.settings?.getCached().chainAdvanced.transitMode === TransitSelectionMode.SINGLE_NODE;
     if (wantTopUp && health !== null && !pinned && this.state === ProxyRuntimeState.RUNNING) {
-      const ratio: number = members.length > 0 ? Math.min(1, target / members.length) : 1;
+      const ratio: number = members.length > 0 ? Math.min(1, effectiveTarget / members.length) : 1;
       const replenish: PoolReplenishResult = await this.replenishDepletedChainedPool(ratio,
-        members.length < target && health.unusedSpareCount > 0, owns);
+        members.length < effectiveTarget && health.unusedSpareCount > 0, owns);
       if ((owns !== undefined && !owns()) || generation !== this.lifecycleGeneration ||
         !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
         return 0;
@@ -5193,7 +5327,7 @@ export class ProxyManagerImpl implements IProxyManager {
           SILENT_SCREEN_REPLENISH_PROBE_MAX
           ? replenish.newlyAddedChains.slice(0, SILENT_SCREEN_REPLENISH_PROBE_MAX)
           : replenish.newlyAddedChains;
-        const slots: number = Math.max(0, target - this.getLiveAliveNodeCount());
+        const slots: number = Math.max(0, effectiveTarget - this.getLiveAliveNodeCount());
         return await this.probeSilentCandidates(fresh.slice(0, slots), generation, true, owns);
       }
     }
@@ -5202,19 +5336,19 @@ export class ProxyManagerImpl implements IProxyManager {
       this.resetSilentScreenCycle();
       return 0;
     }
-    const ordered: Array<string> = orderSilentScreenCandidates(members,
+    const ordered: Array<string> = orderSilentScreenCandidates(probePool,
       this.getMeasuredDelays(), this.silentScreenCycleProbed);
     // Exclude the live route before slicing, or it can consume the last
     // remaining slot and make a non-empty pass report zero probes.
     const waiting: Array<string> = ordered.filter((name: string): boolean =>
       name !== this.snapshot.activeNode && !validLatency(this.measuredDelays.get(name) ?? 0));
-    const deficit: number = Math.max(0, target - this.getLiveAliveNodeCount());
+    const deficit: number = Math.max(0, effectiveTarget - this.getLiveAliveNodeCount());
     const batch: number = silentScreenBatchSize(Math.min(waiting.length, deficit), !this.appForeground);
     if (batch === 0) {
       if (deficit > 0) {
         this.markSilentScreenCycleDone();
         if (!pinned && health !== null && health.unusedSpareCount > 0 &&
-          (health.deadCount > 0 || members.length < target) &&
+          (health.deadCount > 0 || members.length < effectiveTarget) &&
           this.state === ProxyRuntimeState.IDLE && this.standbyProbeActive) {
           this.standbyRotationKey = this.screeningRunKey();
         }
@@ -5273,7 +5407,7 @@ export class ProxyManagerImpl implements IProxyManager {
       (owns === undefined || owns()) && context === this.poolProbeContext() && revision === this.selectionRevision &&
       canProbeInCurrentState(this.state, this.standbyProbeActive) && !this.autoSelecting && !this.routeWriting;
     const targets: Array<string> = candidates.filter((name: string): boolean => name !== this.snapshot.activeNode);
-    const timeoutMs: number = chainProbes ? STARTUP_PROBE_TIMEOUT_MS : SILENT_SCREEN_PROBE_TIMEOUT_MS;
+    const timeoutMs: number = chainProbes ? SILENT_SCREEN_CHAINED_PROBE_TIMEOUT_MS : SILENT_SCREEN_PROBE_TIMEOUT_MS;
     const width: number = this.appForeground ? (chainProbes ? 4 : 8) : 1;
     const options: ProbeRoundOptions = {
       generation: generation, networkEpoch: this.networkHandoffEpoch,
@@ -5295,9 +5429,9 @@ export class ProxyManagerImpl implements IProxyManager {
     for (let i = 0; i < outcomes.length; i++) {
       const nodeName: string = outcomes[i].name;
       const delay: number = outcomes[i].delay;
-      if (delay === STICKY_PROBE_OFFLINE) {
-        // Controller-offline is not a node verdict: never record a fake
-        // timeout for a probe that never ran.
+      if (delay === STICKY_PROBE_OFFLINE || delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+        // Controller-offline / budget-exhausted is not a node verdict: never
+        // record a fake timeout for a probe that never ran.
         continue;
       }
       this.silentScreenCycleProbed.add(nodeName);
@@ -5384,7 +5518,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
     let recorded: number = 0;
     samples.forEach((delay: number, name: string): void => {
-      if (delay === STICKY_PROBE_OFFLINE || !Number.isFinite(delay) || isBuiltinProxyName(name) ||
+      if (delay === STICKY_PROBE_OFFLINE || delay === STICKY_PROBE_BUDGET_EXHAUSTED ||
+        !Number.isFinite(delay) || isBuiltinProxyName(name) ||
         (chained && !isStrictLandingChainName(name))) { return; }
       this.recordMeasuredDelay(name, delay, indexes);
       if (chained) { this.stickyHealth.recordScreenProbe(name, delay); }
@@ -5457,6 +5592,36 @@ export class ProxyManagerImpl implements IProxyManager {
     }
   }
 
+  /**
+   * Manual / speedtest probe ordering: already-screened or cached ALIVE routes
+   * first (positive measured delay, validated-pool history, sticky last-good),
+   * then never-probed routes, then previously FAILED routes (stored 0). Stable
+   * within each bucket so region-diverse ordering is preserved.
+   */
+  private orderScreenedFirst(names: Array<string>): Array<string> {
+    if (names.length <= 1) { return names.slice(); }
+    const lastGood: string = this.stickyHealth.getLastGoodNode();
+    const history: Map<string, number> = this.validatedPool.orderingSamples(this.getLoadedNodes(),
+      this.effectiveProbeMode().toString(), this.poolTopologyFingerprint(), Date.now());
+    const alive: Array<string> = [];
+    const unprobed: Array<string> = [];
+    const failed: Array<string> = [];
+    for (const name of names) {
+      if (name === lastGood) {
+        alive.push(name);
+        continue;
+      }
+      const measured: number | undefined = this.measuredDelays.get(name);
+      if (measured !== undefined) {
+        if (measured > 0) { alive.push(name); } else { failed.push(name); }
+        continue;
+      }
+      const cached: number | undefined = history.get(name);
+      if (cached !== undefined && cached > 0) { alive.push(name); } else { unprobed.push(name); }
+    }
+    return alive.concat(unprobed).concat(failed);
+  }
+
   private async createManualProbeScan(cancelled: () => boolean,
     pending?: Set<() => void>): Promise<ManualProbeScan> {
     const networkEpoch: number = this.networkHandoffEpoch;
@@ -5472,7 +5637,7 @@ export class ProxyManagerImpl implements IProxyManager {
     let open: boolean = true;
     let recorded: number = 0;
     const current = (): boolean => open && !cancelled() && this.appForeground && !this.poolTasksStopped &&
-      !this.snapshot.networkTransitionPending && !this.routeWriting && !this.autoSelecting &&
+      !this.snapshot.networkTransitionPending && !this.isNetworkOffline() && !this.routeWriting && !this.autoSelecting &&
       canProbeInCurrentState(this.state, this.standbyProbeActive) &&
       tap === this.manualSelectionRevision && selection === this.selectionRevision &&
       subscription === this.snapshot.activeSubscriptionId &&
@@ -5480,6 +5645,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const stopReason = (): string => {
       if (cancelled() || !open) { return '测速已停止'; }
       if (!this.appForeground) { return '应用已切到后台'; }
+      if (this.isNetworkOffline()) { return '当前网络不可用'; }
       if (networkEpoch !== this.networkHandoffEpoch || networkId !== NetworkWatcher.currentNetId() ||
         this.snapshot.networkTransitionPending) { return '网络已切换'; }
       if (tap !== this.manualSelectionRevision) { return '已手动选择节点'; }
@@ -5494,7 +5660,9 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       return '测速配置已更新';
     };
-    const targets: Array<string> = current() ? await this.getProbeTargets(true, pending, current) : [];
+    const rawTargets: Array<string> = current() ? await this.getProbeTargets(true, pending, current) : [];
+    // Screened/cached ALIVE first, then never-probed, then previously failed.
+    const targets: Array<string> = this.orderScreenedFirst(rawTargets);
     const indexes: NodeLookupIndexes = buildNodeLookupIndexes(nodes);
     const source: string = this.manualProbeSource(this.effectiveProbeMode());
     const keys: Map<string, string> = new Map<string, string>();
@@ -5515,22 +5683,27 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current() || !eligible.delete(name) || (chained && !isStrictLandingChainName(name))) {
         return STICKY_PROBE_OFFLINE;
       }
-      const primaryTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : MANUAL_BATCH_PRIMARY_TIMEOUT_MS;
-      const fallbackTimeout: number = chained ? STARTUP_PROBE_TIMEOUT_MS : MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
+      // Bounded manual per-target window: one 5000 ms primary plus at most one
+      // bounded fallback. A black-holed chain can no longer hold a speed test
+      // for the old 8500 ms x 2 = 17 s.
+      const primaryTimeout: number = MANUAL_BATCH_PRIMARY_TIMEOUT_MS;
+      const fallbackTimeout: number = MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
       const candidateBudget: number = primaryTimeout + fallbackTimeout;
       const candidateEnd: number = Date.now() + candidateBudget;
       let delay: number = await this.probeDelay(name, PRIMARY_PROBE_URL,
         Math.min(primaryTimeout, candidateBudget - fallbackTimeout), false,
         owned, ProbePriority.MANUAL_BATCH);
       if (!current()) { return STICKY_PROBE_OFFLINE; }
-      if (delay !== STICKY_PROBE_OFFLINE && !validLatency(delay)) {
+      // Skip the redundant second URL when the controller itself never
+      // answered (offline/budget) or the candidate budget is exhausted.
+      if (!isProbeNonVerdict(delay) && !validLatency(delay)) {
         const fallbackBudget: number = Math.min(fallbackTimeout, candidateEnd - Date.now());
         if (fallbackBudget > 0) {
           delay = await this.probeDelay(name, FALLBACK_PROBE_URL, fallbackBudget, false, owned,
             ProbePriority.MANUAL_BATCH);
         }
       }
-      if (!current() || delay === STICKY_PROBE_OFFLINE) { return STICKY_PROBE_OFFLINE; }
+      if (!current() || isProbeNonVerdict(delay)) { return STICKY_PROBE_OFFLINE; }
       const result: number = validLatency(delay) ? delay : -1;
       this.recordMeasuredDelay(name, result, indexes);
       if (chained) { this.stickyHealth.recordChainProbe(name, result); }
@@ -5567,8 +5740,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const width: number = chained ? 4 : 8;
         // Include controller response padding so the round cannot cancel the
         // final fallback just before mihomo returns its timeout response.
-        const roundBudget: number = chained ? STARTUP_PROBE_TIMEOUT_MS * 2 :
-          MANUAL_BATCH_PRIMARY_TIMEOUT_MS + MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
+        const roundBudget: number = MANUAL_BATCH_PRIMARY_TIMEOUT_MS + MANUAL_BATCH_FALLBACK_TIMEOUT_MS;
         const options: ProbeRoundOptions = {
           generation: kernel, networkEpoch: networkEpoch, priority: ProbePriority.MANUAL_BATCH,
           chained: chained, maxConcurrency: width, url: PRIMARY_PROBE_URL,
@@ -5947,7 +6119,7 @@ export class ProxyManagerImpl implements IProxyManager {
    * background warm-reserve rotations see it and the UI can persist it.
    */
   syncDelayFromExternalProbe(nodeName: string, delayMs: number): void {
-    if (this.poolTasksStopped || delayMs === STICKY_PROBE_OFFLINE ||
+    if (this.poolTasksStopped || isProbeNonVerdict(delayMs) ||
       (this.effectiveProbeMode() === ProxyMode.CHAINED && !isStrictLandingChainName(nodeName))) { return; }
     this.recordMeasuredDelay(nodeName, delayMs);
     // A manual timeout clears the visible sample without penalising long-term reputation.
@@ -5960,7 +6132,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   /** Store only the measured route. Transit and plain aliases belong to the display view. */
   private recordMeasuredDelay(nodeName: string, delayMs: number, sharedIndexes?: NodeLookupIndexes): void {
-    if (this.poolTasksStopped || nodeName.length === 0 || delayMs === STICKY_PROBE_OFFLINE) { return; }
+    if (this.poolTasksStopped || nodeName.length === 0 || isProbeNonVerdict(delayMs)) { return; }
     const cacheEligible: boolean = this.effectiveProbeMode() === ProxyMode.CHAINED
       ? isStrictLandingChainName(nodeName) : parseStructuredName(nodeName).role === 'plain' ||
         this.getLoadedNodes().some((node: ProxyNode): boolean => node.name === nodeName);
@@ -5988,7 +6160,7 @@ export class ProxyManagerImpl implements IProxyManager {
         this.scheduleValidatedPoolSave();
       }
     }
-    if (delayMs <= 0 && delayMs !== STICKY_PROBE_OFFLINE) {
+    if (delayMs <= 0 && !isProbeNonVerdict(delayMs)) {
       this.validatedPool.invalidate(nodeName, this.getCurrentNetwork().networkKey, this.effectiveProbeMode().toString());
       this.scheduleValidatedPoolSave();
     }
@@ -6411,10 +6583,12 @@ export class ProxyManagerImpl implements IProxyManager {
     const probeContext: string = this.poolProbeContext();
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
       ? timeoutMs : PROBE_TIMEOUT_MS;
-    const minimumBudget: number = this.mode === ProxyMode.CHAINED
+    const minimumBudget: number = this.effectiveProbeMode() === ProxyMode.CHAINED
       ? CHAINED_MIN_PROBE_REMAINING_MS : SINGLE_MIN_PROBE_REMAINING_MS;
     if (timeout < minimumBudget) {
-      return STICKY_PROBE_OFFLINE;
+      // Budget exhaustion is NOT offline: no packet was sent, so callers must
+      // not poison node health, abort fallback waves, or invalidate cache.
+      return STICKY_PROBE_BUDGET_EXHAUSTED;
     }
     const probeStartedAt: number = Date.now();
     // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
@@ -6424,7 +6598,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const result: ControlResult = await this.control(
       '/proxies/' + encodeURIComponent(nodeName) +
       '/delay?timeout=' + timeout.toString() + '&url=' + encodeURIComponent(probeUrl),
-      http.RequestMethod.GET, '', false, readTimeoutMs, pending);
+      http.RequestMethod.GET, '', true, readTimeoutMs, pending);
     // A late response belongs to the network/configuration that started it.
     if (this.poolTasksStopped || probeContext !== this.poolProbeContext() ||
       !canProbeInCurrentState(this.state, this.standbyProbeActive)) {
@@ -6993,7 +7167,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const standbyConfig: ActiveConfigResult | null = this.standbyConfig;
     // Numeric miss map: 1=inactive, 2=noConfig, 3=stoppedDuringStart,
     // 4=mode, 5=revision, 6=signature, 7=settings, 8=ports, 9=health,
-    // 10=dependencies. Keep this line free of settings and network identity.
+    // 10=dependencies, 11=crossBearer, 12=cleanup. Keep this line free of
+    // settings and network identity.
     let standbyMissCode: number = 0;
     if (!this.standbyProbeActive) {
       standbyMissCode = this.standbyProbeStartPromise !== null ? 3 : 1;
@@ -7001,6 +7176,11 @@ export class ProxyManagerImpl implements IProxyManager {
       standbyMissCode = 2;
     } else if (settings === null || subscriptions === null) {
       standbyMissCode = 10;
+    } else if (this.standbyNetworkKey.length === 0 || this.standbyNetworkKey !== bootKey) {
+      // Cross-bearer handoff (Wi-Fi <-> cellular): NEVER promote a Wi-Fi-era
+      // standby kernel. Stop it cleanly and boot a fresh kernel for the new
+      // bearer below.
+      standbyMissCode = 11;
     } else {
       const currentSettings: ProxySettingsSnapshot = settings.getCached();
       const currentMode: ProxyMode = resolveEffectiveProxyMode(currentSettings.mode,
@@ -7026,30 +7206,48 @@ export class ProxyManagerImpl implements IProxyManager {
         const healthy: ControlResult = await this.control('/version', http.RequestMethod.GET, '', true, 150);
         if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
         if (healthy.ok && healthy.statusCode === 200) {
-          cfg = standby;
-          reusedStandbyKernel = true;
-          this.mode = currentMode;
-          this.clearStandbyIdleTimer();
-          this.standbyProbeActive = false;
-          this.standbyConfig = null;
-          this.standbyConfigRevision = -1;
-          const bearerChanged: boolean = this.standbyNetworkKey !==
-            NetworkWatcher.queryCurrentEnvironment().networkKey;
-          this.standbySettingsFingerprint = '';
-          this.standbyNetworkKey = '';
-          if (bearerChanged) {
-            await this.control('/connections', http.RequestMethod.DELETE, '', true, 100);
+          // Same-bearer promotion: flush stale connections + DNS within a
+          // tight 400ms budget and CHECK the result. Any failure falls back to
+          // a clean kernel restart instead of silently reusing stale state.
+          const cleanupDeadline: HandoffProofDeadline = new HandoffProofDeadline(Date.now(), 400, 400);
+          let cleared: ControlResult;
+          let flushed: ControlResult;
+          try {
+            cleared = await this.control('/connections', http.RequestMethod.DELETE, '', true, 200,
+              undefined, cleanupDeadline);
+            flushed = cleared.ok
+              ? await this.control('/cache/dns/flush', http.RequestMethod.POST, '', true, 200,
+                undefined, cleanupDeadline)
+              : cleared;
+          } finally {
+            cleanupDeadline.finish();
           }
           if (generation !== this.lifecycleGeneration) { return { ok: false, error: 'start canceled' }; }
-          this.logInfo('standbyReuse=1');
+          if (cleared.ok && flushed.ok) {
+            cfg = standby;
+            reusedStandbyKernel = true;
+            this.mode = currentMode;
+            this.clearStandbyIdleTimer();
+            this.standbyProbeActive = false;
+            this.standbyConfig = null;
+            this.standbyConfigRevision = -1;
+            this.standbySettingsFingerprint = '';
+            this.standbyNetworkKey = '';
+            this.logInfo('standbyReuse=1');
+          } else {
+            standbyMissCode = 12;
+          }
         } else {
           standbyMissCode = 9;
         }
       }
     }
+    const hadStandbyBeforeStart: boolean = this.standbyProbeActive || this.standbyProbeStartPromise !== null;
     if (!reusedStandbyKernel) {
-      this.logInfo('standbyReuse=0 miss=' + standbyMissCode.toString());
       if (this.standbyProbeActive) { this.stopStandbyProbeKernel(); }
+      if (this.standbyProbeStartPromise !== null) { this.stopStandbyProbeKernel(); }
+      if (hadStandbyBeforeStart) { await this.awaitStandbyKernelStopped(); }
+      this.logInfo('standbyReuse=0 miss=' + standbyMissCode.toString());
     }
     const activeConfig: ActiveConfigResult = cfg !== null ? cfg : await this.buildActiveConfig(true);
     const configMs: number = Date.now() - configStartedAt;
@@ -7235,7 +7433,13 @@ export class ProxyManagerImpl implements IProxyManager {
     // is still false, so computeProxyGateView keeps it shut.
     this.state = ProxyRuntimeState.RUNNING;
     this.snapshot.mode = this.mode;
-    await this.openOptimisticCachedRoute(generation, networkEpochAtStart, bootNetId);
+    // NEVER open a pre-verified optimistic route during a cross-bearer
+    // handoff: `verifiedExitReady` may only turn true after a fresh HTTPS
+    // proof passes on the current network epoch. Cached candidates still drive
+    // the race ordering below.
+    if (this.snapshot.networkTransitionPending !== true) {
+      await this.openOptimisticCachedRoute(generation, networkEpochAtStart, bootNetId);
+    }
     if (generation !== this.lifecycleGeneration) {
       return { ok: false, error: 'start canceled' };
     }
@@ -7327,6 +7531,10 @@ export class ProxyManagerImpl implements IProxyManager {
     }
     if (verified) {
       this.optimisticGateActive = false;
+      // A fresh route proof just passed on this epoch: cancel any pending
+      // auto-retry bookkeeping (the transition itself stays pending until
+      // approveNetwork/verifiedExitReady publishes).
+      this.clearHandoffRecovery();
       this.recordAppliedConfig(activeConfig);
       // Immediate gate-open marker, right BEFORE the fail-closed state
       // transition the next publish carries to snapshot listeners. Guarded so
@@ -7361,6 +7569,11 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.verifiedExitReady = false;
     this.optimisticGateActive = false;
     this.snapshot.gateReason = '代理节点/链式出口测速均不可用，已阻止直连防泄露';
+    // A startup proof failure during a network transition is recoverable:
+    // keep the fail-closed gate + transition pending and let the bounded
+    // auto-retry lane re-verify the new bearer instead of going permanently
+    // dead. Cold-boot failures stay terminal.
+    this.recoverableHandoffFailure = this.snapshot.networkTransitionPending === true;
     this.fail(this.snapshot.gateReason);
     return { ok: false, error: this.snapshot.gateReason };
   }
@@ -7624,7 +7837,7 @@ export class ProxyManagerImpl implements IProxyManager {
       this.stickyHealth.getLastGoodNode(), plan.candidates);
     if (this.snapshot.networkTransitionPending === true && this.autoSwitchEnabled &&
       plan.candidates.length > 1) {
-      return this.tryHandoffPlan(plan, remembered, generation);
+      return this.tryHandoffPlanWithSettleRetry(plan, remembered, generation);
     }
     // The kernel answered `/version` above and `webProxyPromise` resolved
     // before this call, so both hard preconditions are true by construction.
@@ -7662,6 +7875,47 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * One bounded post-settle retry: a cellular bearer's default route can take
+   * a few hundred ms to become usable right after the switch. When the first
+   * handoff proof fails fast, wait `HANDOFF_SETTLE_MS` and retry once on the
+   * SAME epoch while keeping the egress gate strictly closed.
+   */
+  private async tryHandoffPlanWithSettleRetry(plan: AutoSelectPlan, remembered: string,
+    generation: number): Promise<boolean> {
+    const epoch: number = this.networkHandoffEpoch;
+    this.lastHandoffFastFailure = false;
+    if (await this.tryHandoffPlan(plan, remembered, generation)) {
+      return true;
+    }
+    if (!this.lastHandoffFastFailure || this.handoffSettleRetryEpoch === epoch) {
+      return false;
+    }
+    if (!this.isSettleRetryStillValid(epoch, generation)) {
+      return false;
+    }
+    this.handoffSettleRetryEpoch = epoch;
+    this.logInfo('handoff proof failed fast; one bounded post-settle retry');
+    await ProxyManagerImpl.sleep(HANDOFF_SETTLE_MS);
+    if (!this.isSettleRetryStillValid(epoch, generation) ||
+      !this.routeCurrent(generation, epoch, NetworkWatcher.currentNetId())) {
+      return false;
+    }
+    this.lastHandoffFastFailure = false;
+    return await this.tryHandoffPlan(plan, remembered, generation);
+  }
+
+  /**
+   * Re-validate a pending cross-bearer transition across the settle sleep.
+   * Kept in its own method so a prior guard's literal narrowing of the snapshot
+   * flags does not make a post-`await` re-check a no-overlap comparison.
+   */
+  private isSettleRetryStillValid(epoch: number, generation: number): boolean {
+    return !this.poolTasksStopped && generation === this.lifecycleGeneration &&
+      this.networkHandoffEpoch === epoch && this.snapshot.networkTransitionPending === true &&
+      this.snapshot.verifiedExitReady !== true && this.networkObservationSettled;
+  }
+
+  /**
    * A settled handoff needs one fresh end-to-end proof before web traffic
    * resumes. History and controller RTTs only choose which route to prove.
    * Keep the normal comparison policy for an explicit network handoff.
@@ -7689,11 +7943,11 @@ export class ProxyManagerImpl implements IProxyManager {
       this.rememberedVerifiedNetworkKey !== key;
     const sampled: Array<string> = [primary];
     const started: number = Date.now();
-    const handoffProbeWindow: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS :
+    const handoffProbeWindow: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS :
       HANDOFF_SHORT_PROOF_WINDOW_MS;
-    const handoffWallLimit: number = crossBearer ? STARTUP_PROBE_TIMEOUT_MS : PIPELINED_SLOT0_MAX_WALL_MS;
+    const handoffWallLimit: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS : PIPELINED_SLOT0_MAX_WALL_MS;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
-      HANDOFF_SHORT_PROOF_WINDOW_MS, handoffWallLimit);
+      crossBearer ? CROSS_BEARER_RESERVE_FAIL_FAST_MS : HANDOFF_SHORT_PROOF_WINDOW_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
     // proof must not leave the other probes competing with the first page.
     const reservesInFlight: Set<() => void> = new Set<() => void>();
@@ -7718,10 +7972,20 @@ export class ProxyManagerImpl implements IProxyManager {
           }, current, started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
-            if (current() && rows.some((row: RouteSample): boolean =>
-              validLatency(row.delay) && this.stickyHealth.eligible(row.name))) {
-              readyMs = Math.max(0, Date.now() - started);
+            const elapsed: number = Math.max(0, Date.now() - started);
+            const anyValid: boolean = rows.some((row: RouteSample): boolean =>
+              validLatency(row.delay) && this.stickyHealth.eligible(row.name));
+            if (current() && anyValid) {
+              readyMs = elapsed;
               deadline.markReserveReady();
+            } else if (current() && crossBearer && rows.length > 0 &&
+              elapsed <= CROSS_BEARER_RESERVE_FAIL_FAST_MS &&
+              rows.every((row: RouteSample): boolean => !validLatency(row.delay))) {
+              // Every reserve failed fast: remember the fast failure so the
+              // caller may retry once after the route settles. Do NOT shorten
+              // the primary proof deadline here — a genuinely healthy but
+              // slow cellular 2-hop primary (5 s+) must still win.
+              this.lastHandoffFastFailure = true;
             }
             return rows;
           }).catch((_err: Error): Array<RouteSample> => {
@@ -7764,7 +8028,7 @@ export class ProxyManagerImpl implements IProxyManager {
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
         const best: RouteSample | null = this.bestLiveSample(rows, '');
-        if (best === null && (deadline.expired || primaryMs >= HANDOFF_SHORT_PROOF_WINDOW_MS)) {
+        if (best === null && (deadline.expired || primaryMs >= handoffProbeWindow)) {
           // These candidates already consumed the primary endpoint budget.
           // A different endpoint can still rescue them, or an untried route
           // may win. Do not restart the same first wave on the same bearer.
@@ -7857,17 +8121,13 @@ export class ProxyManagerImpl implements IProxyManager {
   // not make an HTTP/2 request prove a newly selected route.
   // `probeTimeoutMs` lets the pipelined remembered-route path use its tight
   // budget while the verified race keeps the wider boot budget.
-  private async probeWebRoute(probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
-    deadline?: HandoffProofDeadline): Promise<number> {
-    const port: number = this.snapshot.mixedPort;
-    if (port <= 0 || port > 65535) { return -1; }
-    const timeoutMs: number = Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
-      ? probeTimeoutMs : STARTUP_PROBE_TIMEOUT_MS;
+  private async probeWebRouteAttempt(url: string, timeoutMs: number, deadline: HandoffProofDeadline | undefined,
+    port: number, started: number): Promise<number> {
+    if (timeoutMs <= 0) { return -1; }
     const request = http.createHttp();
-    const started: number = Date.now();
     try {
       const proxy: connection.HttpProxy = { host: '127.0.0.1', port: port, exclusionList: [] };
-      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(WEB_ROUTE_PROOF_URL, {
+      const response: http.HttpResponse | null = await this.waitForNetworkProbe(request.request(url, {
         method: http.RequestMethod.HEAD, usingProxy: proxy, usingCache: false, reuseConnections: false,
         header: { 'Connection': 'close' }, connectTimeout: timeoutMs,
         readTimeout: timeoutMs
@@ -7894,7 +8154,11 @@ export class ProxyManagerImpl implements IProxyManager {
         return -1;
       }
       const code: number = response.responseCode;
-      if (code < 200 || code >= 300) {
+      // Any non-auth/non-throttled HTTP response through the fresh proxy
+      // connection proves the tunnel is alive. Only 407/408/429 and 5xx are
+      // treated as proof failures (aligned with ChatGPT/Gemini).
+      const accepted: boolean = code >= 200 && code < 500 && code !== 407 && code !== 408 && code !== 429;
+      if (!accepted) {
         this.logWarn('web route proof status=' + code.toString() + ' elapsed=' +
           (Date.now() - started).toString() + 'ms limit=' + timeoutMs.toString() + 'ms');
         return -1;
@@ -7907,6 +8171,31 @@ export class ProxyManagerImpl implements IProxyManager {
     } finally {
       request.destroy();
     }
+  }
+
+  private async probeWebRoute(probeTimeoutMs: number = STARTUP_PROBE_TIMEOUT_MS,
+    deadline?: HandoffProofDeadline): Promise<number> {
+    const port: number = this.snapshot.mixedPort;
+    if (port <= 0 || port > 65535) { return -1; }
+    const timeoutMs: number = Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
+      ? probeTimeoutMs : STARTUP_PROBE_TIMEOUT_MS;
+    const started: number = Date.now();
+    const epoch: number = this.networkHandoffEpoch;
+    const primary: number = await this.probeWebRouteAttempt(WEB_ROUTE_PROOF_URL, timeoutMs, deadline, port, started);
+    if (primary > 0) { return primary; }
+    // Fallback proof only within the original request budget, and never after
+    // a DIFFERENT network epoch invalidated this attempt. A cross-bearer
+    // handoff keeps `networkTransitionPending` true by design, so that flag
+    // must NOT suppress the fallback URL: a blocked/throttled 1.1.1.1 would
+    // otherwise break cellular recovery.
+    if (this.poolTasksStopped || this.networkHandoffEpoch !== epoch) { return -1; }
+    if (deadline !== undefined && deadline.remainingMs() <= 0) { return -1; }
+    const remaining: number = timeoutMs - (Date.now() - started);
+    if (remaining <= 0) { return -1; }
+    const fallbackBudget: number = deadline !== undefined
+      ? Math.min(remaining, Math.max(0, deadline.remainingMs())) : remaining;
+    if (fallbackBudget <= 0) { return -1; }
+    return await this.probeWebRouteAttempt(ROUTE_PROOF_FALLBACK_URL, fallbackBudget, deadline, port, started);
   }
 
   private async readRoute(group: string, leaf: string,
@@ -8701,7 +8990,7 @@ export class ProxyManagerImpl implements IProxyManager {
       if (!current()) { return; }
       let changed: boolean = false;
       for (const outcome of outcomes) {
-        if (outcome.delay === STICKY_PROBE_OFFLINE) { continue; }
+        if (isProbeNonVerdict(outcome.delay)) { continue; }
         this.recordMeasuredDelay(outcome.name, outcome.delay);
         this.stickyHealth.recordScreenProbe(outcome.name, outcome.delay);
         changed = true;
@@ -8801,8 +9090,17 @@ export class ProxyManagerImpl implements IProxyManager {
       (this.mode === ProxyMode.CHAINED ? MANUAL_CHAINED_TOTAL_BUDGET_MS : MANUAL_TOTAL_BUDGET_MS),
     rememberedRaceNode: string = ''): Promise<boolean> {
     const operationStartedAt: number = Date.now();
-    const wallBudget: number = initial && this.bootVerificationDeadlineAt > 0
+    let wallBudget: number = initial && this.bootVerificationDeadlineAt > 0
       ? Math.min(totalBudgetMs, Math.max(0, this.bootVerificationDeadlineAt - operationStartedAt)) : totalBudgetMs;
+    // Guaranteed screened-fallback comparison window after a handoff proof
+    // failure: a handoff that already burned its primary + settle-retry must
+    // not starve Wave 1/2 into zero real network probes. Extend only the
+    // comparison/proof budget for this pending-transition boot.
+    if (initial && this.snapshot.networkTransitionPending === true) {
+      const minimumWindow: number = STARTUP_HANDOFF_FALLBACK_MIN_WINDOW_MS +
+        STARTUP_ROUTE_PROOF_RESERVE_MS + STARTUP_FALLBACK_RESERVE_MS;
+      if (wallBudget < minimumWindow) { wallBudget = minimumWindow; }
+    }
     const proofDeadline: HandoffProofDeadline = new HandoffProofDeadline(operationStartedAt, wallBudget, wallBudget);
     if (this.state !== ProxyRuntimeState.RUNNING) {
       return false;
@@ -8982,7 +9280,7 @@ export class ProxyManagerImpl implements IProxyManager {
           }
           for (const row of allScreenedRows) {
             if (spent !== undefined && best === null) { continue; }
-            if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
+            if (isProbeNonVerdict(row.delay) || (best !== null && row.name === best.name)) { continue; }
             this.recordMeasuredDelay(row.name, row.delay);
             this.stickyHealth.recordScreenProbe(row.name, row.delay);
           }
@@ -9053,7 +9351,7 @@ export class ProxyManagerImpl implements IProxyManager {
               // A whole cohort timing out during bearer setup says nothing
               // about one node's reliability. Do not quarantine the entire pool.
               if (spent !== undefined && best === null) { continue; }
-              if (row.delay === STICKY_PROBE_OFFLINE || (best !== null && row.name === best.name)) { continue; }
+              if (isProbeNonVerdict(row.delay) || (best !== null && row.name === best.name)) { continue; }
               this.recordMeasuredDelay(row.name, row.delay);
               this.stickyHealth.recordScreenProbe(row.name, row.delay);
             }
@@ -9267,8 +9565,13 @@ export class ProxyManagerImpl implements IProxyManager {
    * falling back to DIRECT.
    */
   private async openOptimisticCachedRoute(generation: number, epoch: number, networkId: number): Promise<void> {
+    // NEVER open an optimistic pre-verified gate during a network handoff:
+    // verifiedExitReady may only become true after a fresh HTTPS route proof
+    // passes on the current network epoch. Cached candidates still drive
+    // pre-selection and Wave-1 ordering.
     if (this.mode === ProxyMode.DIRECT || this.bootPlanCache === null ||
       this.snapshot.mixedPort <= 0 || networkId <= 0 ||
+      this.snapshot.networkTransitionPending === true ||
       !this.routeCurrent(generation, epoch, networkId)) {
       return;
     }
@@ -9386,7 +9689,9 @@ export class ProxyManagerImpl implements IProxyManager {
     } else if (frontNode !== undefined && frontNode.airport.length > 0) {
       provider = frontNode.airport;
     }
-    const tier: PoolTier = isNearRegionLabel(label) ? PoolTier.NEAR : PoolTier.FAR;
+    const tier: PoolTier = isNearRegionLabel(label,
+      frontNode !== undefined ? frontNode.regionCode : (selfNode !== undefined ? selfNode.regionCode : ''))
+      ? PoolTier.NEAR : PoolTier.FAR;
     const meta: NodeTopologyMeta = {
       name: name,
       frontName: frontName,
@@ -9397,11 +9702,14 @@ export class ProxyManagerImpl implements IProxyManager {
     return meta;
   }
 
-  /** Tier of a node name (structured labels drive the near-region test). */
+  /** Tier of a node name (structured label + regionCode drive the near test). */
   private tierForName(name: string): PoolTier {
     const parsed: StructuredNodeName = parseStructuredName(name);
     const label: string = parsed.role === 'plain' ? name : parsed.label;
-    return isNearRegionLabel(label) ? PoolTier.NEAR : PoolTier.FAR;
+    const indexes: NodeLookupIndexes = buildNodeLookupIndexes(this.getLoadedNodes());
+    const node: ProxyNode | undefined = resolveFrontNodeForCandidate(name,
+      indexes.byName, indexes.byAirportLabel, indexes.byLabel);
+    return isNearRegionLabel(label, node !== undefined ? node.regionCode : '') ? PoolTier.NEAR : PoolTier.FAR;
   }
 
   /**
@@ -10009,7 +10317,12 @@ export class ProxyManagerImpl implements IProxyManager {
     // `inspectChainedPoolHealth` and the ChainBuilder champion pin see it.
     if (shouldRecordStickyFailure(decision.action, decision.delayMs)) {
       const activeName: string = this.snapshot.activeNode;
-      if (activeName.length > 0) {
+      // Do not zero a still-good measured sample on the FIRST ACTIVE_FAILING
+      // round(s): the anti-flap failover threshold (default 3) has not been
+      // reached yet, so one transient probe must not mark a healthy route dead.
+      const beforeThreshold: boolean = decision.action === STICKY_ACTION_ACTIVE_FAILING &&
+        this.stickyHealth.getActiveFailRounds() < this.stickyHealth.getActiveFailThreshold();
+      if (activeName.length > 0 && !beforeThreshold) {
         this.recordMeasuredDelay(activeName, 0);
       }
     }
@@ -10633,7 +10946,71 @@ export class ProxyManagerImpl implements IProxyManager {
   private isRecoverableHandoffError(message: string): boolean {
     return message.indexOf('新网络的代理出口验证失败') >= 0 ||
       message.indexOf('网络切换后的代理启动失败') >= 0 ||
-      message.indexOf('网络切换后的出口') >= 0;
+      message.indexOf('网络切换后的出口') >= 0 ||
+      message.indexOf('代理节点/链式出口测速均不可用') >= 0;
+  }
+
+  /** Cancel the bounded recoverable-handoff auto-retry and reset its bookkeeping. */
+  private clearHandoffRecovery(): void {
+    if (this.handoffAutoRetryTimer !== -1) {
+      clearTimeout(this.handoffAutoRetryTimer);
+      this.handoffAutoRetryTimer = -1;
+    }
+    this.recoverableHandoffFailure = false;
+    this.handoffAutoRetryEpoch = -1;
+    this.handoffAutoRetryCount = 0;
+    this.lastHandoffFastFailure = false;
+    this.handoffSettleRetryEpoch = -1;
+  }
+
+  /**
+   * Bounded automatic retry for a recoverable handoff failure (max two
+   * attempts, 2500 ms then 6000 ms) while the SAME bearer is online. The
+   * native egress gate stays blocked for the whole attempt; success flows
+   * through the normal verified-exit path, so cellular can never stay
+   * permanently dead after one transient first failure.
+   */
+  private scheduleRecoverableHandoffAutoRetry(epoch: number): void {
+    if (!this.recoverableHandoffFailure || this.poolTasksStopped || !this.watcherStarted ||
+      this.handoffAutoRetryTimer !== -1 || epoch !== this.networkHandoffEpoch ||
+      this.snapshot.networkTransitionPending !== true ||
+      this.handoffAutoRetryCount >= HANDOFF_AUTO_RETRY_DELAYS_MS.length) {
+      return;
+    }
+    const index: number = this.handoffAutoRetryCount;
+    const generation: number = this.lifecycleGeneration;
+    this.handoffAutoRetryEpoch = epoch;
+    this.handoffAutoRetryTimer = setTimeout((): void => {
+      this.handoffAutoRetryTimer = -1;
+      if (generation !== this.lifecycleGeneration || this.poolTasksStopped ||
+        epoch !== this.networkHandoffEpoch || this.snapshot.networkTransitionPending !== true ||
+        !this.recoverableHandoffFailure ||
+        this.handoffAutoRetryCount >= HANDOFF_AUTO_RETRY_DELAYS_MS.length) {
+        return;
+      }
+      this.handoffAutoRetryCount++;
+      if (!NetworkWatcher.queryCurrentEnvironment().online) {
+        // Offline bearer: wait for the watcher's online/validated edge instead
+        // of burning the bounded retries against a dead link.
+        return;
+      }
+      if (this.isKernelLifecycleBusy()) {
+        this.pendingAutomationEval = true;
+        this.schedulePendingLifecycleDrain();
+        this.scheduleRecoverableHandoffAutoRetry(epoch);
+        return;
+      }
+      // Re-enter the verified-exit lane with the fail-closed gate still armed.
+      this.state = ProxyRuntimeState.RUNNING;
+      this.snapshot.verifiedExitReady = false;
+      this.blockEgress();
+      this.pendingAutomationEval = true;
+      this.logInfo('recoverable handoff auto-retry ' + this.handoffAutoRetryCount.toString() +
+        '/' + HANDOFF_AUTO_RETRY_DELAYS_MS.length.toString() + ' epoch=' + epoch.toString());
+      this.queueNetworkEvaluation().catch((): void => {
+        this.logWarn('recoverable handoff auto-retry evaluation failed; transport remains blocked');
+      });
+    }, HANDOFF_AUTO_RETRY_DELAYS_MS[index]);
   }
 
   /** Resolve immediately at the gate barrier, even if destroy() never invokes
@@ -10698,6 +11075,19 @@ export class ProxyManagerImpl implements IProxyManager {
       this.measuredDelaysVersion++;
       if (this.snapshot.activeNode) { this.updateActiveSnapshot(this.snapshot.activeNode, 0); }
       this.resetSilentScreenCycle();
+      // Immediately cancel every in-flight probe round/flight from the old
+      // bearer, and invalidate a standby boot that was started on it, so a new
+      // cellular `enable_chained` never waits 8.5 s behind stale Wi-Fi work.
+      this.probeScheduler.cancelAll();
+      this.silentScreenRunning = false;
+      if (this.standbyProbeStartPromise !== null) {
+        this.standbyProbeGeneration++;
+        this.standbyProbeStartPromise = null;
+      }
+      this.standbyRotationCount = 0;
+      this.standbyRotationNetworkKey = '';
+      // New bearer owns a fresh bounded recovery budget.
+      this.clearHandoffRecovery();
     }
     this.networkObservationSettled = settled;
     this.pendingAutomationEval = true;
@@ -10999,6 +11389,7 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private approveNetwork(networkId: number, key: string): void {
     this.snapshot.networkTransitionPending = false;
+    this.clearHandoffRecovery();
     this.approvedNetworkKey = key;
     this.snapshot.approvedDirectNetworkId = networkId;
     // A DIRECT approval has no verified proxy bearer to remember. Clearing the
@@ -11044,6 +11435,14 @@ export class ProxyManagerImpl implements IProxyManager {
     this.logInfo('automation decision: ' + action + ' matched=' +
       decision.matched.toString() + ' suppressed=false key=' + decision.networkKey +
       (chainEnabled ? ' chain=enforced' : ''));
+    // While a bearer transition is still pending and the device is offline, a
+    // stale rule snapshot must not tear down / rewrite the proxy runtime.
+    // KEEP is harmless; every other action waits for an online evaluation.
+    if (this.snapshot.networkTransitionPending === true && !env.online &&
+      action !== NetworkAutoAction.KEEP) {
+      this.logInfo('automation suppressed while offline handoff pending action=' + action);
+      return decision;
+    }
     // AUTOMATION provenance: never record a manual override here. The internal
     // variants keep this action from poisoning `manualOverrideNetworkKey`.
     if (action === NetworkAutoAction.DISABLE_PROXY) {
@@ -11328,13 +11727,19 @@ export class ProxyManagerImpl implements IProxyManager {
 
   private fail(message: string): void {
     const preserveHandoffRecovery: boolean = this.snapshot.networkTransitionPending === true &&
-      this.isRecoverableHandoffError(message);
+      (this.isRecoverableHandoffError(message) || this.recoverableHandoffFailure);
+    const recoverableHandoff: boolean = preserveHandoffRecovery;
     this.stopStickyHeartbeat();
     this.blockEgress();
     this.clearNetworkTransition();
-    if (preserveHandoffRecovery) {
+    this.recoverableHandoffFailure = recoverableHandoff;
+    if (recoverableHandoff) {
+      // Preserve the transition and schedule the bounded auto-retry lane; the
+      // gate stays blocked (never DIRECT) for the whole recovery attempt.
       this.snapshot.networkTransitionPending = true;
       this.pendingAutomationEval = true;
+    } else {
+      this.clearHandoffRecovery();
     }
     this.snapshot.verifiedExitReady = false;
     this.verifiedNetworkEpoch = -1;
@@ -11342,6 +11747,9 @@ export class ProxyManagerImpl implements IProxyManager {
     this.snapshot.lastError = message;
     this.publish(ProxyRuntimeState.ERROR);
     this.logError(message);
+    if (recoverableHandoff) {
+      this.scheduleRecoverableHandoffAutoRetry(this.networkHandoffEpoch);
+    }
   }
 
   private failBool(message: string): boolean {

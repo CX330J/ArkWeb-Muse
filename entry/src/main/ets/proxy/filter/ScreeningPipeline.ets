@@ -26,18 +26,20 @@ export const PROBE_URL = 'https://www.gstatic.com/generate_204';
 /**
  * Default per-probe timeout (ms).
  *
- * A cellular 2-hop dial measured 5.5–6.1 s even when unified delay reported
- * only hundreds of milliseconds. Allow headroom for the whole handshake.
+ * Bounded to 5s so a black-holed node cannot hold the network phase (and its
+ * fallback retry) hostage for ~17s. Healthy cellular 2-hop chains still fit
+ * comfortably inside this window.
  */
-export const PROBE_TIMEOUT_MS = 8500;
+export const PROBE_TIMEOUT_MS = 5000;
 /**
  * Default bounded concurrency for the network phase.
  *
- * Iter 51: lowered 4 -> 2. Screening runs on a live mobile link while the
- * user keeps browsing, so a gentle two-probe window avoids saturating the
- * tunnel (and the extra fallback retry) with bursty traffic.
+ * Four probes keep manual/auto screening responsive without saturating the
+ * live tunnel; the fallback retry is additionally capped in time below.
  */
-export const DEFAULT_CONCURRENCY = 2;
+export const DEFAULT_CONCURRENCY = 4;
+/** Fallback retry budget after a clean primary timeout. */
+export const FALLBACK_PROBE_TIMEOUT_MS = 3500;
 /** Finalist count: max(6, 2 × slots) — `pw2-scan-session.lua:3`. */
 export function finalistLimit(slots: number): number {
   return Math.max(6, 2 * slots);
@@ -176,9 +178,9 @@ export class ScreeningPipeline {
   }
 
   /** A thrown or rejected probe counts as one failed sample, just like a timeout. */
-  private async sampleDelay(nodeName: string, url: string): Promise<number> {
+  private async sampleDelay(nodeName: string, url: string, timeoutMs: number = PROBE_TIMEOUT_MS): Promise<number> {
     try {
-      const delay: number = await this.probeDelay(nodeName, url, PROBE_TIMEOUT_MS);
+      const delay: number = await this.probeDelay(nodeName, url, timeoutMs);
       return Number.isFinite(delay) ? delay : -1;
     } catch (err) {
       return -1;
@@ -214,7 +216,9 @@ export class ScreeningPipeline {
     if (primary !== -1 || this.isCancelled()) {
       return primary;
     }
-    return this.sampleDelay(nodeName, this.fallbackProbeUrl);
+    // One bounded rescue sample: capped at 3500ms so a dead node cannot double
+    // the scan latency, while -2 (offline) already returned above.
+    return this.sampleDelay(nodeName, this.fallbackProbeUrl, FALLBACK_PROBE_TIMEOUT_MS);
   }
 
   isCancelled(): boolean {

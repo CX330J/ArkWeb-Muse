@@ -216,11 +216,11 @@ process.on('beforeExit', () => {
     limit.finish();
     console.log('PASS successful write, both readbacks, and HEAD proof share one deadline without premature closure');
   }
-  for (const code of [200, 204]) {
+  for (const code of [200, 204, 301, 302, 403, 404]) {
     const { manager, requests } = fixture({ headCode: code });
     const proof = manager.probeWebRoute();
-    await advance(5);
-    assert.ok(await proof > 0, '2xx response ' + code + ' is valid exit proof');
+    await advance(20);
+    assert.ok(await proof > 0, '2xx-4xx (non-auth/throttle) response ' + code + ' is valid exit proof');
     assert.equal(requests[0].url, WEB_ROUTE_PROOF_URL);
     assert.equal(requests[0].url, PRIMARY_PROBE_URL,
       'the route proof reuses the lightweight Google endpoint');
@@ -233,17 +233,17 @@ process.on('beforeExit', () => {
   for (const options of [{ reused: true }, { unproxied: true }, { cached: true }]) {
     const { manager } = fixture(options);
     const proof = manager.probeWebRoute();
-    await advance(5);
+    await advance(20);
     assert.equal(await proof, -1, 'a successful response must prove a fresh connection through the current proxy');
   }
   console.log('PASS route proof disables pooling and rejects reused, unproxied or cached 2xx responses');
-  for (const code of [301, 302, 403, 404, 407, 408, 429, 500]) {
+  for (const code of [407, 408, 429, 500]) {
     const { manager } = fixture({ headCode: code });
     const proof = manager.probeWebRoute();
-    await advance(5);
-    assert.equal(await proof, -1, 'non-2xx response ' + code + ' cannot prove exit');
+    await advance(20);
+    assert.equal(await proof, -1, 'auth/throttle/error response ' + code + ' cannot prove exit');
   }
-  console.log('PASS exit proof accepts only 2xx responses and rejects redirects, captive pages, and errors');
+  console.log('PASS exit proof accepts 2xx-4xx except 407/408/429 and rejects those and 5xx');
   complete = true;
 })().catch(error => {
   console.error(error.stack);

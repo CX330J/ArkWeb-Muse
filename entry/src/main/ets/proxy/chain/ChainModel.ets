@@ -407,7 +407,17 @@ const NEAR_TOKENS: Array<string> = [
  * match while `shop`/`skip`/`RUS` cannot. Digits and punctuation terminate a
  * token: an airport suffix (`HK01`) is still the Hong Kong node.
  */
-export function isNearRegionLabel(label: string): boolean {
+export function isNearRegionLabel(label: string, regionCode?: string): boolean {
+  if (regionCode !== undefined) {
+    const code = regionCode.trim().toLowerCase();
+    if (code.length > 0) {
+      for (const token of NEAR_TOKENS) {
+        if (token.length === 2 && isAsciiWord(token) && containsAsciiWord(code, token)) {
+          return true;
+        }
+      }
+    }
+  }
   const lower = label.toLowerCase();
   for (const token of NEAR_TOKENS) {
     if ((token.length === 2 || token.length === 3) && isAsciiWord(token)) {

@@ -34,8 +34,10 @@ for (const code of [
 }
 assert.match(enableBody, /standbyReuse=0 miss=' \+ standbyMissCode\.toString\(\)/,
   'a miss emits one numeric-only diagnostic');
-assert.match(enableBody, /if \(bearerChanged\) \{[\s\S]{0,120}\/connections/,
-  'promotion still clears connections after a bearer change');
+assert.match(enableBody, /standbyNetworkKey\.length === 0 \|\| this\.standbyNetworkKey !== bootKey[\s\S]{0,240}standbyMissCode = 11/,
+  'a cross-bearer change NEVER reuses a Wi-Fi-era standby kernel');
+assert.match(enableBody, /control\('\/connections',[\s\S]{0,320}\/cache\/dns\/flush/,
+  'same-bearer promotion flushes stale connections and DNS before reuse');
 assert.match(enableBody, /control\('\/version',[\s\S]{0,100}150\)/,
   'promotion still requires the bounded healthy controller probe');
 
