@@ -178,7 +178,8 @@ async function test(name, body) {
       makeNode('公告', 'vless', '', 0, [])
     ];
     const fallback = filterRealProxyNodes(allJunk);
-    assert.deepEqual(fallback, []);
+    assert.deepEqual(fallback, [allJunk[0]],
+      'an all-junk list recovers the node with a real server and port instead of dropping everything');
   });
 
   await test('standard config sanitizes dialer-proxy, groups, and quoted rules', () => {

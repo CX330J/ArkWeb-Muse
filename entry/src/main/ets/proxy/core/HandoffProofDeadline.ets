@@ -39,9 +39,16 @@ export class HandoffProofDeadline {
   }
 
   finish(): void {
+    const wasExpired: boolean = this.expired;
     this.closed = true;
     this.cancels.clear();
     this.clearTimer();
+    this.expired = wasExpired;
+  }
+
+  /** True once the deadline elapsed, even if no cancel was attached at the time. */
+  isExpired(): boolean {
+    return this.expired;
   }
 
   remainingMs(): number {
@@ -74,8 +81,15 @@ export class HandoffProofDeadline {
   }
 
   private expire(): void {
-    if (this.closed || this.cancels.size === 0) { return; }
+    // Expiration is a property of time, not of how many probes happened to be
+    // attached when the timer fired. Record it unconditionally so finish() or a
+    // late attach() can never observe a live deadline after expiry.
     this.expired = true;
+    if (this.closed) { return; }
+    if (this.cancels.size === 0) {
+      this.clearTimer();
+      return;
+    }
     const pending: Array<() => void> = [];
     this.cancels.forEach((cancel: () => void): void => { pending.push(cancel); });
     this.finish();

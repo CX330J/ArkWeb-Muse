@@ -178,23 +178,56 @@ export class ValidatedPoolCache {
   }
 
   /** Exact, recent successes on any radio can prioritize a fresh probe.
-   * Do not project plain aliases or change the live pool during this read. */
+   * Do not project plain aliases or change the live pool during this read.
+   * When `networkKey` is provided, exact-network samples (full TTL) come first
+   * ordered by latency, followed by recent cross-network warm-start samples
+   * (short TTL). Omitting it keeps the historical any-network ordering. */
   orderingSamples(nodes: Array<ProxyNode>, mode: string, topology: string,
-    nowMs: number): Map<string, number> {
+    nowMs: number, networkKey?: string): Map<string, number> {
     const delays: Map<string, number> = new Map<string, number>();
     if (this.samples.length === 0 || nodes.length === 0) { return delays; }
     const byName: Map<string, ProxyNode> = new Map<string, ProxyNode>();
     for (const node of nodes) { byName.set(node.name, node); }
-    const latest: Map<string, number> = new Map<string, number>();
+    if (networkKey === undefined || networkKey.length === 0) {
+      const latest: Map<string, number> = new Map<string, number>();
+      for (const sample of this.samples) {
+        const age: number = nowMs - sample.testedAt;
+        if (age < 0 || age >= VALIDATED_POOL_TTL_MS || sample.mode !== mode ||
+          sample.topology !== topology || sample.testedAt < (latest.get(sample.route) ?? 0) ||
+          (mode === 'chained') === (sample.route === sample.nodeName)) { continue; }
+        const node: ProxyNode | undefined = byName.get(sample.nodeName);
+        if (node === undefined || poolNodeIdentity(node) !== sample.identity) { continue; }
+        latest.set(sample.route, sample.testedAt);
+        delays.set(sample.route, sample.delayMs);
+      }
+      return delays;
+    }
+    const exactDelays: Map<string, number> = new Map<string, number>();
+    const exactTestedAt: Map<string, number> = new Map<string, number>();
+    const crossDelays: Map<string, number> = new Map<string, number>();
+    const crossTestedAt: Map<string, number> = new Map<string, number>();
     for (const sample of this.samples) {
       const age: number = nowMs - sample.testedAt;
-      if (age < 0 || age >= VALIDATED_POOL_TTL_MS || sample.mode !== mode ||
-        sample.topology !== topology || sample.testedAt < (latest.get(sample.route) ?? 0) ||
+      if (age < 0 || sample.mode !== mode || sample.topology !== topology ||
         (mode === 'chained') === (sample.route === sample.nodeName)) { continue; }
+      const exactSample: boolean = sample.network === networkKey;
+      const ttl: number = exactSample ? VALIDATED_POOL_TTL_MS : VALIDATED_POOL_CROSS_NETWORK_TTL_MS;
+      if (age >= ttl) { continue; }
       const node: ProxyNode | undefined = byName.get(sample.nodeName);
       if (node === undefined || poolNodeIdentity(node) !== sample.identity) { continue; }
-      latest.set(sample.route, sample.testedAt);
-      delays.set(sample.route, sample.delayMs);
+      const targetDelays: Map<string, number> = exactSample ? exactDelays : crossDelays;
+      const targetTestedAt: Map<string, number> = exactSample ? exactTestedAt : crossTestedAt;
+      const previousAt: number | undefined = targetTestedAt.get(sample.route);
+      if (previousAt !== undefined && sample.testedAt < previousAt) { continue; }
+      targetTestedAt.set(sample.route, sample.testedAt);
+      targetDelays.set(sample.route, sample.delayMs);
+    }
+    for (const route of this.orderRestoredKeys(exactDelays, exactTestedAt)) {
+      delays.set(route, exactDelays.get(route)!);
+    }
+    for (const route of this.orderRestoredKeys(crossDelays, crossTestedAt)) {
+      if (delays.has(route)) { continue; }
+      delays.set(route, crossDelays.get(route)!);
     }
     return delays;
   }
@@ -242,8 +275,12 @@ export class ValidatedPoolCache {
     nowMs: number): ValidatedPoolRestoreResult {
     const identities: Map<string, ProxyNode> = new Map<string, ProxyNode>();
     for (const node of nodes) { identities.set(poolNodeIdentity(node), node); }
-    // Removed, disabled and changed nodes cannot survive in the saved pool.
-    this.samples = this.samples.filter((sample: PoolSample): boolean => identities.has(sample.identity));
+    // Restoring is a read-only view: a smaller or truncated identity subset
+    // must not destroy valid history for nodes that are temporarily absent
+    // (e.g. a filtered catalogue view or an in-progress refresh). Only truly
+    // expired samples beyond the full TTL may be pruned here.
+    this.samples = this.samples.filter((sample: PoolSample): boolean =>
+      nowMs - sample.testedAt < VALIDATED_POOL_TTL_MS);
     const exactDelays: Map<string, number> = new Map<string, number>();
     const exactTestedAt: Map<string, number> = new Map<string, number>();
     for (const sample of this.samples) {
@@ -293,7 +330,8 @@ export class ValidatedPoolCache {
       delays.set(key, crossDelays.get(key)!);
       crossNetwork.add(key);
     }
-    this.members = this.members.filter((name: string): boolean => delays.has(name));
+    // The returned view only exposes keys for the requested nodes; retained
+    // member history is not destructively narrowed by this temporary subset.
     const result: ValidatedPoolRestoreResult = { delays: delays, exact: exact, crossNetwork: crossNetwork };
     return result;
   }

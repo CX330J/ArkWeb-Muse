@@ -248,7 +248,284 @@ export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> 
   if (kept === null) {
     return nodes;
   }
+  if (kept.length === 0 && nodes.length > 0) {
+    // All-junk fallback for tiny hand-written subscriptions: recover only
+    // entries that can still become a working proxy (non-placeholder server
+    // and a valid TCP port). Banner pseudo-nodes (empty server / port 0)
+    // must never reach the kernel just because every node looked like junk.
+    const usable: Array<ProxyNode> = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node: ProxyNode = nodes[i];
+      if (isRecoverableProxyNode(node)) {
+        usable.push(node);
+      }
+    }
+    return usable;
+  }
   return kept;
+}
+
+/** True when an all-junk fallback may still emit this entry as a proxy. */
+function isRecoverableProxyNode(node: ProxyNode): boolean {
+  if (node === undefined || node === null) { return false; }
+  const server: string = node.server.trim();
+  if (server.length === 0) { return false; }
+  const lower: string = server.toLowerCase();
+  for (let i = 0; i < PLACEHOLDER_SERVERS.length; i++) {
+    if (lower === PLACEHOLDER_SERVERS[i]) { return false; }
+  }
+  if (lower.indexOf('://') >= 0 || containsWhitespace(server)) { return false; }
+  if (!Number.isInteger(node.port) || node.port <= 0 || node.port > 65535) { return false; }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// YAML block scalars (`key: |`, `- key: >-`, `key: |2+ # note`, `- |`).
+//
+// Every line of a block scalar's payload is opaque text: blank lines are
+// content (`|+` / `>+` keep them; they also separate folded paragraphs) and a
+// payload line reading `name: x`, `type: vless` or `dialer-proxy: x` is
+// literal data, never a mapping key.
+// ---------------------------------------------------------------------------
+
+/**
+ * A block-scalar header after its key: optional node properties (`&anchor`,
+ * `!tag`), the literal `|` / folded `>` indicator, optional indentation
+ * (1-9) and chomping (`-` / `+`) indicators in either order, and an
+ * optional trailing comment.
+ */
+const YAML_BLOCK_SCALAR_HEADER_RE: RegExp =
+  /^(?:[&!][^ \t]*[ \t]+)*([|>])(?:([1-9])([+-]?)|([+-])([1-9]?))?(?:[ \t]+#.*)?$/;
+
+/** Where a block scalar opens and how its payload is decoded. */
+interface YamlBlockScalarOpener {
+  /** Column of the owning key (or `-` entry); payload lines sit deeper. */
+  parentIndent: number;
+  folded: boolean;
+  /** Explicit indentation indicator; 0 means auto-detected. */
+  indentIndicator: number;
+  /** '-' strip, '+' keep, '' clip. */
+  chomping: string;
+}
+
+/** A decoded block scalar plus the index of the first line after it. */
+export interface YamlBlockScalarValue {
+  value: string;
+  nextIndex: number;
+}
+
+/** Leading-space count; YAML indentation never uses tabs. */
+function yamlSpacesOf(line: string): number {
+  let i: number = 0;
+  while (i < line.length && line.charCodeAt(i) === 32) {
+    i++;
+  }
+  return i;
+}
+
+/** True for a line holding only spaces / tabs (and the CR of a CRLF). */
+function isBlankYamlLine(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    const code: number = line.charCodeAt(i);
+    if (code !== 32 && code !== 9 && code !== 13) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Index of the `:` that ends a simple mapping key, or -1. */
+function yamlKeyColonOf(rest: string): number {
+  for (let i = 0; i < rest.length; i++) {
+    if (rest.charAt(i) !== ':') {
+      continue;
+    }
+    if (i + 1 === rest.length || rest.charAt(i + 1) === ' ' || rest.charAt(i + 1) === '\t') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Parse the block scalar a structural line opens, or null when it opens none. */
+function parseBlockScalarOpener(line: string): YamlBlockScalarOpener | null {
+  // Every header carries `|` or `>`; most lines are rejected here.
+  if (line.indexOf('|') < 0 && line.indexOf('>') < 0) {
+    return null;
+  }
+  let i: number = yamlSpacesOf(line);
+  let dashColumn: number = -1;
+  // Block sequence entries (`- `, `- - `): a scalar right after the dash
+  // belongs to the entry at the dash column; a key after it starts a
+  // mapping at the key column.
+  while (i < line.length && line.charAt(i) === '-' &&
+    (i + 1 === line.length || line.charAt(i + 1) === ' ' || line.charAt(i + 1) === '\t')) {
+    dashColumn = i;
+    i++;
+    while (i < line.length && (line.charAt(i) === ' ' || line.charAt(i) === '\t')) {
+      i++;
+    }
+  }
+  const rest: string = line.substring(i);
+  if (rest.length === 0 || rest.charAt(0) === '#' || rest.charAt(0) === '{' ||
+    rest.charAt(0) === '[') {
+    return null;
+  }
+  let parentIndent: number = i;
+  let match: RegExpMatchArray | null = dashColumn >= 0
+    ? rest.trim().match(YAML_BLOCK_SCALAR_HEADER_RE) : null;
+  if (match !== null) {
+    parentIndent = dashColumn;
+  } else {
+    const colon: number = yamlKeyColonOf(rest);
+    if (colon < 0) {
+      return null;
+    }
+    match = rest.substring(colon + 1).trim().match(YAML_BLOCK_SCALAR_HEADER_RE);
+    if (match === null) {
+      return null;
+    }
+  }
+  const indentText: string = match[2] !== undefined ? match[2]
+    : (match[5] !== undefined ? match[5] : '');
+  const chomping: string = match[3] !== undefined && match[3].length > 0 ? match[3]
+    : (match[4] !== undefined ? match[4] : '');
+  const opener: YamlBlockScalarOpener = {
+    parentIndent: parentIndent,
+    folded: match[1] === '>',
+    indentIndicator: indentText.length > 0 ? parseInt(indentText, 10) : 0,
+    chomping: chomping
+  };
+  return opener;
+}
+
+export function isYamlBlockScalarHeader(line: string): boolean {
+  return parseBlockScalarOpener(line) !== null;
+}
+
+/**
+ * Line-by-line block-scalar classifier for verbatim YAML rewriting. Feed
+ * EVERY line in order: `isPayload` is true for a line belonging to the block
+ * scalar an earlier key line opened (blank, or deeper than that key). Any
+ * other line is structural; it closes the open scalar and may open a new one.
+ */
+export class YamlBlockScalarTracker {
+  private parentIndent: number = -1;
+
+  isPayload(line: string): boolean {
+    if (this.parentIndent >= 0 &&
+      (isBlankYamlLine(line) || yamlSpacesOf(line) > this.parentIndent)) {
+      return true;
+    }
+    const opener: YamlBlockScalarOpener | null = parseBlockScalarOpener(line);
+    this.parentIndent = opener !== null ? opener.parentIndent : -1;
+    return false;
+  }
+}
+
+function withoutTrailingCr(line: string): string {
+  return line.endsWith('\r') ? line.substring(0, line.length - 1) : line;
+}
+
+/**
+ * Decode the block scalar opened on `lines[index]` the way the kernel's YAML
+ * parser does: literal / folded style, explicit or auto-detected content
+ * indentation, strip / clip / keep chomping. Null when that line opens no
+ * block scalar.
+ */
+export function decodeYamlBlockScalar(lines: Array<string>,
+  index: number): YamlBlockScalarValue | null {
+  const opener: YamlBlockScalarOpener | null = parseBlockScalarOpener(lines[index]);
+  if (opener === null) {
+    return null;
+  }
+  let contentIndent: number = opener.parentIndent + 1;
+  if (opener.indentIndicator > 0) {
+    contentIndent = opener.parentIndent + opener.indentIndicator;
+  } else {
+    // Auto-detect from the first non-empty content line.
+    for (let i = index + 1; i < lines.length; i++) {
+      const line: string = withoutTrailingCr(lines[i]);
+      const spaces: number = yamlSpacesOf(line);
+      if (spaces === line.length) {
+        continue;
+      }
+      if (spaces > contentIndent) {
+        contentIndent = spaces;
+      }
+      break;
+    }
+  }
+  let value: string = '';
+  let hasText: boolean = false;
+  let previousMoreIndented: boolean = false;
+  let breaks: number = 0;
+  let next: number = index + 1;
+  for (; next < lines.length; next++) {
+    const line: string = withoutTrailingCr(lines[next]);
+    const spaces: number = yamlSpacesOf(line);
+    if (isBlankYamlLine(line)) {
+      breaks++;
+      continue;
+    }
+    if (spaces < contentIndent) {
+      break;
+    }
+    const text: string = line.substring(contentIndent);
+    const moreIndented: boolean = text.charAt(0) === ' ' || text.charAt(0) === '\t';
+    if (!hasText) {
+      value += '\n'.repeat(breaks);
+    } else if (opener.folded && !previousMoreIndented && !moreIndented) {
+      // Folding: one line break becomes a space; N empty lines keep N breaks.
+      value += breaks === 0 ? ' ' : '\n'.repeat(breaks);
+    } else {
+      value += '\n'.repeat(breaks + 1);
+    }
+    value += text;
+    hasText = true;
+    previousMoreIndented = moreIndented;
+    breaks = 0;
+  }
+  if (opener.chomping === '+') {
+    let trailingBreaks: number = breaks;
+    if (hasText && next < lines.length) {
+      trailingBreaks++;
+    } else if (!hasText && next >= lines.length && trailingBreaks > 0) {
+      trailingBreaks--;
+    }
+    value += '\n'.repeat(trailingBreaks);
+  } else if (opener.chomping === '' && hasText) {
+    value += '\n';
+  }
+  const decoded: YamlBlockScalarValue = { value: value, nextIndex: next };
+  return decoded;
+}
+
+/**
+ * The decoded value of a node block's block-scalar field (`name: |-` plus
+ * deeper lines), or null when that field is a plain / quoted scalar.
+ */
+export function blockScalarFieldOf(lines: Array<string>, field: string): string | null {
+  const tracker: YamlBlockScalarTracker = new YamlBlockScalarTracker();
+  for (let i = 0; i < lines.length; i++) {
+    if (tracker.isPayload(lines[i])) {
+      continue;
+    }
+    let trimmed: string = lines[i].trim();
+    if (trimmed.startsWith('- ')) {
+      trimmed = trimmed.substring(2).trim();
+    }
+    if (trimmed.startsWith(field + ':')) {
+      const decoded: YamlBlockScalarValue | null = decodeYamlBlockScalar(lines, i);
+      return decoded !== null ? decoded.value : null;
+    }
+  }
+  return null;
+}
+
+/** Block-scalar `name:` decoder used by proxy-name inventory resolution. */
+export function blockScalarNameOf(lines: Array<string>): string | null {
+  return blockScalarFieldOf(lines, 'name');
 }
 
 /**
@@ -261,6 +538,10 @@ export function filterRealProxyNodes(nodes: Array<ProxyNode>): Array<ProxyNode> 
  * the same name and mihomo rejects the second one as a duplicate.
  */
 function emittedProxyNameOf(node: ProxyNode): string {
+  const blockName: string | null = blockScalarNameOf(node.lines);
+  if (blockName !== null) {
+    return blockName;
+  }
   const fromLines: string = yamlScalarOf(node.lines, 'name');
   const base: string = fromLines.length > 0 ? fromLines : node.name;
   return decodeYamlUnicodeEscapes(base);
@@ -312,9 +593,11 @@ function sanitizeDanglingDialerProxy(lines: Array<string>,
   // Allocation-free fast path: most nodes have no dialer-proxy line at all.
   // Only materialize a new array after the first dropped reference.
   let out: Array<string> | null = null;
+  const scalar: YamlBlockScalarTracker = new YamlBlockScalarTracker();
   for (let i = 0; i < lines.length; i++) {
     const line: string = lines[i];
-    if (line.indexOf('dialer-proxy:') >= 0) {
+    const isScalarPayload: boolean = scalar.isPayload(line);
+    if (!isScalarPayload && line.indexOf('dialer-proxy:') >= 0) {
       let trimmed: string = line.trim();
       if (trimmed.startsWith('- ')) {
         trimmed = trimmed.substring(2).trim();
@@ -352,6 +635,10 @@ function isSafeProxyType(type: string): boolean {
 }
 
 function emittedProxyTypeOf(node: ProxyNode): string {
+  const blockType: string | null = blockScalarFieldOf(node.lines, 'type');
+  if (blockType !== null) {
+    return blockType.trim();
+  }
   const fromLines: string = yamlScalarOf(node.lines, 'type');
   return fromLines.length > 0 ? fromLines : node.type;
 }
@@ -861,11 +1148,16 @@ function rewriteChainGroupBlock(block: Array<string>, selection: string): Array<
   return rebuilt;
 }
 
-/** Emit one normalized block with a uniform prefix (relative indents kept). */
+/**
+ * Emit one normalized block with a uniform prefix (relative indents kept).
+ * Blank lines are dropped as layout, except inside a block scalar, where
+ * they are content.
+ */
 function emitBlock(block: Array<string>, prefix: string, out: Array<string>): void {
+  const scalar: YamlBlockScalarTracker = new YamlBlockScalarTracker();
   for (let i = 0; i < block.length; i++) {
     const line: string = block[i];
-    if (line.trim().length === 0) {
+    if (!scalar.isPayload(line) && line.trim().length === 0) {
       continue;
     }
     out.push(prefix + line);
@@ -881,12 +1173,12 @@ function emitBlock(block: Array<string>, prefix: string, out: Array<string>): vo
  * Single-line entries are prefixed as-is so their relative indent survives;
  * multi-line blocks are shifted to base 0 first, then prefixed.
  */
-function emitPreRendered(chunk: string, prefix: string, out: Array<string>): void {
-  if (chunk.trim().length === 0) {
-    return;
-  }
+function emitPreRendered(chunk: string, prefix: string, out: Array<string>,
+  scalar: YamlBlockScalarTracker): void {
   if (chunk.indexOf('\n') < 0) {
-    out.push(prefix + chunk);
+    if (scalar.isPayload(chunk) || chunk.trim().length > 0) {
+      out.push(prefix + chunk);
+    }
     return;
   }
   const lines: Array<string> = chunk.split('\n');
@@ -901,12 +1193,16 @@ function emitPreRendered(chunk: string, prefix: string, out: Array<string>): voi
       base = ind;
     }
   }
+  if (base < 0) {
+    base = 0;
+  }
   for (let i = 0; i < lines.length; i++) {
     const ln: string = lines[i];
-    if (ln.trim().length === 0) {
+    const shifted: string = ln.length > base ? ln.substring(base) : ln.trim();
+    if (!scalar.isPayload(shifted) && shifted.trim().length === 0) {
       continue;
     }
-    out.push(prefix + (ln.length > base ? ln.substring(base) : ln.trim()));
+    out.push(prefix + shifted);
   }
 }
 
@@ -1290,8 +1586,9 @@ export class ConfigBuilder {
     }
     // Chained mode: transit + landing blocks come pre-rendered from Phase 1D.
     if (chainActive && chain !== undefined) {
+      const chainScalar: YamlBlockScalarTracker = new YamlBlockScalarTracker();
       for (let i = 0; i < chain.extraProxiesYaml.length; i++) {
-        emitPreRendered(chain.extraProxiesYaml[i], '  ', L);
+        emitPreRendered(chain.extraProxiesYaml[i], '  ', L, chainScalar);
       }
     }
     L.push('');
