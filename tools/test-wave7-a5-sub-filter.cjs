@@ -515,6 +515,14 @@ test('empty and metadata-only pools remain empty', () => {
   assert.equal(report.rejected[0].reason, REASON_METADATA);
 });
 
+test('protocol gates and never-empty fallback share parser case/whitespace semantics', () => {
+  const config = defaultFilterConfig();
+  config.allowedProtocols = [' SS '];
+  assert.equal(applyStaticFilters([makeNode('US Mixed', 'Ss')], config).kept.length, 1);
+  config.allowedProtocols = [];
+  assert.equal(applyStaticFiltersNeverEmpty([makeNode('US Mixed', ' TUIC ')], config).kept.length, 1);
+});
+
 (async () => {
   for (const item of cases) {
     await item.run();

@@ -239,7 +239,11 @@ export function isMetadataNode(name: string): boolean {
 
 /** Stage 1 (Stack B): node type must be in the allowed protocol list. */
 export function isProtocolAllowed(nodeType: string, allowedProtocols: Array<string>): boolean {
-  return allowedProtocols.indexOf(nodeType) >= 0;
+  const normalized: string = nodeType.trim().toLowerCase();
+  for (const allowed of allowedProtocols) {
+    if (allowed.trim().toLowerCase() === normalized) { return true; }
+  }
+  return false;
 }
 
 /** Extend the former complete default list when restoring older preferences. */
