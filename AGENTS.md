@@ -28,6 +28,11 @@
 
 - 每完成一个独立修改单元，立即保存文件并运行适用的最小检查；不得等到整项任务结束再保存或推送。
 - 检查通过后只暂存本修改涉及的明确文件，立即创建 commit 并推送到当前任务分支的 origin/main。
+
+## 构建与安装前必须校验最新分支（强制）
+
+- 每次执行构建（`hvigorw assembleHap`）或真机/模拟器安装（`hdc install`）前，**必须**先核对当前工作树 `HEAD` 与 `origin/main` 一致（执行 `git fetch origin && git rev-list --left-right --count HEAD...origin/main` 确认落后数为 `0`；若落后则先 `git merge --ff-only origin/main` 同步，再构建）。
+- 严禁在落后 `origin/main` 的旧工作树或未合并的临时分支上直接打包安装到真机。
 - 推送完成后立即执行 git ls-remote origin refs/heads/main，并确认远端 SHA 与本地 HEAD 一致；未核对前不得开始下一组修改。
 - 若推送失败，记录真实错误并优先修复或重试；不得声称已推送，也不得把后续改动堆在未推送状态上。
 
