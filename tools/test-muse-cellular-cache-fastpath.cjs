@@ -248,8 +248,11 @@ process.on('beforeExit', () => {
     second.poolTopologyFingerprint = () => topology;
     second.validatedPool.importJson(writes[0][1]);
     second.restoreValidatedPool([node], ProxyMode.CHAINED);
-    assert.equal(second.getMeasuredDelays().get(chainName), 82,
-      'reopen on cellular restores recent Wi-Fi verified chain as a warm candidate');
+    assert.equal(second.getMeasuredDelays().has(chainName), false,
+      'cross-network Wi-Fi latency must not enter live measuredDelays on cellular');
+    assert.equal(second.getMeasuredDelays().get(chainName), undefined);
+    assert.equal(second.crossNetworkHintDelays.get(chainName), 82,
+      'reopen on cellular restores recent Wi-Fi verified chain as an ordering-only hint');
     assert.equal(second.restoredCrossNetworkPoolNames.has(chainName), true);
     assert.equal(second.restoredExactPoolNames.size, 0);
     assert.ok(secondLogs.some(line => line.indexOf('pool cache restored candidates=1 exact=0 crossNetwork=1') >= 0),

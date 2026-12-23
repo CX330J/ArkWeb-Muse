@@ -55,6 +55,7 @@ import {
   IProxyManager,
   HopAttributionStatus,
   LandingExitConfig,
+  NodeFilterConfig,
   PoolReplenishResult,
   ProxyGroup,
   ProxyMode,
@@ -108,6 +109,7 @@ import {
   ProxySettingsSnapshot
 } from './ProxySettings';
 import { NetworkWatcher } from './NetworkWatcher';
+import { FILTER_CONFIG_JSON } from '../../core/constants/StorageKeys';
 import {
   createDefaultAutomationConfig,
   evaluateNetworkPolicy,
@@ -2661,6 +2663,13 @@ export class ProxyManagerImpl implements IProxyManager {
   private readonly restoredExactPoolNames: Set<string> = new Set<string>();
   /** Recent cross-network fallback subset (shorter TTL, never blindly trusted). */
   private readonly restoredCrossNetworkPoolNames: Set<string> = new Set<string>();
+  /**
+   * Cross-network restored latencies. Ordering / first-wave hints only: never
+   * merged into `measuredDelays`, so a Wi-Fi latency cannot masquerade as a
+   * live cellular sample. Cleared on every network change and refreshed by
+   * `restoreValidatedPool`.
+   */
+  private readonly crossNetworkHintDelays: Map<string, number> = new Map<string, number>();
   private poolRestoreContext: string = '';
   private poolMaintenanceAt: number = 0;
   private poolMaintenanceCursor: number = 0;
@@ -2862,6 +2871,10 @@ export class ProxyManagerImpl implements IProxyManager {
   private standbyConfigRevision: number = -1;
   private standbySettingsFingerprint: string = '';
   private standbyNetworkKey: string = '';
+  /** Deduplicated cross-bearer validation wait for the current transition. */
+  private crossBearerValidationKey: string = '';
+  private crossBearerValidationResult: boolean | null = null;
+  private crossBearerValidationInFlight: Promise<boolean> | null = null;
   /** Pending idle-teardown timer id (-1 = none armed). */
   private standbyIdleTimerId: number = -1;
   /** Single-flight boot guard: concurrent ensure calls join ONE kernel start. */
@@ -3955,6 +3968,115 @@ export class ProxyManagerImpl implements IProxyManager {
     this.standbyIdleTimerId = timer;
   }
 
+  /**
+   * Lightweight digest of the active filter settings (committed snapshot plus
+   * the coordinator's persisted FILTER_CONFIG_JSON payload). Explicit field
+   * order keeps equivalent objects stable across reloads.
+   */
+  private standbyFilterDigest(snap: ProxySettingsSnapshot): string {
+    let raw: string = '';
+    if (this.listenerPrefs !== null) {
+      try { raw = this.listenerPrefs.getString(FILTER_CONFIG_JSON, ''); } catch (err) { raw = ''; }
+    }
+    try {
+      const filter: NodeFilterConfig = snap.nodeFilter;
+      if (filter === undefined || filter === null) { return poolFingerprint('filter|' + raw); }
+      const weights = filter.weights;
+      const auto: AutoSelectScoreWeights | undefined = filter.autoSelectWeights;
+      const autoPart: string = auto !== undefined && auto !== null
+        ? [auto.latency, auto.success, auto.jitter, auto.nodeFailure, auto.hostFailure,
+          auto.sampleConfidence].join(',')
+        : 'default';
+      const parts: Array<string> = [
+        filter.excludeMetadataNodes ? '1' : '0',
+        filter.allowedProtocols.join(','),
+        filter.blockedRegions.join(','),
+        filter.preferredRegions.join(','),
+        filter.dedupeMode,
+        filter.maxMultiplier.toString(),
+        filter.ispFilter,
+        filter.nativeOnly ? '1' : '0',
+        filter.requireStrictUnknownNotClean ? '1' : '0',
+        weights !== undefined && weights !== null
+          ? [weights.ai, weights.ipure, weights.quality, weights.ipcece, weights.social,
+            weights.streaming, weights.gaming, weights.ecommerce, weights.email].join(',')
+          : 'weights-default',
+        filter.minSamples.toString(),
+        filter.minSuccessRate.toString(),
+        filter.maxEwmaFail.toString(),
+        filter.dwellSeconds.toString(),
+        filter.replacePointDelta.toString(),
+        filter.replaceRatio.toString(),
+        filter.autoSilentScreen === false ? '0' : '1',
+        (filter.minAliveThreshold ?? -1).toString(),
+        autoPart,
+        filter.enableMultiVerify === true ? '1' : '0',
+        filter.enableScoring === true ? '1' : '0',
+        filter.enableAdvancedRules === undefined ? 'u' : (filter.enableAdvancedRules ? '1' : '0')
+      ];
+      return poolFingerprint(parts.join('|') + '|raw|' + raw);
+    } catch (err) {
+      return poolFingerprint('filter-invalid|' + raw);
+    }
+  }
+
+  /**
+   * Lightweight digest of enabled subscription metadata + loaded nodes and
+   * pool generation. No URLs, credentials or raw node lines are included.
+   */
+  private standbySubscriptionDigest(): string {
+    const subs: Subscriptions | null = this.subs;
+    if (subs === null) { return 'subs-none'; }
+    try {
+      const parts: Array<string> = [];
+      if (typeof subs.getPoolCacheStats === 'function') {
+        const generation: number | undefined = subs.getPoolCacheStats().generation;
+        parts.push('gen=' + (typeof generation === 'number' ? generation.toString() : '0'));
+      }
+      if (typeof subs.getActiveId === 'function') {
+        parts.push('active=' + subs.getActiveId());
+      }
+      if (typeof subs.getEnabledSubscriptionIds === 'function') {
+        const ids: Array<string> = subs.getEnabledSubscriptionIds().slice();
+        ids.sort();
+        parts.push('ids=' + ids.join(','));
+      }
+      if (typeof subs.list === 'function') {
+        const records = subs.list();
+        for (let i = 0; i < records.length; i++) {
+          const record = records[i];
+          const updated: number | undefined = record.updatedAt;
+          const count: number | undefined = record.nodeCount;
+          parts.push('r=' + record.id + ':' + record.name + ':' +
+            (typeof updated === 'number' ? updated.toString() : '0') + ':' +
+            (typeof count === 'number' ? count.toString() : '0') + ':' +
+            (record.enabled !== false ? '1' : '0'));
+        }
+      }
+      if (typeof subs.getEnabledLoadedNodes === 'function') {
+        const nodes = subs.getEnabledLoadedNodes();
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          const port: number | undefined = node.port;
+          parts.push('n=' + node.name + ':' + node.type + ':' + node.server + ':' +
+            (typeof port === 'number' ? port.toString() : '0'));
+        }
+      }
+      if (typeof subs.getActiveLoadedNodes === 'function') {
+        const activeNodes = subs.getActiveLoadedNodes();
+        for (let i = 0; i < activeNodes.length; i++) {
+          const node = activeNodes[i];
+          const port: number | undefined = node.port;
+          parts.push('a=' + node.name + ':' + node.type + ':' + node.server + ':' +
+            (typeof port === 'number' ? port.toString() : '0'));
+        }
+      }
+      return poolFingerprint(parts.join('|'));
+    } catch (err) {
+      return 'subs-invalid';
+    }
+  }
+
   private standbyConfigSettingsKey(snap: ProxySettingsSnapshot): string {
     const chain: ChainAdvancedConfig = snap.chainAdvanced;
     const landing: LandingExitConfig = chain.landing;
@@ -3963,6 +4085,8 @@ export class ProxyManagerImpl implements IProxyManager {
       const selection = snap.groupSelections[i];
       selections.push([selection.group, selection.node]);
     }
+    const filterDigest: string = this.standbyFilterDigest(snap);
+    const subscriptionDigest: string = this.standbySubscriptionDigest();
     // Serialize explicit fields in a fixed order. saveChainAdvanced() stores
     // the caller's object directly in the cache, while loadAll() rebuilds it
     // in parser order; JSON.stringify(object) therefore produced false misses
@@ -3976,7 +4100,7 @@ export class ProxyManagerImpl implements IProxyManager {
       landing.tls === true, chain.probeTransitSeparately, chain.consecutiveFailThreshold,
       chain.switchCooldownSeconds, chain.fallbackPoolSize, chain.maxSlotsPerSharedHost,
       chain.strictProtocolGate, chain.rejectOverseasQuic, chain.bypassAirportDomains,
-      selections, snap.mixedPort, snap.controllerPort]);
+      selections, snap.mixedPort, snap.controllerPort, filterDigest, subscriptionDigest]);
   }
 
   private clearStandbyIdleTimer(): void {
@@ -5572,7 +5696,8 @@ export class ProxyManagerImpl implements IProxyManager {
 
   manualProbeResumeText(): string {
     if (!this.manualProgress.hasProgress()) { return ''; }
-    return this.manualProgress.summary(this.manualProbeSource(this.poolViewMode()));
+    return this.manualProgress.summary(this.manualProbeSource(this.poolViewMode()),
+      this.getCurrentNetwork().networkKey);
   }
 
   /** Share the lookup index and publish results in batches. A refresh, subscription switch,
@@ -5611,7 +5736,8 @@ export class ProxyManagerImpl implements IProxyManager {
         alive.push(name);
         continue;
       }
-      const measured: number | undefined = this.measuredDelays.get(name);
+      const measured: number | undefined = this.measuredDelays.get(name) ??
+        this.crossNetworkHintDelays.get(name);
       if (measured !== undefined) {
         if (measured > 0) { alive.push(name); } else { failed.push(name); }
         continue;
@@ -5626,6 +5752,7 @@ export class ProxyManagerImpl implements IProxyManager {
     pending?: Set<() => void>): Promise<ManualProbeScan> {
     const networkEpoch: number = this.networkHandoffEpoch;
     const networkId: number = NetworkWatcher.currentNetId();
+    const networkKey: string = this.getCurrentNetwork().networkKey;
     const standby: number = this.standbyProbeGeneration;
     const kernel: number = this.lifecycleGeneration;
     const nodes: Array<ProxyNode> = this.getLoadedNodes();
@@ -5641,12 +5768,14 @@ export class ProxyManagerImpl implements IProxyManager {
       canProbeInCurrentState(this.state, this.standbyProbeActive) &&
       tap === this.manualSelectionRevision && selection === this.selectionRevision &&
       subscription === this.snapshot.activeSubscriptionId &&
+      networkKey === this.getCurrentNetwork().networkKey &&
       (nodes.length === 0 || nodes === this.getLoadedNodes()) && context === this.poolProbeContext();
     const stopReason = (): string => {
       if (cancelled() || !open) { return '测速已停止'; }
       if (!this.appForeground) { return '应用已切到后台'; }
       if (this.isNetworkOffline()) { return '当前网络不可用'; }
       if (networkEpoch !== this.networkHandoffEpoch || networkId !== NetworkWatcher.currentNetId() ||
+        networkKey !== this.getCurrentNetwork().networkKey ||
         this.snapshot.networkTransitionPending) { return '网络已切换'; }
       if (tap !== this.manualSelectionRevision) { return '已手动选择节点'; }
       if (subscription !== this.snapshot.activeSubscriptionId ||
@@ -5676,7 +5805,8 @@ export class ProxyManagerImpl implements IProxyManager {
       keys.set(name, key);
       ids.add(key);
     }
-    const done: Set<string> = current() ? this.manualProgress.resume(source, ids, targets.length) : new Set<string>();
+    const done: Set<string> = current()
+      ? this.manualProgress.resume(source, ids, targets.length, networkKey) : new Set<string>();
     const remaining: Array<string> = targets.filter((name: string): boolean => !done.has(keys.get(name) ?? ''));
     const eligible: Set<string> = new Set<string>(remaining);
     const measureNode = async (name: string, owned: Set<() => void>): Promise<number> => {
@@ -5709,7 +5839,9 @@ export class ProxyManagerImpl implements IProxyManager {
       if (chained) { this.stickyHealth.recordChainProbe(name, result); }
       else { this.stickyHealth.recordProbe(name, result); }
       const key: string | undefined = keys.get(name);
-      if (key !== undefined) { this.manualProgress.record(source, targets.length, key, result); }
+      if (key !== undefined) {
+        this.manualProgress.record(source, targets.length, key, result, networkKey);
+      }
       recorded++;
       return result;
     };
@@ -5717,6 +5849,22 @@ export class ProxyManagerImpl implements IProxyManager {
     const waiting: Map<string, Array<(delay: number) => void>> = new Map<string, Array<(delay: number) => void>>();
     let scan: Promise<Array<ScheduledProbeResult>> | null = null;
     const roundOwner: Set<() => void> = new Set<() => void>();
+    // Explicit round lifecycle: once the shared scheduler round settles or is
+    // canceled, every waiter is released and later measure() calls resolve
+    // immediately instead of registering on a dead round.
+    let roundClosed: boolean = false;
+    let terminalReason: string = '';
+    const flushWaiters = (value: number): void => {
+      waiting.forEach((listeners: Array<(delay: number) => void>): void =>
+        listeners.forEach((resolve: (delay: number) => void): void => resolve(value)));
+      waiting.clear();
+    };
+    const closeRound = (reason: string): void => {
+      if (roundClosed) { return; }
+      roundClosed = true;
+      terminalReason = reason;
+      flushWaiters(reason === 'busy-deferred' ? -1 : STICKY_PROBE_OFFLINE);
+    };
     const deliver = (rows: Array<ScheduledProbeResult>): void => {
       for (const row of rows) {
         results.set(row.name, row.delay);
@@ -5725,12 +5873,18 @@ export class ProxyManagerImpl implements IProxyManager {
         listeners?.forEach((resolve: (delay: number) => void): void => resolve(row.delay));
       }
     };
-    const cancelScan = (): void => this.probeScheduler.cancelRoundOwner(roundOwner);
+    const cancelScan = (): void => {
+      this.probeScheduler.cancelRoundOwner(roundOwner);
+      closeRound('stopped');
+    };
     const measure = (name: string): Promise<number> => {
       if (!current()) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
       const ready: number | undefined = results.get(name);
       if (ready !== undefined) { return Promise.resolve(ready); }
       if (remaining.indexOf(name) < 0) { return Promise.resolve(STICKY_PROBE_OFFLINE); }
+      if (roundClosed) {
+        return Promise.resolve(terminalReason === 'busy-deferred' ? -1 : STICKY_PROBE_OFFLINE);
+      }
       const result: Promise<number> = new Promise<number>((resolve: (delay: number) => void): void => {
         const listeners: Array<(delay: number) => void> = waiting.get(name) ?? [];
         listeners.push(resolve);
@@ -5755,10 +5909,7 @@ export class ProxyManagerImpl implements IProxyManager {
         scan.then(deliver).finally((): void => {
           pending?.delete(cancelScan);
           const busyDeferred: boolean = scan !== null && this.probeScheduler.wasBusyRoundDeferred(scan);
-          waiting.forEach((listeners: Array<(delay: number) => void>): void =>
-            listeners.forEach((resolve: (delay: number) => void): void =>
-              resolve(busyDeferred ? -1 : STICKY_PROBE_OFFLINE)));
-          waiting.clear();
+          closeRound(busyDeferred ? 'busy-deferred' : 'settled');
         });
       }
       return result;
@@ -5768,6 +5919,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const finish = (): void => {
       if (!open) { return; }
       open = false;
+      closeRound('finished');
       if (scan !== null) { this.probeScheduler.cancelPriority(ProbePriority.MANUAL_BATCH); }
       this.manualProbePasses--;
       this.manualProgress.flush();
@@ -6141,6 +6293,7 @@ export class ProxyManagerImpl implements IProxyManager {
     this.restoredPoolNames.delete(nodeName);
     this.restoredExactPoolNames.delete(nodeName);
     this.restoredCrossNetworkPoolNames.delete(nodeName);
+    this.crossNetworkHintDelays.delete(nodeName);
     const indexes: NodeLookupIndexes = sharedIndexes ?? buildNodeLookupIndexes(this.getLoadedNodes());
     const node: ProxyNode | undefined = resolveFrontNodeForCandidate(nodeName,
       indexes.byName, indexes.byAirportLabel, indexes.byLabel);
@@ -6149,6 +6302,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const hadRestoredAlias: boolean = this.restoredPoolNames.delete(node.name);
       this.restoredExactPoolNames.delete(node.name);
       this.restoredCrossNetworkPoolNames.delete(node.name);
+      this.crossNetworkHintDelays.delete(node.name);
       if (hadRestoredAlias) {
         this.measuredDelays.delete(node.name);
       }
@@ -7470,6 +7624,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return { ok: false, superseded: true };
     };
     if (!currentBoot()) { return yieldBoot(); }
+    await this.waitForCrossBearerCellularValidation(generation, networkEpochAtStart, bootNetId);
+    if (!currentBoot()) { return yieldBoot(); }
     const fastGate: boolean = await this.tryPipelinedRememberedBoot(generation);
     if (!currentBoot()) { return yieldBoot(); }
     let verifyMs: number = Date.now() - verifyStartedAt;
@@ -7875,6 +8031,57 @@ export class ProxyManagerImpl implements IProxyManager {
   }
 
   /**
+   * A1 wiring: before the first proof on a cross-bearer cellular handoff, wait
+   * (bounded) for the system to validate the new default network. The wait
+   * never opens the egress gate; proof and controller readbacks still decide.
+   * Results are cached per epoch/netId/generation/networkKey so the boot pass
+   * and the handoff pass do not wait twice.
+   */
+  private async waitForCrossBearerCellularValidation(generation: number, epoch: number,
+    netId: number): Promise<boolean> {
+    if (this.poolTasksStopped || generation !== this.lifecycleGeneration ||
+      epoch !== this.networkHandoffEpoch || netId !== NetworkWatcher.currentNetId() ||
+      this.snapshot.networkTransitionPending !== true) {
+      return false;
+    }
+    const env = NetworkWatcher.queryCurrentEnvironment();
+    if (!env.online || env.transport !== NetworkTransportType.CELLULAR) {
+      return false;
+    }
+    if (this.rememberedVerifiedNetworkKey.length > 0 &&
+      this.rememberedVerifiedNetworkKey === env.networkKey) {
+      return false;
+    }
+    const cacheKey: string = epoch.toString() + '|' + netId.toString() + '|' +
+      generation.toString() + '|' + env.networkKey;
+    if (this.crossBearerValidationKey === cacheKey) {
+      if (this.crossBearerValidationResult !== null) {
+        return this.crossBearerValidationResult;
+      }
+      if (this.crossBearerValidationInFlight !== null) {
+        return await this.crossBearerValidationInFlight;
+      }
+    }
+    const wait: Promise<boolean> = NetworkWatcher.waitForDefaultNetworkValidation(2200, () => generation !== this.lifecycleGeneration)
+      .then((ready: boolean): boolean => ready)
+      .catch((): boolean => false);
+    this.crossBearerValidationKey = cacheKey;
+    this.crossBearerValidationResult = null;
+    this.crossBearerValidationInFlight = wait;
+    let ready: boolean = false;
+    try {
+      ready = await wait;
+    } catch (err) {
+      ready = false;
+    }
+    if (this.crossBearerValidationKey === cacheKey) {
+      this.crossBearerValidationResult = ready;
+      this.crossBearerValidationInFlight = null;
+    }
+    return ready;
+  }
+
+  /**
    * One bounded post-settle retry: a cellular bearer's default route can take
    * a few hundred ms to become usable right after the switch. When the first
    * handoff proof fails fast, wait `HANDOFF_SETTLE_MS` and retry once on the
@@ -7932,6 +8139,8 @@ export class ProxyManagerImpl implements IProxyManager {
       this.snapshot.verifiedExitReady !== true && this.manualSelectionRevision === revision &&
       this.mode === mode && this.autoSwitchEnabled && NetworkWatcher.queryCurrentEnvironment().networkKey === key;
     if (!current() || mode === ProxyMode.DIRECT || plan.targetGroup.length === 0) { return false; }
+    await this.waitForCrossBearerCellularValidation(generation, epoch, netId);
+    if (!current()) { return false; }
     const order: Array<string> = this.raceOrder(plan.candidates, remembered, true)
       .filter((name: string): boolean => this.stickyHealth.eligible(name))
       .slice(0, STARTUP_PROBE_CONCURRENCY)
@@ -8273,9 +8482,14 @@ export class ProxyManagerImpl implements IProxyManager {
       }
       // A failed candidate cannot consume the incumbent's entire rollback budget.
       const remaining: number = proofDeadline.remainingMs();
-      // Chained rollback owns an independent full proof window. Splitting an
-      // 8.5 s attempt leaves neither route enough time for a healthy 6 s dial.
-      const separateRollback: boolean = approved && this.mode === ProxyMode.CHAINED;
+      // Chained and STANDARD manual rollback own an independent full proof
+      // window. Splitting an 8.5 s attempt leaves neither route enough time
+      // for a healthy 6 s dial, and a STANDARD manual switch must never
+      // exhaust the budget and strand RUNNING + verifiedExitReady=false.
+      const standardManualRollback: boolean = approved && this.mode === ProxyMode.STANDARD &&
+        deadline === undefined && !reserveIncumbent;
+      const separateRollback: boolean = approved &&
+        (this.mode === ProxyMode.CHAINED || standardManualRollback);
       const rollbackReserve: number = approved && reserveIncumbent && !separateRollback
         ? Math.min(2000, remaining * 0.4) : 0;
       const attemptBudget: number = Math.max(0, remaining - rollbackReserve);
@@ -8297,26 +8511,35 @@ export class ProxyManagerImpl implements IProxyManager {
         }
         return measured;
       }
-      if (approved && (separateRollback || proofDeadline.remainingMs() > 0)) {
-        const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
-          ? this.stickyTargetGroup : this.snapshot.activeGroup;
-        const rollbackBudget: number = STARTUP_PROBE_TIMEOUT_MS + 1500;
-        const rollbackDeadline: HandoffProofDeadline = separateRollback
-          ? new HandoffProofDeadline(Date.now(), rollbackBudget, rollbackBudget) : proofDeadline;
-        let restored: number = -1;
-        try {
-          if (old.length > 0) {
-            restored = await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs, rollbackDeadline);
+      if (approved) {
+        if (separateRollback || proofDeadline.remainingMs() > 0) {
+          const oldGroup: string = this.mode === ProxyMode.CHAINED && this.stickyTargetGroup.length > 0
+            ? this.stickyTargetGroup : this.snapshot.activeGroup;
+          const rollbackBudget: number = STARTUP_PROBE_TIMEOUT_MS + 1500;
+          const rollbackDeadline: HandoffProofDeadline = separateRollback
+            ? new HandoffProofDeadline(Date.now(), rollbackBudget, rollbackBudget) : proofDeadline;
+          let restored: number = -1;
+          try {
+            if (old.length > 0) {
+              restored = await this.writeRoute(oldGroup, old, generation, epoch, id, probeTimeoutMs, rollbackDeadline);
+            }
+          } catch (err) {
+            this.logWarn('rollback proof failed; restoring incumbent');
+            restored = -1;
+          } finally { if (separateRollback) { rollbackDeadline.finish(); } }
+          if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
+          if (restored > 0) {
+            // The HTTP proof is not a controller delay sample.
+            this.snapshot.verifiedExitReady = true;
+            this.optimisticGateActive = false;
+            this.stickyHealth.observeActive(old, this.tierForName(old));
+            this.publish(ProxyRuntimeState.RUNNING);
+          } else {
+            this.fail('代理出口验证失败，请重试');
           }
-        } finally { if (separateRollback) { rollbackDeadline.finish(); } }
-        if (!this.routeCurrent(generation, epoch, id)) { this.reconcileNetwork(); return -1; }
-        if (restored > 0) {
-          // The HTTP proof is not a controller delay sample.
-          this.snapshot.verifiedExitReady = true;
-          this.optimisticGateActive = false;
-          this.stickyHealth.observeActive(old, this.tierForName(old));
-          this.publish(ProxyRuntimeState.RUNNING);
         } else {
+          // Even an externally supplied budget that expired without room for
+          // a rollback must not leave a live-looking RUNNING runtime unverified.
           this.fail('代理出口验证失败，请重试');
         }
       }
@@ -8693,7 +8916,15 @@ export class ProxyManagerImpl implements IProxyManager {
         rest.push(name);
       }
     }
-    return orderByLatencyHint(first.concat(rest), this.measuredDelays, costs);
+    return orderByLatencyHint(first.concat(rest), this.orderingHintDelays(), costs);
+  }
+
+  /** Wave-1 ordering hints: live samples win, cross-network cache only fills gaps. */
+  private orderingHintDelays(): Map<string, number> {
+    if (this.crossNetworkHintDelays.size === 0) { return this.measuredDelays; }
+    const hints: Map<string, number> = new Map<string, number>(this.crossNetworkHintDelays);
+    this.measuredDelays.forEach((delay: number, name: string): void => { hints.set(name, delay); });
+    return hints;
   }
 
   /**
@@ -10787,7 +11018,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const topology: string = this.poolTopologyFingerprint();
     const resolvedSignature: string = poolSignature.length > 0 ? poolSignature : computePoolSignature(nodes);
     const context: string = network + '|' + mode + '|' + topology + '|' + resolvedSignature;
-    if (this.poolRestoreContext === context && this.restoredPoolNames.size > 0) { return; }
+    if (this.poolRestoreContext === context &&
+      (this.restoredPoolNames.size > 0 || this.crossNetworkHintDelays.size > 0)) { return; }
     if (this.poolRestoreContext.length > 0 && this.poolRestoreContext !== context) {
       this.measuredDelays.clear();
       this.resetSilentScreenCycle();
@@ -10797,15 +11029,21 @@ export class ProxyManagerImpl implements IProxyManager {
     this.restoredPoolNames.clear();
     this.restoredExactPoolNames.clear();
     this.restoredCrossNetworkPoolNames.clear();
+    this.crossNetworkHintDelays.clear();
     const restored: ValidatedPoolRestoreResult =
       this.validatedPool.restoreDetailed(nodes, network, mode, topology, Date.now());
     restored.delays.forEach((delay: number, name: string): void => {
-      if (!this.measuredDelays.has(name)) {
-        this.measuredDelays.set(name, delay);
-        this.restoredPoolNames.add(name);
-        if (restored.exact.has(name)) {
+      if (restored.exact.has(name)) {
+        if (!this.measuredDelays.has(name)) {
+          this.measuredDelays.set(name, delay);
+          this.restoredPoolNames.add(name);
           this.restoredExactPoolNames.add(name);
-        } else if (restored.crossNetwork.has(name)) {
+        }
+      } else if (restored.crossNetwork.has(name)) {
+        // Cross-network values are ordering hints only, never live RTTs.
+        if (!this.measuredDelays.has(name) && !this.crossNetworkHintDelays.has(name)) {
+          this.crossNetworkHintDelays.set(name, delay);
+          this.restoredPoolNames.add(name);
           this.restoredCrossNetworkPoolNames.add(name);
         }
       }
@@ -11072,6 +11310,10 @@ export class ProxyManagerImpl implements IProxyManager {
       this.restoredPoolNames.clear();
       this.restoredExactPoolNames.clear();
       this.restoredCrossNetworkPoolNames.clear();
+      this.crossNetworkHintDelays.clear();
+      this.crossBearerValidationKey = '';
+      this.crossBearerValidationResult = null;
+      this.crossBearerValidationInFlight = null;
       this.measuredDelaysVersion++;
       if (this.snapshot.activeNode) { this.updateActiveSnapshot(this.snapshot.activeNode, 0); }
       this.resetSilentScreenCycle();

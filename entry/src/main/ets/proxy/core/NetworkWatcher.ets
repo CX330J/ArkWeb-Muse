@@ -472,13 +472,12 @@ export class NetworkWatcher {
     let validatedCap: number = 16;
     let checkingCap: number = 31;
     try {
-      const netCapObject: Object | null | undefined = connection.NetCap;
-      if (netCapObject !== undefined && netCapObject !== null) {
-        validatedCap = connection.NetCap.NET_CAPABILITY_VALIDATED as number;
-        const configuredChecking: number | undefined =
-          connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY as number | undefined;
-        if (configuredChecking !== undefined) { checkingCap = configuredChecking; }
-      }
+      const configuredValidated: number | undefined =
+        connection.NetCap.NET_CAPABILITY_VALIDATED as number | undefined;
+      if (typeof configuredValidated === 'number') { validatedCap = configuredValidated; }
+      const configuredChecking: number | undefined =
+        connection.NetCap.NET_CAPABILITY_CHECKING_CONNECTIVITY as number | undefined;
+      if (configuredChecking !== undefined) { checkingCap = configuredChecking; }
     } catch (err) {
       // Older SDKs / test doubles may omit the enum object.
     }
