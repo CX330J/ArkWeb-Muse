@@ -378,6 +378,130 @@ test('view coalesces transient states across both windows without filtering or r
   }
 });
 
+test('measured changes bypass sorting when order holds; reordering and availability still repartition', () => {
+  const explorer = explorerFixture();
+  const source = explorer.primarySource;
+  const before = source.slice(0, 3);
+  const changes = [];
+  let reloads = 0;
+  source.registerDataChangeListener({ onDataChange(index) { changes.push(index); }, onDataReloaded() { reloads++; } });
+  const initialPartition = explorer.primaryRowsAll;
+  const initialBuckets = explorer.bucketRows;
+  const originalReplace = source.replaceAll.bind(source);
+  source.replaceAll = () => assert.fail('stable measurements must not diff all keys');
+  explorer.nodes[1].delayMs = 21;
+  explorer.rebuildDataSource(false);
+  assert.equal(source.getData(1).node.delayMs, 21);
+  assert.equal(source.getData(1).display.visual.delayText, '21 ms');
+  assert.equal(explorer.lastNodesSource[1].delayMs, 21);
+  assert.equal(explorer.visibleRows[1].delayMs, 21);
+  assert.equal(explorer.primaryRowsAll, initialPartition);
+  assert.equal(explorer.bucketRows, initialBuckets);
+  assert.equal(source.getData(0).node, before[0]);
+  assert.equal(source.getData(2).node, before[2]);
+  explorer.nodes = explorer.nodes.map(node => ({ ...node }));
+  explorer.rebuildDataSource(false);
+  assert.deepEqual(changes, [1]);
+  assert.equal(reloads, 0);
+  source.replaceAll = originalReplace;
+  explorer.nodes[1].delayMs = 8;
+  explorer.rebuildDataSource(false);
+  assert.deepEqual(source.slice(0, 3).map(node => node.name), ['n1', 'n0', 'n2']);
+  assert.equal(source.getData(1).node, before[0]);
+  explorer.nodes[1].delayMs = 0;
+  explorer.rebuildDataSource(false);
+  assert.equal(source.totalCount(), 2);
+  assert.equal(explorer.timeoutSource.totalCount(), 2);
+  assert.equal(reloads, 2);
+});
+
+test('5000-node view model retains 39/40 node and display references and defers off-page measurements', async () => {
+  const explorer = explorerFixture();
+  const base = explorer.nodes[0];
+  explorer.nodes = Array.from({ length: 5000 }, (_, index) => ({ ...base,
+    name: 'Node ' + index, delayMs: 10 + 3 * index, regionCode: index % 2 ? 'JP' : 'US' }));
+  const apply = explorer.applyRebuiltPartition.bind(explorer);
+  await new Promise(resolve => {
+    explorer.applyRebuiltPartition = (...args) => { apply(...args); resolve(); };
+    explorer.rebuildDataSource(true);
+  });
+  const source = explorer.primarySource;
+  assert.equal(explorer.resultCount, 5000);
+  assert.equal(source.totalCount(), 40);
+  const nodes = source.slice(0, 40);
+  const displays = nodes.map((_, index) => source.getData(index).display);
+  const changes = [];
+  source.registerDataChangeListener({ onDataChange(index) { changes.push(index); }, onDataReloaded() {} });
+  explorer.rebuildDataSourceInBatches = () => assert.fail('no filter batches for stable measurements');
+  explorer.applyRebuiltPartition = () => assert.fail('no partition for stable measurements');
+  explorer.nodes[7].delayMs++;
+  explorer.nodes[60].delayMs++;
+  explorer.nodes[4999].delayMs++;
+  explorer.rebuildDataSource(false);
+  assert.deepEqual(changes, [7]);
+  assert.equal(nodes.filter((node, index) => node === source.getData(index).node).length, 39);
+  assert.equal(displays.filter((display, index) => display === source.getData(index).display).length, 39);
+  assert.equal(explorer.primaryRowsAll[4999].delayMs, explorer.nodes[4999].delayMs);
+  explorer.expandVisibleRows();
+  assert.equal(source.getData(60).node.delayMs, explorer.nodes[60].delayMs);
+  explorer.nodes[60].delayMs++;
+  assert.notEqual(source.getData(60).node.delayMs, explorer.nodes[60].delayMs, 'caller mutation is detached');
+});
+
+test('stable updates match a fresh view across filtered, tied, untested and timeout rows', () => {
+  const explorer = explorerFixture();
+  const base = explorer.nodes[0];
+  const original = Array.from({ length: 90 }, (_, index) => ({ ...base, name: 'N' + index,
+    delayMs: index % 7 === 0 ? -1 : index % 11 === 0 ? 0 : 10 + index, regionCode: index % 2 ? 'JP' : 'US' }));
+  for (const country of ['all', 'JP']) {
+    for (const available of [true, false]) {
+      explorer.nodes = original.map(node => ({ ...node }));
+      explorer.countryKey = country;
+      explorer.availableOnly = available;
+      explorer.rebuildDataSource(true);
+      for (const [index, delayMs] of [[38, 49], [4, 12], [2, 12], [7, 8], [33, 57], [31, 0], [0, 1], [6, -1]]) {
+        explorer.nodes[index].delayMs = delayMs;
+        explorer.nodes[index].alive = delayMs > 0;
+        explorer.rebuildDataSource(false);
+        const rebuilt = explorerFixture();
+        Object.assign(rebuilt, { countryKey: country, availableOnly: available, nodes: explorer.nodes });
+        rebuilt.rebuildDataSource(true);
+        for (const key of ['primaryRowsAll', 'visibleRows', 'timedOutRows', 'bucketRows']) {
+          assert.deepEqual(explorer[key], rebuilt[key], country + '/' + available + '/' + key);
+        }
+        assert.deepEqual(explorer.primarySource.slice(0, 40), rebuilt.primarySource.slice(0, 40));
+      }
+    }
+  }
+});
+
+test('scrolling reverts a transient structural patch even if the feed returns to its last snapshot', async () => {
+  const explorer = explorerFixture();
+  const stable = explorer.visibleRows[2];
+  explorer.listScrolling = true;
+  explorer.nodes[0].delayMs = 70;
+  explorer.rebuildDataSource(false);
+  assert.equal(explorer.visibleRows[0].delayMs, 70);
+  assert.equal(explorer.visibleRows[2], stable);
+  explorer.nodes[0].delayMs = 10;
+  explorer.onNodeListScrollStop();
+  await Promise.resolve();
+  assert.equal(explorer.primarySource.getData(0).node.delayMs, 10);
+  assert.equal(explorer.visibleRows[0].delayMs, 10);
+});
+
+test('scroll-time measurements never borrow a duplicate endpoint from the other window', () => {
+  const explorer = explorerFixture();
+  const first = explorer.nodes[0];
+  explorer.nodes = [first, { ...first, delayMs: 0, alive: false }];
+  explorer.rebuildDataSource(true);
+  explorer.listScrolling = true;
+  explorer.nodes = [{ ...first, delayMs: 100 }];
+  explorer.rebuildDataSource(false);
+  assert.equal(explorer.primarySource.getData(0).node.delayMs, 10);
+  assert.equal(explorer.timeoutSource.getData(0).node.delayMs, 0);
+});
+
 test('presentation-only changes invalidate exactly one observed row and keep keys', () => {
   const source = new view.NodeExplorerDataSource();
   const base = Loader.parseYaml(yaml).proxies[0];

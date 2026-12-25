@@ -363,11 +363,15 @@ export function sliceVisibleWindow(all: Array<ProxyNode>, count: number): Array<
 
 /** Compare only row fields consumed by the visible row builders. */
 function visibleNodeEqual(a: ProxyNode, b: ProxyNode): boolean {
-  return a.name === b.name && a.delayMs === b.delayMs && a.alive === b.alive
-    && a.regionCode === b.regionCode && a.regionLabel === b.regionLabel
-    && a.regionTier === b.regionTier && a.isNativeTag === b.isNativeTag
-    && a.type === b.type && a.server === b.server && a.port === b.port
-    && a.airport === b.airport && a.multiplier === b.multiplier && a.ispTag === b.ispTag;
+  return a.delayMs === b.delayMs && a.alive === b.alive && nodeMetadataEqual(a, b);
+}
+
+function nodeMetadataEqual(left: ProxyNode, right: ProxyNode): boolean {
+  return left.name === right.name
+    && left.regionCode === right.regionCode && left.regionLabel === right.regionLabel
+    && left.regionTier === right.regionTier && left.isNativeTag === right.isNativeTag
+    && left.type === right.type && left.server === right.server && left.port === right.port
+    && left.airport === right.airport && left.multiplier === right.multiplier && left.ispTag === right.ispTag;
 }
 
 function visibleWindowEqual(a: Array<ProxyNode>, b: Array<ProxyNode>): boolean {
@@ -601,9 +605,14 @@ export class NodeExplorerDataSource implements IDataSource {
     for (let index: number = 0; index < this.data.length; index++) {
       const row: NodeExplorerRowState = this.data[index];
       const snapshot: string = snapshotFor(row.node);
-      if (this.updateRow(row, row.node, snapshot)) {
-        for (const listener of this.listeners) { listener.onDataChange(index); }
-      }
+      if (snapshot !== row.snapshot) { this.refreshRow(index, row.node, snapshot); }
+    }
+  }
+
+  refreshRow(index: number, node: ProxyNode, snapshot: string): void {
+    const row: NodeExplorerRowState = this.data[index];
+    if (this.updateRow(row, node, snapshot)) {
+      for (const listener of this.listeners) { listener.onDataChange(index); }
     }
   }
 
@@ -1187,6 +1196,49 @@ export struct NodeExplorerView {
     runBatch();
   }
 
+  private patchStableMeasurements(): boolean {
+    const previous: Array<ProxyNode> | null = this.lastNodesSource;
+    if (previous === null || previous.length !== this.nodes.length || previous.length > NODE_LIST_MAX_COUNT) {
+      return false;
+    }
+    const replacements: Map<ProxyNode, ProxyNode> = new Map<ProxyNode, ProxyNode>();
+    const changed: Array<number> = [];
+    for (let index = 0; index < previous.length; index++) {
+      const prior: ProxyNode = previous[index];
+      const next: ProxyNode = this.nodes[index];
+      if (visibleNodeEqual(prior, next)) { continue; }
+      if (!nodeMetadataEqual(prior, next) || !(prior.delayMs > 0 && next.delayMs > 0) ||
+        !Number.isFinite(next.delayMs)) { return false; }
+      replacements.set(prior, snapshotNode(next));
+      changed.push(index);
+    }
+    const primary: Array<ProxyNode> = this.primaryRowsAll;
+    const affected: Array<number> = [];
+    let priorRow: ProxyNode | undefined = undefined;
+    for (let index = 0; index < primary.length; index++) {
+      const replacement: ProxyNode | undefined = replacements.get(primary[index]);
+      const current: ProxyNode = replacement ?? primary[index];
+      if (replacement !== undefined) { affected.push(index); }
+      if (priorRow !== undefined && current.delayMs > 0 &&
+        (priorRow.delayMs > current.delayMs || (priorRow.delayMs === current.delayMs &&
+        compareNodeNames(priorRow.name, current.name) >= 0))) { return false; }
+      priorRow = current;
+    }
+    for (const index of changed) {
+      previous[index] = replacements.get(previous[index]) ?? previous[index];
+    }
+    this.refreshPingingNames();
+    for (const index of affected) {
+      const next: ProxyNode = replacements.get(primary[index]) ?? primary[index];
+      primary[index] = next;
+      if (index < this.visibleRows.length) {
+        this.visibleRows[index] = next;
+        this.primarySource.refreshRow(index, next, this.rowSnapshot(next));
+      }
+    }
+    return true;
+  }
+
   /**
    * Single rebuild path: filters + sorts OFF the scroll frame, swaps the
    * data source snapshot, refreshes the purity chip lookup and either resets
@@ -1198,17 +1250,19 @@ export struct NodeExplorerView {
       && visibleWindowEqual(this.lastNodesSource, this.nodes);
     const samePurity: boolean = this.lastPuritySource !== null
       && purityEntriesEqual(this.lastPuritySource, this.purityEntries);
-    const sameInputs: boolean = this.hasRebuildSnapshot
-      && sameNodes
+    const sameProjection: boolean = this.hasRebuildSnapshot
       && samePurity
       && this.lastCountryKey === this.countryKey
       && this.lastSearch === this.debouncedSearch
       && this.lastAvailableOnly === this.availableOnly;
-    if (!resetWindow && sameInputs) {
+    const sameInputs: boolean = sameProjection && sameNodes;
+    if (!sameNodes) { this.summaryNodes = null; }
+    if (!resetWindow && sameProjection && (sameNodes || this.patchStableMeasurements())) {
       return;
     }
     if (this.listScrolling && !resetWindow && !sameInputs) {
       this.patchVisibleNodeDataInPlace();
+      this.hasRebuildSnapshot = false;
       this.pendingStructuralRebuild = true;
       return;
     }
@@ -1292,40 +1346,31 @@ export struct NodeExplorerView {
 
   private patchVisibleNodeDataInPlace(): void {
     this.refreshPingingNames();
-    const latestByIdentity: Map<string, Array<ProxyNode>> = new Map<string, Array<ProxyNode>>();
+    const latestByIdentity: Map<string, ProxyNode | null> = new Map<string, ProxyNode | null>();
     for (const node of this.nodes) {
       const identity: string = nodeExplorerIdentity(node);
-      let matchingNodes: Array<ProxyNode> | undefined = latestByIdentity.get(identity);
-      if (matchingNodes === undefined) {
-        matchingNodes = [];
-        latestByIdentity.set(identity, matchingNodes);
+      latestByIdentity.set(identity, latestByIdentity.has(identity) ? null : node);
+    }
+    const seen: Set<string> = new Set<string>();
+    for (const source of [this.primarySource, this.timeoutSource]) {
+      for (let index = 0; index < source.totalCount(); index++) {
+        const identity: string = source.getData(index).identity;
+        if (seen.has(identity)) { latestByIdentity.delete(identity); }
+        seen.add(identity);
       }
-      matchingNodes.push(node);
     }
-    const nextRows: Array<ProxyNode> = this.patchRowsByIdentity(this.visibleRows, latestByIdentity);
-    const nextTimedOutRows: Array<ProxyNode> = this.patchRowsByIdentity(this.visibleTimedOutRows, latestByIdentity);
-    if (!visibleWindowEqual(this.visibleRows, nextRows)) {
-      this.visibleRows = nextRows;
-    }
-    if (!visibleWindowEqual(this.visibleTimedOutRows, nextTimedOutRows)) {
-      this.visibleTimedOutRows = nextTimedOutRows;
-    }
-    this.primarySource.replaceAll(nextRows, this.rowSnapshots(nextRows));
-    this.timeoutSource.replaceAll(nextTimedOutRows, this.rowSnapshots(nextTimedOutRows));
+    this.patchRowsByIdentity(this.visibleRows, this.primarySource, latestByIdentity);
+    this.patchRowsByIdentity(this.visibleTimedOutRows, this.timeoutSource, latestByIdentity);
   }
 
-  private patchRowsByIdentity(rows: Array<ProxyNode>, latestByIdentity: Map<string, Array<ProxyNode>>): Array<ProxyNode> {
-    const patched: Array<ProxyNode> = [];
-    const occurrences: Map<string, number> = new Map<string, number>();
-    for (const row of rows) {
-      const identity: string = nodeExplorerIdentity(row);
-      const ordinal: number = occurrences.get(identity) ?? 0;
-      occurrences.set(identity, ordinal + 1);
-      const matchingNodes: Array<ProxyNode> | undefined = latestByIdentity.get(identity);
-      const latest: ProxyNode | undefined = matchingNodes !== undefined ? matchingNodes[ordinal] : undefined;
-      patched.push(latest === undefined || visibleNodeEqual(row, latest) ? row : snapshotNode(latest));
+  private patchRowsByIdentity(rows: Array<ProxyNode>, source: NodeExplorerDataSource,
+    latestByIdentity: Map<string, ProxyNode | null>): void {
+    for (let index = 0; index < rows.length; index++) {
+      const latest: ProxyNode | null | undefined = latestByIdentity.get(source.getData(index).identity);
+      if (latest === undefined || latest === null || visibleNodeEqual(rows[index], latest)) { continue; }
+      rows[index] = snapshotNode(latest);
+      source.refreshRow(index, latest, this.rowSnapshot(latest));
     }
-    return patched;
   }
 
   /** Retain window state and notify LazyForEach even for equal-count replacements. */
