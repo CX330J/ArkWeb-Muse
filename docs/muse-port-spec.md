@@ -45,9 +45,11 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 
 ## 范围和复现
 
+分支交付范围按 `git diff --name-only fb5f496...HEAD` 统计：**20 个路径**，即 3 份 `docs/muse-port-*.md`、2 份 ArkTS（`ProxyManager.ets`、`ProxyProbeScheduler.ets`）、1 个 Python 工具和 14 个 Node 测试。以下历史矩阵和产品最近 30 条是两个固定视图，都不是分支改动文件清单。
+
 历史视图依据 `docs/task-progress-2026-12-21.md` 的 O1–O4，以最后一组有记录的推广基准 `839b9e5071e91b84b95563f7523abaf88fa12558` 为左开边界。它不是四仓的 Git 共同祖先。右边界是 Muse 产品快照 `fb5f496` 加原五个测试提交，固定为 `88d7da505b91eafc2b9d9411274ffa6810fae7f9`；不递归比较本规格自身。历史记录只用来划范围，不据此推定任何功能已移植。
 
-|目标|只读 origin/main（已核对远端 SHA）|额外工作区风险，未纳入 blob 比较|
+|目标|只读 origin/main（原取证时核对的 SHA）|原取证时的工作区风险，未纳入 blob 比较|
 |---|---|---|
 |ChatGPT|`a1f2a2f13a3d423e0045095f8b959312b6a35e0e`|`AGENTS.md` 有改动|
 |Gemini|`765e81558fd25f6aa3f32d528d849a976649cf1f`|`AGENTS.md`、`entry/build-profile.json5` 有改动|
@@ -58,6 +60,7 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 ```powershell
 python -B tools/muse_port_matrix.py
 python -B tools/muse_port_matrix.py --recent
+python -B tools/muse_port_matrix.py --self-test
 python -B tools/muse_port_matrix.py --recent --index
 python -B tools/muse_port_matrix.py --recent --commit e95bdb1 --ranges
 python -B tools/muse_port_matrix.py --commit 04372cf
@@ -65,7 +68,13 @@ python -B tools/muse_port_matrix.py --commit e95bdb1 --ranges
 python -B tools/muse_port_matrix.py --json | ConvertFrom-Json -Depth 12 | Where-Object priority -eq P0
 ```
 
-默认命令检查 279 条历史记录；`--recent` 只输出 `git rev-list -30 fb5f496`（非 first-parent），以原始产品树为最终版，不混入 T0 或接续改动。两种检查均以独立父树重算最近 30 条差异，并比对[逐提交索引](muse-port-index.md)、三文档快照行与派发单覆盖。所有输出模式先校验四仓本地 `refs/remotes/origin/main`；脚本不联网，派发前另用 `git ls-remote origin refs/heads/main` 复核各远端。引用变动即停；本地 HEAD 不同仅提示，不能据此允许在旧工作区实施。`--commit` 输出一条记录的所有源文件、操作、父 blob、提交后 blob、Muse 最终 blob 和三个目标路径及 blob。新增或删除用 Git 零值，当前缺失为 `null`。`--ranges` 还为同路径可比较的源代码列出 `[操作, 目标起, 目标止, Muse起, Muse止]`，从零起算、右端不含，按行忽略换行符；比较的是目标快照与 Muse **最终版**，不是单次提交补丁。`--json` 输出所选范围的明细。`--recent --commit` 只接受这 30 条中的唯一前缀。单次原始差异另在 Muse 用 `git show --stat <SHA>`、`git diff <SHA>^ <SHA> -- <已审核源码路径>`，合并用 `git show --cc <SHA> -- <路径>`。不要对配置、二进制或凭据执行内容转储。
+**检查模式。** 默认汇总 279 条；`--recent` 只汇总 `git rev-list -30 fb5f496`（非 first-parent），以产品树为最终版，不混入 T0 或接续改动。两种模式都对全部 279 条做独立复算：把 `git log --raw -c --no-renames` 的记录与 `git rev-list --topo-order --reverse --parents` 的提交及有序父列表核对，再用 `git ls-tree -r -z` 读取包括左边界在内的 280 个版本。对每条记录从父、子树路径并集重建操作和有序父/子 blob ID，拒绝漏项、多项、重复或错配。还会比对[逐提交索引](muse-port-index.md)、三文档快照行与派发单覆盖。复算的是树中记录的对象 ID，不重新散列文件内容，不验证文件模式或行为等价。
+
+**负测。** `--self-test` 单独执行完整检查，再用子进程核对 10 组非法参数的退出码、错误原因和空标准输出，以及 7/40 位有效前缀的一致性。在内存中逐项引入 14 组文档或目标树错配，另对最近 30 条以外的合并提交引入 6 组父序、路径或 blob 错配。每项必须被对应检查拒绝，原件须仍能通过。用例是本轮等价重建，详见[审查记录](muse-port-review.md)。
+
+**导出模式。** `--commit`、`--json`、`--index` 仅导出所选视图，不能代替检查模式。`--commit` 输出一条记录的所有源文件、操作、父 blob、提交后 blob、Muse 最终 blob 和三个目标路径及 blob。新增或删除用 Git 零值，当前缺失为 `null`。`--ranges` 还为同路径可比较的源代码列出 `[操作, 目标起, 目标止, Muse起, Muse止]`，从零起算、右端不含，按行忽略换行符；比较的是目标快照与 Muse **最终版**，不是单次提交补丁。`--json` 输出所选范围的明细。`--recent --commit` 只接受这 30 条中的唯一前缀。
+
+所有模式先校验四仓本地 `refs/remotes/origin/main`；脚本不联网，派发前另用 `git ls-remote origin refs/heads/main` 复核各远端。引用变动即停；检查模式下目标本地 HEAD 不同仅提示，不能据此允许在旧工作区实施。单次原始差异另在 Muse 用 `git show --stat <SHA>`、`git diff <SHA>^ <SHA> -- <已审核源码路径>`，合并用 `git show --cc <SHA> -- <路径>`。不要对配置、二进制或凭据执行内容转储。
 
 ## 清单读法
 

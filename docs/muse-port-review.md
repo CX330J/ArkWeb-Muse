@@ -2,7 +2,9 @@
 
 Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
 
-**从 `e31eeff` 接续，Muse 42/42 组通过，两次独立内存反测均检出回退。** `980cc43..e31eeff` 共 5 个提交、15 个路径。本地 `2c52c23` 修复链式备用探测准入和终读截止；`1f0c9a9` 修复未发包却被排除出下一轮的问题。两项都不在产品快照中。仅在 `codex/muse-06-port-matrix` 本地提交；未改其他工作树，未构建、安装、运行模拟器或推送。三仓待主模型审核。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
+**一审修订：279 条父树复算通过，慢链 18/18，Muse 回归 42/42，等待 Codex-C 二审和复测。** 本轮从 `03be27d` 接续，原工作树 `D:\castor-logs\codex-castor\worktrees\muse-06-port-matrix`、分支 `codex/muse-06-port-matrix`，只做本地提交。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
+
+相对产品基线 `fb5f496`，`git diff --name-only fb5f496...HEAD` 共 **20 个路径**：3 份文档、2 份 ArkTS、1 个 Python 工具、14 个 Node 测试。`980cc43..e31eeff` 的 5 个提交、15 个路径只对应旧的中间区间。本轮相对 `03be27d` 仅改规格、报告、矩阵工具和 `ProxyManager.ets` 注释；索引及 14 个 Node 测试保持原样。产品快照不含 `2c52c23` 的备用探测准入及终读截止修复，也不含 `1f0c9a9` 的未发包候选重入修复。
 
 ## 官方文档依据
 
@@ -12,14 +14,31 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 |---|---|
 |`harmonyos-guides/application-network-reconnection`、`harmonyos-guides/network-information-query-connection-management`、`harmonyos-references/js-apis-net-connection`|切换可能同时涉及丢失和能力变化。先订阅回调再注册；区分默认网号、能力变化和已验证状态，不能把一次回调直接当成出口成功。|
 |`harmonyos-guides/uiability-lifecycle`、`harmonyos-guides/arkts-appstorage`、`harmonyos-references/ts-state-management`|前后台有独立回调；`setOrCreate` 接受与属性匹配的值，包括数字。页面回调重叠和时长清零需按本应用自己的状态机测试。|
-|`harmonyos-references/js-apis-http`、`harmonyos-guides/http-request`|HTTP 请求有缓存和超时选项，`destroy()` 终止请求并释放资源。验证每条失败、取消和成功分支的释放及是否影响无关请求。|
+|`harmonyos-references/js-apis-http` 的 `HttpRequestOptions`、`harmonyos-guides/http-request` 的“设置读取超时时间”|`readTimeout` 是从请求开始到结束的 HTTP 请求总时限，含 DNS 解析、建连和传输；`connectTimeout` 另限建连，不能与总时限相加。`destroy()` 终止请求并释放资源，需验证各分支释放时不影响无关请求。|
 |`harmonyos-references/arkts-apis-webview-proxycontroller`、`harmonyos-references/arkts-apis-webview-proxyconfig`|`applyProxyOverride` 有完成回调；`clearImplicitRules()` 会清除本地地址隐式绕过。入口安装与应用层批准具体出口应分开验证。|
 
 接续复核：`harmonyos-guides/net-connection-manager` 以默认网号有效、含 `NET_CAPABILITY_VALIDATED` 且不含 `NET_CAPABILITY_CHECKING_CONNECTIVITY` 判断可上网。`NetworkWatcher.ets:469` 和 `test-wave7-a1-network-watcher.cjs:127` 覆盖两个标志同时存在时不通过。ArkWeb 加载前要等 `ProxyController` 变更回调，回调本身不证明具体出口可用。
 
 `js-apis-http` 与本机官方 SDK `@ohos.net.http.d.ts:439` 一致：`reuseConnections?` 从 26.0.0 起提供，默认复用。`:2523` 的 `connectionExtraInfo?` 从 API 24 起可选，`:2598/2606/2614` 分别为复用、代理和缓存标志。`1f0c9a9` 的 `ProxyManager.ets:8446` 显式禁缓存和复用；`:8467` 在详情存在时拒绝复用、非代理或命中缓存的回复，详情整体缺失时仍可能按状态码通过。不要把缺失信息或 HTTP 替身成功当作真实出口证据。请求对象的 `destroy()` 与底层连接是否复用是两项不同检查。
 
-## 现状缺陷 → 改动方案 → 轻量测试对比
+Git 官方手册 `git-rev-list --parents`、`git-ls-tree -r -z` 和 `git-diff-tree -c` 分别用于核对父序、递归读取对象和判定合并差异。合并只列相对每个父版本都发生变化的路径，不能据此判断是否有冲突。
+
+## 一审修订方案与验证对比
+
+|审查点|`03be27d` 的证据边界|修订与本轮实测|
+|---|---|---|
+|P1 全历史|279 条来自 Git 原始差异及提交集合、数量等自洽检查；只有最近 30 条独立重算父树。|`2994509` 在默认和 `--recent` 检查中均独立核对有序父列表，再从 280 个版本的 Git 树复算 **279/279** 条。902 条文件记录、333 个路径与旧清单一致；另用 `git diff-tree --stdin -r -c --raw --no-renames --no-abbrev --always -z` 交叉核对，新增 115、删除 32、修改 745、双父修改 10。`--recent` 的输出范围仍为 30 条、89 条文件记录、57 个路径。|
+|P2 HTTP 时限|把整个 HTTP 请求误写为仅读取套接字。|`cba78ef` 订正 `ProxyManager.ets` 中 `PROBE_READ_TIMEOUT_PAD_MS`、`performProbeDelay`、`probeWebRouteAttempt`、`control` 四处共 6 行注释。与 `03be27d` 比较，两份 ArkTS 去注释的 TypeScript 转译输出一致，未动请求参数、时钟或截止判断。|
+|P2 可复现性|原报告只有 10 组参数、14 组错配的结果，没有留存原脚本。|`68139cf` 增加 `python -B tools/muse_port_matrix.py --self-test`，等价重建并通过 10/10、14/14，另对旧合并 `498d101` 通过 6/6。不是找回或逐字重放原脚本。|
+|回归与反测|一审报告慢链 18 项、回归 42 组、4 项源码回退。|本轮独立跑慢链 18/18，再跑包含慢链的 42/42 组，逐组检查退出码、行数和末条。四个内存变体各只替换一次，均退出 1 且分别命中 `test-muse-slow-chain-probes.cjs:250`、`:254`、`:274`、`:275` 的预期断言；没有改写源文件。|
+
+### 可复现负测
+
+- **10 组命令行**：空串、6 位、41 位、大写、非十六进制、前导空格、尾随换行、孤立 `--ranges`、选左开边界、在 `--recent` 选本地 T0。每例须退出 2、标准输出为空、错误原因匹配；另验同一提交的 7 位与 40 位正例。
+- **14 组内存错配**：索引 1、规格和报告快照 2、漏派与重复派发 2、两表 T0 配对 2、`$focus` 顺序 1、重复定义与删减公共清单 2、公共和专属用例重复 1、三仓各缺一个专属入口 3。只改字符串或树副本，逐例要求命中对应拒绝原因，再用原件检查。
+- **6 组旧合并错配**：倒置父提交顺序、漏文件、重复文件、错误操作类型、倒置父 blob 序、用父 blob 替换子 blob。与 14 组分开计数。`--index`、`--json` 和 `--commit` 是导出，不会触发完整复算。
+
+## 前期修复与轻量测试对比
 
 **42/42 组 Muse Node 脚本跑到最后一条预期输出。** 其中原五组在 `fb5f496` 为 5/5 失败，在 `980cc43` 和接续补丁后均为 5/5 通过；原报告的 18 组两次均通过。以 `git show` 取原测试，在 Node 内存编译，并把原 `test-network-handoff.cjs` 也交给引用该夹具的脚本。生产源在比较起点与 `fb5f496` 一致。另扩测最近提交涉及的 12 组，初跑 5 过、7 败，复用原夹具仍能复现 7 败；再测 7 组相邻路径，初跑 5 过、2 败。未把这 9 处都归为断言漂移。
 
@@ -42,7 +61,7 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 
 表中行号对应 `e31eeff`。退出两个变体后直接运行原脚本，退出 0、15 条 PASS。`1f0c9a9` 再次反测，分别在 `:250` 和 `:254` 命中相同断言并退出 1；未注入版本扩至 18 条 PASS，末条为 `a remembered-route proof beyond the ceiling remains fail-closed`。假钟断言的是边界和调用次序，1075 ms 是传给控制器替身的预算，不是测得的网络时延。
 
-### 本次新增：预算不足不等于探测失败
+### 预算不足不等于探测失败
 
 |依据与缺陷|改动方案|轻量测试对比|
 |---|---|---|
@@ -90,18 +109,25 @@ $extra = 'pool-recovery','ime-viewport-recovery','muse-cellular-cache-fastpath',
 $last = 'Wave C1: 7 regression tests passed','Network handoff: 40 behavior tests passed.',
   'PASS 27 ability teardown and initialization race checks',
   'PASS returning to the foreground expedites a pending background comparison once','RESULT passed=10 failed=0'
-foreach ($case in ($focus + $related + $extra)) {
+$suites = $focus + $related + $extra
+if ($suites.Count -ne 42 -or @($suites | Sort-Object -Unique).Count -ne 42) { throw 'suite list drift' }
+foreach ($case in $suites) {
   $lines = @(node "tools/test-$case.cjs")
-  if ($LASTEXITCODE -ne 0 -or !$lines.Count) { throw $case }
+  if ($LASTEXITCODE -ne 0 -or !$lines.Count -or @($lines -match '^FAIL|failed=[1-9]').Count) { throw $case }
   if ($case -in $focus -and $lines[-1] -ne $last[$focus.IndexOf($case)]) { throw "unfinished: $case" }
-  if ($case -eq 'muse-slow-chain-probes' -and ($lines.Count -ne 18 -or
+  if ($case -eq 'muse-slow-chain-probes' -and ($lines.Count -ne 18 -or @($lines -notmatch '^PASS ').Count -or
       $lines[-1] -ne 'PASS a remembered-route proof beyond the ceiling remains fail-closed')) { throw $case }
-  "$case : $($lines[-1])"
+  "$case ($($lines.Count) lines): $($lines[-1])"
 }
-python -B tools/muse_port_matrix.py && python -B tools/muse_port_matrix.py --recent
+python -B tools/muse_port_matrix.py
+if ($LASTEXITCODE) { throw 'history audit' }
+python -B tools/muse_port_matrix.py --recent
+if ($LASTEXITCODE) { throw 'recent audit' }
+python -B tools/muse_port_matrix.py --self-test
+if ($LASTEXITCODE) { throw 'negative checks' }
 ```
 
-`a99002b` 的矩阵核对 279 条提交、902 个文件变动记录、333 个路径。另抽查五个测试提交、`04372cf`、`e95bdb1`、`3c80344` 的父/子 blob；检查三仓 `e95bdb1` 对应区间及非法参数拒绝，核对目标脚本各 10 个路径存在。没有运行三仓脚本。矩阵是文件证据及审查优先级，不代表对全部提交作过功能等价证明。
+`a99002b` 的原始清单为 279 条提交、902 个文件变动记录、333 个路径，当时只抽查五个测试提交、`04372cf`、`e95bdb1`、`3c80344` 的父/子 blob。`2994509` 后的完整检查重算全部路径和父子对象 ID，不重新散列文件内容或验证文件模式。三仓各 10 个目标入口只核对存在性，没有运行目标脚本。矩阵不证明功能等价。
 
 ## 自审与接续
 
@@ -116,10 +142,10 @@ python -B tools/muse_port_matrix.py && python -B tools/muse_port_matrix.py --rec
 |⑤ 静默失败|`tools/test-network-handoff.cjs:95` 原有未完成异步用例可静默退出。会长：本轮已加退出检查及遗漏回调负测；其他套件仍须核对终止标记。|
 |⑥ 不表意局部名|`tools/test-handoff-proof-race.cjs:33` 的既有夹具在多处用短名。不长：后续独立整理时按角色命名，本轮不扩展重命名范围。|
 
-### 本次交接
+### 剩余风险与二审交接
 
-原工作树 `D:\castor-logs\codex-castor\worktrees\muse-06-port-matrix`，分支 `codex/muse-06-port-matrix`，本次起点 `e31eeff`。主模型用 `git status -sb`、`git log --oneline fb5f496..HEAD` 和 `git show 2c52c23` 复核，随后运行上面的轻量检查。只做本地提交，不推送。按四仓已固定的本地远端跟踪引用复验，不能据此断言远端此刻未变。
+Codex-C 在原工作树用 `git status -sb`、`git log --oneline 03be27d..HEAD`、`git diff --stat fb5f496...HEAD` 复核修订和整分支范围，再运行上面的轻量检查。未推送。此次复验仅用四仓固定的本地远端跟踪引用，不能断言实时远端未变。Omni 本地 HEAD 与其跟踪引用不同，矩阵仍读取固定树；不在旧工作区移植。
 
-本次报告定稿前检查点：77 个不同 `response_id`、89 次工具返回、1 个 `turn_id`，最大单次输入 130707 tokens。记录仅见 `gpt-6.3-astra`，未见回退事件；无法独立验证路由层禁回退配置。
+`03be27d` 定稿前检查点：77 个不同 `response_id`、89 次工具返回、1 个 `turn_id`，最大单次输入 130707 tokens。本轮修订中途独立检查点为 52 个不同 `response_id`、53 次工具返回、1 个 `turn_id`，最大单次输入 98965 tokens。记录仅见 `gpt-6.3-astra`，未见回退事件；无法独立验证路由层禁回退配置。
 
 **未验证范围：** 两份 ArkTS 文件本次 TypeScript 转译语法诊断数为 0，不等于通过 ArkTS 编译。没有执行 Hvigor、HAP 打包、原生编译、安装、真机或模拟器测试；未测真实代理出口、切网耗时、页面表现、功耗及设备内存。ChatGPT、Gemini、Omni 只读核对 Git 对象和入口，没有执行目标脚本、移植、合并或推送。
