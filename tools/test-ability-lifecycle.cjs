@@ -48,7 +48,7 @@ const names = ['runInit', 'initRuntimeBranch', 'beginStartupCoreLoad', 'startPro
   'loadStartupSubscriptionCacheInBackground', 'loadStartupSubscriptionCache',
   'cancelBackgroundTail', 'checkBackgroundTailCompletion',
   'finishLocalReply', 'waitForLocalReply', 'dispose', 'syncBackgroundKeeper', 'syncDownloadKeeper', 'releaseKeeperIfIdle', 'onPageShow', 'onPageHide',
-  'scheduleCloudPushWarmup', 'cancelCloudPushWarmup',
+  'scheduleCloudPushWarmup', 'cancelCloudPushWarmup', 'onAbilityForeground', 'onAbilityBackground',
   'beginNotificationTap', 'isCurrentNotificationTap', 'queueNotificationRoute', 'queueCloudDelivery', 'releaseNotificationRoute',
   'scheduleNotificationRouteRetry', 'clearNotificationRouteRetry'];
 const methods = names.map(name => {
@@ -56,10 +56,18 @@ const methods = names.map(name => {
   assert.ok(found, name + ' exists');
   return found.getText(ast);
 });
+const durationKey = 'muse_background_duration_ms';
+let storedDuration, durationResets = 0;
 const sandbox = { module: { exports: {} }, PERSONAL_PUSH_MODE: false, Promise, Date, Map, TAG: 'fixture',
   CoreServices: { logger: log }, BackgroundKeeper, ProxyRuntimeState, AppStorage: {
-    get() {},
+    get(key) { return key === durationKey ? storedDuration : undefined; },
     setOrCreate(key, value) {
+      if (key === durationKey) {
+        assert.equal(value, 0, 'foreground consumes the numeric Ability duration');
+        storedDuration = value;
+        durationResets++;
+        return;
+      }
       assert.ok(['PILL_FADE_KEY', 'highRefreshRequests'].includes(key));
       assert.equal(typeof value, 'string');
     }
@@ -86,6 +94,7 @@ function coordinator() {
   Object.assign(value, { activeProfile: { id: 'p1' }, disposed: false, context: { filesDir: '/fixture', bundleCodeDir: '/fixture',
     abilityInfo: { name: 'EntryAbility', bundleName: 'fixture.app' } },
     pageVisible: true, initialized: false, lastExitMode: 'unknown',
+    pageHiddenAtMs: 0, backgroundHiddenAtMs: 0, foregroundLifecycleStarted: false,
     proxySnapshot: { state: ProxyRuntimeState.RUNNING },
     cloudPushWarmupTimerId: -1, cloudPushWarmupDone: false,
     backgroundTailComplete: null, backgroundTailTimer: -1,
@@ -305,9 +314,20 @@ async function test(name, run) { await run(); checks++; console.log('PASS ' + na
       'refreshProxyData', 'refreshGateView', 'syncTrafficRefresh', 'markVisibleConversationRead',
       'publish', 'healKernelOnForeground', 'maybeAutoUpdateSubscriptions']) value[name] = () => {};
     const acquiredBefore = starts;
-    value.onPageHide(); value.onPageHide(); await BackgroundKeeper.pending;
+    const resetsBefore = durationResets;
+    value.onAbilityBackground(); value.onPageHide(); await BackgroundKeeper.pending;
     assert.equal(BackgroundKeeper.isActive(), false);
-    value.onPageShow(); value.onPageShow(); await ticks(); assert.deepEqual(visibility, [false, true]);
+    storedDuration = 12000;
+    value.onAbilityForeground(storedDuration); value.onPageShow(); await ticks();
+    assert.deepEqual(visibility, [false, true]);
+    assert.equal(durationResets, resetsBefore + 1, 'duplicate page show cannot consume twice');
+    assert.equal(storedDuration, 0);
+    assert.equal(value.pageHiddenAtMs, 0);
+    assert.equal(value.backgroundHiddenAtMs, 0);
+    value.onPageHide(); value.onPageHide(); await BackgroundKeeper.pending;
+    value.onPageShow(); value.onPageShow(); await ticks();
+    assert.deepEqual(visibility, [false, true, false, true]);
+    assert.equal(durationResets, resetsBefore + 2);
     assert.equal(starts, acquiredBefore); assert.equal(BackgroundKeeper.isActive(), false);
     await BackgroundKeeper.release(value.context);
   });
