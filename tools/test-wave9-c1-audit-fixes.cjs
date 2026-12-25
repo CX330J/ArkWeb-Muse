@@ -224,7 +224,13 @@ async function test(name, body) {
           manager.snapshot.verifiedExitReady = false;
           manager.busy = false;
           manager.settings = { getCached: () => snap };
-          manager.subs = {};
+          manager.subs = {
+            getActiveLoadedNodes: () => [{ name: 'active', airport: 'fixture' }],
+            getEnabledLoadedNodes: () => [{ name: 'enabled', airport: 'fixture' }]
+          };
+          const route = phase === 'chains' ? 'enabled' : 'active';
+          assert.deepEqual(manager.getLoadedNodes().map(node => node.name), [route]);
+          manager.measuredDelays.set(route, 42);
           manager.standbyConfigSettingsKey = () => 'fixture-settings';
           manager.ensureCoreLoadedAsync = async () => ({ ok: true });
           manager.buildActiveConfig = async () => ({ ok: true, configPath: 'fixture.yaml',
@@ -245,6 +251,8 @@ async function test(name, body) {
           await flush();
           assert.ok(reached, phase + ' must reach the intended await');
           manager.beginNetworkChange(true);
+          assert.equal(manager.crossNetworkHintDelays.get(route), 42);
+          assert.equal(manager.snapshot.verifiedExitReady, false);
           assert.equal(cancels, 1, 'network change cancels an in-flight native standby start');
           assert.equal(manager.standbyProbeStartPromise, null);
           if (replacement === 'active') {
@@ -271,7 +279,7 @@ async function test(name, body) {
     }
   });
 
-  await test('P1-4: wedged stop bounds each start to 4s, preserves the 10s stop deadline, and later recovers', async () => {
+  await test('P1-4: wedged stop bounds each start to 1600ms, preserves the 10s stop deadline, and later recovers', async () => {
     const clock = installClock();
     const stopped = deferred();
     let nativeStarts = 0, stopSettled = false;
@@ -286,7 +294,7 @@ async function test(name, body) {
       await flush();
       const began = clock.now();
       const first = await clock.complete(MihomoCore.start('first.yaml'));
-      assert.equal(clock.now() - began, 4000);
+      assert.equal(clock.now() - began, 1600);
       assert.equal(first.ok, false, 'a pending stop keeps the start fail-closed');
       assert.equal(nativeStarts, 0, 'must never overlap a pending native stop');
       assert.equal(stopSettled, false, 'start cap must not shorten stopAsync itself');
@@ -294,7 +302,7 @@ async function test(name, body) {
       assert.equal(clock.now() - began, 10000, 'stopAsync keeps its native-aligned 10s timeout');
       const retryAt = clock.now();
       assert.equal((await clock.complete(MihomoCore.start('second.yaml'))).ok, false);
-      assert.equal(clock.now() - retryAt, 4000, 'an already timed-out native stop is still bounded');
+      assert.equal(clock.now() - retryAt, 1600, 'an already timed-out native stop is still bounded');
       assert.equal(nativeStarts, 0);
       stopped.resolve({ ok: true });
       await flush();
