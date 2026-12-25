@@ -25,7 +25,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_TARGET = '4VF0225729025337';
 const FORBIDDEN_TARGETS = Object.freeze(['127.0.0.1:5555']);
 const OUTPUT_ROOT = 'C:\\Users\\jxy\\.gemini\\antigravity\\brain\\6277c6ca-2a1e-4be6-8bc3-664eb3d4f2e9\\scratch\\device-audit-output';
-const REPO_ROOT = 'F:\\xiangmu\\ArkWeb-Muse';
+const REPO_ROOT = path.resolve(__dirname, '../..');
 
 const APPS = Object.freeze({
   muse: Object.freeze({ id: 'muse', bundle: 'com.muse.arkweb', ability: 'EntryAbility', windowHint: 'arkweb0', label: 'Muse' }),
@@ -104,12 +104,27 @@ function resolveTarget(args) {
   return assertSafeTarget(option(args, 'target', DEFAULT_TARGET));
 }
 
+function assertExternalOutput(root) {
+  let existing = path.resolve(root);
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) throw new AuditError('INVALID_OUTPUT', 'Output volume is unavailable');
+    existing = parent;
+  }
+  let current = fs.realpathSync(existing);
+  for (;;) {
+    if (path.relative(REPO_ROOT, current) === '' || fs.existsSync(path.join(current, '.git'))) {
+      throw new AuditError('OUTPUT_INSIDE_REPO', 'Runtime outputs must stay outside Git worktrees');
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 function resolveOutputRoot(args) {
   const root = path.resolve(option(args, 'output', OUTPUT_ROOT));
-  const repo = path.resolve(REPO_ROOT);
-  if (root === repo || root.startsWith(repo + path.sep)) {
-    throw new AuditError('OUTPUT_INSIDE_REPO', 'Runtime outputs must stay outside the Git repository');
-  }
+  assertExternalOutput(root);
   fs.mkdirSync(root, { recursive: true });
   return root;
 }
@@ -988,23 +1003,20 @@ function textOf(attributes) {
 }
 
 async function safeDumpLayout(hdc, bundle) {
-  const remote = '/data/local/tmp/muse-audit-layout.json';
+  const remote = '/data/local/tmp/muse-audit-' + crypto.randomUUID() + '.json';
   const command = bundle && /^[A-Za-z0-9_.]+$/.test(bundle)
     ? 'uitest dumpLayout -b ' + bundle + ' -p ' + remote
     : 'uitest dumpLayout -p ' + remote;
-  const dump = await hdc.tryShell(command, { timeout: 45000 });
-  if (!dump.ok) {
-    return { root: null, errorCode: 'DUMP_LAYOUT_FAILED' };
-  }
-  const raw = await hdc.tryShell('cat ' + remote, { timeout: 30000 });
-  await hdc.tryShell('rm -f ' + remote);
-  if (!raw.ok || !raw.text.trim()) {
-    return { root: null, errorCode: 'DUMP_LAYOUT_EMPTY' };
-  }
   try {
+    const dump = await hdc.tryShell(command, { timeout: 45000 });
+    if (!dump.ok) return { root: null, errorCode: 'DUMP_LAYOUT_FAILED' };
+    const raw = await hdc.tryShell('cat ' + remote, { timeout: 30000 });
+    if (!raw.ok || !raw.text.trim()) return { root: null, errorCode: 'DUMP_LAYOUT_EMPTY' };
     return { root: JSON.parse(raw.text), errorCode: null };
   } catch (error) {
     return { root: null, errorCode: 'DUMP_LAYOUT_PARSE_FAILED' };
+  } finally {
+    await hdc.tryShell('rm -f ' + remote);
   }
 }
 
@@ -1282,12 +1294,11 @@ async function fling(hdc, fromX, fromY, toX, toY, velocity, stepLength) {
 }
 
 async function captureSnapshot(hdc, remoteName, localFile) {
+  if (!/^[a-zA-Z0-9_-]+\.jpeg$/.test(remoteName)) throw new AuditError('INVALID_SNAPSHOT_NAME');
   const remote = '/data/local/tmp/' + remoteName;
-  const shot = await hdc.tryShell('snapshot_display -f ' + remote, { timeout: 30000 });
-  if (!shot.ok) {
-    return { ok: false, errorCode: 'SNAPSHOT_DISPLAY_FAILED' };
-  }
   try {
+    const shot = await hdc.tryShell('snapshot_display -f ' + remote, { timeout: 30000 });
+    if (!shot.ok) return { ok: false, errorCode: 'SNAPSHOT_DISPLAY_FAILED' };
     await hdc.receive(remote, localFile, { timeout: 60000 });
     return { ok: true, file: localFile };
   } catch (error) {
@@ -1357,7 +1368,9 @@ function evaluateTransitionFrames(frames, analysis) {
     visualSettleMs: UNAVAILABLE,
     frameSamples: []
   };
-  if (!analysis || !analysis.available) {
+  if (!analysis?.available || !frames.length || analysis.frames?.length !== frames.length ||
+      analysis.frames.some(item => ![item?.nearWhiteRatio, item?.nearBlackRatio, item?.lumaStd].every(Number.isFinite))) {
+    output.available = false;
     output.reason = (analysis && analysis.reason) || 'image-analysis-unavailable';
     return output;
   }
@@ -1418,28 +1431,26 @@ function deleteFilesQuietly(files) {
 async function captureVisualTransition(hdc, options) {
   const settings = options || {};
   const targetTimes = settings.sampleTimesMs || [120, 340, 700, 1300];
+  assertExternalOutput(settings.tmpDir);
   const tmpDir = ensureDir(settings.tmpDir);
+  const prefix = 'muse-audit-' + crypto.randomUUID();
   const frameRecords = [];
   const files = [];
-  for (let index = 0; index < targetTimes.length; index += 1) {
-    const at = targetTimes[index];
-    const elapsed = Date.now() - settings.tapAtMs;
-    if (elapsed < at) {
-      await wait(at - elapsed);
-    }
-    const file = path.join(tmpDir, 'frame-' + String(index).padStart(3, '0') + '.jpeg');
-    const captured = await captureSnapshot(hdc, 'muse-audit-frame-' + index + '.jpeg', file);
-    if (captured.ok) {
+  try {
+    for (let index = 0; index < targetTimes.length; index += 1) {
+      const elapsed = Date.now() - settings.tapAtMs;
+      if (elapsed < targetTimes[index]) await wait(targetTimes[index] - elapsed);
+      const name = prefix + '-' + index + '.jpeg';
+      const file = path.join(tmpDir, name);
       files.push(file);
+      const captured = await captureSnapshot(hdc, name, file);
+      if (!captured.ok) return evaluateTransitionFrames(frameRecords, { available: false, reason: captured.errorCode });
       frameRecords.push({ file: file, atMs: Date.now() - settings.tapAtMs });
     }
+    return evaluateTransitionFrames(frameRecords, await analyzeImages(files));
+  } finally {
+    if (!settings.keepFrames) deleteFilesQuietly(files);
   }
-  const analysis = await analyzeImages(files);
-  const evaluated = evaluateTransitionFrames(frameRecords, analysis);
-  if (!settings.keepFrames) {
-    deleteFilesQuietly(files);
-  }
-  return evaluated;
 }
 
 module.exports = {
@@ -1459,6 +1470,7 @@ module.exports = {
   numericValues,
   assertSafeTarget,
   resolveTarget,
+  assertExternalOutput,
   resolveOutputRoot,
   ensureDir,
   writeJsonAtomic,

@@ -141,7 +141,12 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const clicks = calls.filter(call => call.args[3]?.startsWith('uitest uiInput click')).map(call => call.args[3]);
     assert.ok(clicks.includes('uitest uiInput click 1170 1465')); assert.ok(clicks.includes('uitest uiInput click 980 1465'));
     assert.ok(fs.existsSync(path.join(output, 'summary.csv'))); assert.ok(fs.existsSync(path.join(output, 'report.html')));
-    assert.ok(fs.existsSync(path.join(output, state.results[0].screenshot)));
+    assert.equal(state.results[0].screenshot, undefined);
+    assert.equal(calls.some(call => call.args[3]?.includes('screenCap')), false);
+    assert.equal(fs.readdirSync(output).some(name => /\.(trace|png)$/.test(name)), false);
+    for (const call of calls.filter(call => /^(uitest dumpLayout|hitrace --trace_finish)/.test(call.args[3]))) {
+      assert.ok(calls.some(cleanup => cleanup.args[3] === 'rm -f ' + call.args[3].split(' ').at(-1)));
+    }
     const resumeArgs = [...args.filter((value, index) => args[index - 1] !== '--output' && value !== '--output'), '--resume', output];
     const resumed = await main(resumeArgs, { execute: mock, now: () => clock, wait: async ms => { clock += ms; } });
     assert.equal(resumed.results.length, 3);

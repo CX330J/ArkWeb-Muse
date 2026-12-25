@@ -1,11 +1,57 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 const lib = require('./audit_lib.cjs');
 const scroll = require('./02_three_app_scroll_stress.cjs');
 const { bundle, ability } = lib.APPS.muse;
 const parse = text => lib.parseLaunch(text, bundle, ability);
+
+test('worktree, nested non-existing and case-aliased outputs are refused before creation', () => {
+  assert.equal(lib.REPO_ROOT, path.resolve(__dirname, '../..'));
+  const roots = [lib.REPO_ROOT, path.join(__dirname, 'nested', 'not-created')];
+  if (process.platform === 'win32') roots.push(lib.REPO_ROOT.toUpperCase());
+  for (const root of roots) {
+    assert.throws(() => lib.resolveOutputRoot(['--output', root]), { code: 'OUTPUT_INSIDE_REPO' });
+  }
+});
+
+test('partial frame transfer cleans this run only and does not report zero flashes', async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-test-'));
+  const prior = path.join(temp, 'frame-000.jpeg');
+  const commands = [];
+  const hdc = {
+    tryShell: async command => { commands.push(command); return { ok: true }; },
+    receive: async (remote, local) => {
+      fs.writeFileSync(local, 'partial fixture');
+      throw Error('interrupted');
+    }
+  };
+  try {
+    fs.writeFileSync(prior, 'previous fixture');
+    const result = await lib.captureVisualTransition(hdc, { tmpDir: temp, tapAtMs: Date.now(), sampleTimesMs: [0] });
+    assert.equal(result.blankOrWhiteFlashFrames, lib.UNAVAILABLE);
+    assert.deepEqual(fs.readdirSync(temp), ['frame-000.jpeg']);
+    assert.equal(fs.readFileSync(prior, 'utf8'), 'previous fixture');
+    assert.equal(commands[1], 'rm -f ' + commands[0].split(' ').at(-1));
+  } finally {
+    fs.unlinkSync(prior);
+    fs.rmdirSync(temp);
+  }
+});
+
+test('failed remote dump is cleaned, bad image analysis stays unavailable', async () => {
+  const commands = [];
+  const hdc = { tryShell: async command => { commands.push(command); return { ok: false }; } };
+  assert.equal((await lib.safeDumpLayout(hdc, bundle)).root, null);
+  assert.equal(commands[1], 'rm -f ' + commands[0].split(' ').at(-1));
+  for (const frames of [[], [{ error: 'invalid-image' }]]) {
+    assert.equal(lib.evaluateTransitionFrames([{ atMs: 123 }], { available: true, frames }).blankOrWhiteFlashFrames, lib.UNAVAILABLE);
+  }
+});
 
 test('aa -W records the reported mode and TotalTime, never WaitTime or host sleep', async () => {
   for (const mode of ['Cold', 'Hot']) {

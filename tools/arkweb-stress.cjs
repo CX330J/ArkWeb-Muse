@@ -1,5 +1,5 @@
 /* Serial HarmonyOS workload. Structured reports retain operational metrics, never chat text.
- * Failure screenshots can contain visible page content and stay in the chosen local output.
+ * --keep-failure-screenshots opts into potentially private captures outside Git only.
  * node tools/arkweb-stress.cjs --device 127.0.0.1:5555 --minutes 30 --output <directory>
  * --apps muse,chatgpt,gemini --rounds 1 --reference-minutes 0 --resume <directory>
  * --trace-every 5 captures one short interaction trace every five cycles.
@@ -160,7 +160,8 @@ async function main(args, dependencies = {}) {
   if (apps.some(app => !app)) throw Error('Unknown application');
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(apps)).digest('hex');
   const resume = option(args, 'resume', '');
-  const output = path.resolve(resume || option(args, 'output', path.join(__dirname, '../artifacts/stress', new Date().toISOString().replace(/[:.]/g, '-'))));
+  const output = path.resolve(resume || option(args, 'output', path.join(require('node:os').tmpdir(), 'arkweb-stress', new Date().toISOString().replace(/[:.]/g, '-'))));
+  audit.assertExternalOutput(output);
   fs.mkdirSync(output, { recursive: true });
   const checkpoint = path.join(output, 'checkpoint.json');
   if (resume && !fs.existsSync(checkpoint)) throw Error('Resume checkpoint does not exist');
@@ -189,8 +190,16 @@ async function main(args, dependencies = {}) {
   // HDC reparses Windows path backslashes. Relative filenames plus cwd avoid it.
   const receive = async (remote, filename) => {
     if (path.basename(filename) !== filename || !/^[a-zA-Z0-9_.-]+$/.test(filename)) throw Error('Unsafe artifact filename');
-    await hdc(['file', 'recv', remote, filename], { cwd: output });
-    return path.join(output, filename);
+    const local = path.join(output, filename);
+    if (fs.existsSync(local)) throw Error('Refusing to overwrite artifact');
+    try {
+      await hdc(['file', 'recv', remote, filename], { cwd: output });
+      if (!fs.statSync(local).size) throw Error('Empty artifact');
+      return local;
+    } catch (error) {
+      fs.rmSync(local, { force: true });
+      throw error;
+    }
   };
   const input = (...values) => shell('uitest uiInput ' + values.join(' '));
   const pidFor = async bundle => {
@@ -203,23 +212,26 @@ async function main(args, dependencies = {}) {
     return receipt;
   };
   const artifacts = async (app, suffix) => {
-    const filename = app.id + '-' + suffix + '.png';
-    await shell('uitest screenCap -p /data/local/tmp/arkweb-stress.png');
-    await receive('/data/local/tmp/arkweb-stress.png', filename);
-    return filename;
+    if (!args.includes('--keep-failure-screenshots')) return undefined;
+    const filename = app.id + '-' + suffix + '-' + crypto.randomUUID() + '.png';
+    const remote = '/data/local/tmp/' + filename;
+    try {
+      await shell('uitest screenCap -p ' + remote);
+      await receive(remote, filename);
+      return filename;
+    } finally {
+      await optional('screenshot-cleanup', 'rm -f ' + remote);
+    }
   };
   const layoutNodes = async bundle => {
-    await shell('uitest dumpLayout -b ' + bundle + ' -p /data/local/tmp/arkweb-stress-layout.json');
-    const raw = await shell('cat /data/local/tmp/arkweb-stress-layout.json');
-    const all = [];
-    const walk = node => {
-      if (node && typeof node === 'object') {
-        if (node.attributes) all.push(node.attributes);
-        for (const value of Object.values(node)) if (typeof value === 'object') walk(value);
-      }
-    };
-    walk(JSON.parse(raw));
-    return all;
+    const remote = '/data/local/tmp/arkweb-stress-layout-' + crypto.randomUUID() + '.json';
+    try {
+      await shell('uitest dumpLayout -b ' + bundle + ' -p ' + remote);
+      const root = JSON.parse(await shell('cat ' + remote));
+      return audit.findNodes(root, entry => !entry.inWeb).map(entry => entry.attributes);
+    } finally {
+      await optional('layout-cleanup', 'rm -f ' + remote);
+    }
   };
   const clickNode = async node => {
     const center = boundsCenter(node);
@@ -339,10 +351,17 @@ async function main(args, dependencies = {}) {
               sample.motionRange = { start: null, end: null };
             } finally {
               if (tracing) {
-                await shell('hitrace --trace_finish -o /data/local/tmp/arkweb-stress.trace');
-                const trace = await receive('/data/local/tmp/arkweb-stress.trace', app.id + '-' + phase + '-' + cycle + '.trace');
-                sample.frames = await parseFrameTrace(trace, sample.pid);
-                if (!args.includes('--keep-traces')) fs.unlinkSync(trace);
+                const name = app.id + '-' + phase + '-' + cycle + '-' + crypto.randomUUID() + '.trace';
+                const remote = '/data/local/tmp/' + name;
+                let trace;
+                try {
+                  await shell('hitrace --trace_finish -o ' + remote);
+                  trace = await receive(remote, name);
+                  sample.frames = await parseFrameTrace(trace, sample.pid);
+                } finally {
+                  await optional('trace-cleanup', 'rm -f ' + remote);
+                  if (trace && !args.includes('--keep-traces')) fs.unlinkSync(trace);
+                }
                 if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
               }
             }

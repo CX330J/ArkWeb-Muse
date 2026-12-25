@@ -14,6 +14,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const lib = require('./audit_lib.cjs');
 
@@ -140,10 +141,11 @@ async function runOneApp(app, context) {
   record.pageState = 'web-content';
 
   let tracing = false;
-  const traceRemote = '/data/local/tmp/muse-audit-scroll-' + app.id + '.trace';
+  const traceName = 'muse-audit-scroll-' + app.id + '-' + randomUUID() + '.trace';
+  const traceRemote = '/data/local/tmp/' + traceName;
   try {
     const began = await hdc.tryShell('hitrace --trace_begin -b 8192 graphic ace app', { timeout: 30000 });
-    tracing = /OpenRecording done/i.test(began.text);
+    tracing = began.ok && /OpenRecording done/i.test(began.text);
     if (!tracing) {
       record.frameMetrics = emptyFrameMetrics('hitrace-start-failed');
     }
@@ -187,11 +189,13 @@ async function runOneApp(app, context) {
     record.activeScrollMs = Date.now() - startedAt;
     if (tracing) {
       const finished = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
+      tracing = false;
       if (!finished.ok) {
         record.frameMetrics = emptyFrameMetrics('hitrace-finish-failed');
       } else {
-        const localTraceDir = lib.ensureDir(path.join(outputDir, '.traces'));
-        const localTrace = path.join(localTraceDir, app.id + '-scroll.trace');
+        const localTraceDir = path.join(outputDir, '.traces');
+        lib.assertExternalOutput(localTraceDir);
+        const localTrace = path.join(lib.ensureDir(localTraceDir), traceName);
         try {
           await hdc.receive(traceRemote, localTrace, { timeout: 180000 });
           const summary = lib.parseFrameTraceFile(localTrace, pidStart);
@@ -222,13 +226,13 @@ async function runOneApp(app, context) {
           record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
         } finally {
           try { fs.unlinkSync(localTrace); } catch (error) { /* ignore */ }
-          await hdc.tryShell('rm -f ' + traceRemote);
         }
       }
     }
   } catch (error) {
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
-    await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
+    if (tracing) await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
+  } finally {
     await hdc.tryShell('rm -f ' + traceRemote);
   }
 
