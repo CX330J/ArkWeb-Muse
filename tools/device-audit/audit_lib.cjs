@@ -637,8 +637,10 @@ function parseLaunch(text, bundle, ability) {
 }
 
 function validLaunch(receipt, app) {
-  return Boolean(app && receipt?.ok === true && receipt.timingValid === true && receipt.bundle === app.bundle &&
+  return Boolean(app?.bundle && app.ability && receipt?.ok === true && receipt.commandOk === true &&
+    receipt.status === 'launched' && receipt.errorCode == null && receipt.timingValid === true && receipt.bundle === app.bundle &&
     receipt.ability === app.ability && ['Cold', 'Hot'].includes(receipt.mode) &&
+    (receipt.waitTimeMs === UNAVAILABLE || (Number.isSafeInteger(receipt.waitTimeMs) && receipt.waitTimeMs >= 0)) &&
     Number.isSafeInteger(receipt.totalTimeMs) && receipt.totalTimeMs >= 0);
 }
 

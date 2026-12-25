@@ -107,6 +107,15 @@ test('command acknowledgement cannot replace launch identity or timing', () => {
   }
 });
 
+test('replayed launches require consistent acknowledgement, identity, status and timing', () => {
+  const receipt = parse(`StartMode: Hot\nBundleName: ${bundle}\nAbilityName: ${ability}\nTotalTime: 57`);
+  assert.ok(lib.validLaunch(receipt, lib.APPS.muse));
+  for (const change of [{ commandOk: false }, { commandOk: undefined }, { status: 'launch_failed' }, { errorCode: 10106102 },
+    { bundle: 'other' }, { ability: '' }, { totalTimeMs: -1 }, { waitTimeMs: -1 }, { waitTimeMs: '12' }]) {
+    assert.equal(lib.validLaunch({ ...receipt, ...change }, lib.APPS.muse), false);
+  }
+});
+
 test('ambiguous, locked, rejected and unrelated launch replies never pass', () => {
   for (const reply of ['', 'unknown option -W', 'error: failed', 'StartMode: Cold\nStartMode: Hot',
     'StartMode: Hot\nBundleName: other', 'StartMode: Cold\nAbilityName: Other', 'StartMode: Hot\n[Fail]']) {
@@ -221,7 +230,7 @@ function mockScroll(context, pages, pids) {
   context.mock.method(Date, 'now', () => clock);
   stub('wait', async delay => { clock += delay; });
   let launches = 0;
-  stub('startApp', async () => ({ ok: true, timingValid: true, bundle, ability, mode: ++launches === 1 ? 'Cold' : 'Hot', totalTimeMs: 123 }));
+  stub('startApp', async () => parse(`StartMode: ${++launches === 1 ? 'Cold' : 'Hot'}\nBundleName: ${bundle}\nAbilityName: ${ability}\nTotalTime: 123`));
   stub('getDisplaySize', async () => ({ width: 1200, height: 2600 }));
   stub('waitForPid', async () => '42');
   stub('pidFor', async () => pids.shift() ?? '42');
@@ -490,12 +499,15 @@ test('offline orchestrator binds run, device, times and module identity; replay 
       [0, item => { item.transitions[0].visualFrameSamples = [{}, {}, {}, {}]; }],
       [0, item => { item.settings.backChain[1].returnedToPreviousLevel = false; }],
       [0, item => { item.transitions.pop(); }],
+      [0, item => { item.launch.commandOk = false; }],
       [1, item => { delete item.apps[0].businessEvidence.topReached; }],
+      [1, item => { item.apps[1].backgroundForeground.relaunch.status = 'launch_failed'; }],
       [1, item => { item.apps[0].backgroundForeground.relaunch.bundle = 'other'; }],
       [1, item => { item.apps[2].faults.before.supported = false; }],
       [1, item => { item.apps[1].memoryKb = {}; }],
       [1, item => { item.privacy = {}; }, 3],
       [2, item => { item.apps[0].accounts.operationGroups.pop(); }],
+      [2, item => { item.apps[0].launch.errorCode = 10106102; }],
       [2, item => { item.apps[0].diagnostics.entriesVisible = 0; }],
       [2, item => { item.apps[0].diagnostics.zeroPii = false; }, 1],
       [2, item => { item.privacy.destructiveActionsTaken = 1; }, 3],

@@ -107,9 +107,10 @@ function safeCheckpoint(state, config, apps) {
     if (!app || entry.bundle !== app.bundle) return false;
     const screenshot = value => typeof value === 'string' && value.startsWith(app.id + '-') &&
       /^(reference|acceptance)-(failure|\d+(-(fault|process|error))?)-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\.png$/.test(value.slice(app.id.length + 1));
-    const launch = shape({ ok: flag, commandOk: flag, timingValid: flag, status: value => value === 'launched',
+    const launchFields = shape({ ok: flag, commandOk: flag, timingValid: flag, status: value => value === 'launched',
       bundle: value => value === app.bundle, ability: value => value === app.ability, mode: matches(/^(Cold|Hot)$/),
       totalTimeMs: metric, waitTimeMs: value => value === 'unavailable' || metric(value) });
+    const launch = receipt => launchFields(receipt) && audit.validLaunch(receipt, app);
     const sample = shape({ cycle: Number.isSafeInteger, at: timestamp, pid, renderExits: metric, unexpectedRestart: flag,
       screenshot, rssKb: metric, pageState: page, motionRange: shape({ start: metric, end: metric }), frames: optional(frames),
       capsuleProxyScenario: flag, relaunch: launch, backgroundForegroundScenario: flag, faultsObserved: flag,

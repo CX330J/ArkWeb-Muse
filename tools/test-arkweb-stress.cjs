@@ -269,6 +269,16 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       if (['ack', 'lock', 'abort'].includes(kind)) assert.ok(!calls.some(call => call.args[3]?.startsWith('uitest')));
       if (kind === 'complete') {
         const file = path.join(activeOutput, 'checkpoint.json');
+        for (const breakReceipt of [phase => { phase.launches[0].commandOk = false; }, phase => { phase.samples[3].relaunch.waitTimeMs = -1; }]) {
+          const changed = structuredClone(report);
+          breakReceipt(changed.results[0]);
+          const text = JSON.stringify(changed);
+          fs.writeFileSync(file, text);
+          const before = calls.length;
+          await assert.rejects(main([...options, '--resume', activeOutput], dependencies), /Unsafe checkpoint content/);
+          assert.equal(calls.length, before);
+          assert.equal(fs.readFileSync(file, 'utf8'), text);
+        }
         for (const change of [sample => { sample.rssKb = null; }, sample => { sample.frames = null; }, sample => { sample.faultsObserved = false; }]) {
           const altered = structuredClone(report);
           change(altered.results[0].samples[0]);
