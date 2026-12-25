@@ -109,6 +109,9 @@ export class SubscriptionUpdater {
     prefs?: IPreferencesStore): Promise<UpdateOutcome | null> {
     await subs.init();
     const now: number = Date.now();
+    if (subs.registrySavePending) {
+      await subs.retryPendingRegistrySave();
+    }
     const signatureHook: (() => string) | undefined =
       hooks !== undefined ? hooks.computeSignature : undefined;
     const signatureBefore: string = signatureHook !== undefined ? signatureHook() : '';
@@ -125,7 +128,7 @@ export class SubscriptionUpdater {
       }
     }
     if (due.length === 0) {
-      await SubscriptionUpdater.recordLastCheck(now, prefs);
+      await SubscriptionUpdater.recordLastCheck(now, !subs.registrySavePending, prefs);
       return null;
     }
     // Kernel busy (switching / probing): do not interleave. The throttle is
@@ -146,10 +149,14 @@ export class SubscriptionUpdater {
           // Cache fallback is usable data, but it is not a pool update and
           // must never restart the kernel or report a successful refresh.
           if (result.fromCache !== true) { updatedAny = true; }
-          if (result.fromCache !== true && result.memoryOnly !== true && result.error === undefined) {
+          if (result.fromCache !== true && result.memoryOnly !== true && result.registrySaveFailed !== true &&
+            result.error === undefined) {
             freshAny = true;
           }
-          if (result.error !== undefined) {
+          if (result.registrySaveFailed === true) {
+            errorText = '节点缓存已更新，订阅信息保存失败';
+            appLogger.warn('SubscriptionUpdater', errorText);
+          } else if (result.error !== undefined) {
             errorText = result.error;
             // Fetch failed but the last-known-good cache was kept: surface it
             // (redacted) without failing the round.
@@ -187,16 +194,16 @@ export class SubscriptionUpdater {
         error: errorText.length > 0 ? errorText : undefined
       };
     } finally {
-      const checkAt: number = freshAny ? now : now - CHECK_THROTTLE_MS + CHECK_RETRY_BACKOFF_MS;
-      await SubscriptionUpdater.recordLastCheck(checkAt, prefs);
+      await SubscriptionUpdater.recordLastCheck(now, freshAny && !subs.registrySavePending, prefs);
     }
   }
 
-  private static async recordLastCheck(now: number, prefs?: IPreferencesStore): Promise<void> {
-    SubscriptionUpdater.lastCheckAt = now;
+  private static async recordLastCheck(now: number, complete: boolean, prefs?: IPreferencesStore): Promise<void> {
+    const checkAt: number = complete ? now : now - CHECK_THROTTLE_MS + CHECK_RETRY_BACKOFF_MS;
+    SubscriptionUpdater.lastCheckAt = checkAt;
     if (prefs === undefined) { return; }
     try {
-      await prefs.putNumber(LAST_CHECKED_AT_KEY, now);
+      await prefs.putNumber(LAST_CHECKED_AT_KEY, checkAt);
     } catch (err) {
       // Throttling is best-effort; a storage fault must not hide a due refresh.
       appLogger.warn('SubscriptionUpdater', 'last-check timestamp could not be persisted');

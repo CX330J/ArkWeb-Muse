@@ -54,6 +54,12 @@ export const KEY_REGISTRY: string = 'subs.registry';
 export const KEY_ACTIVE_ID: string = 'subs.active_id';
 export const SUB_DIR: string = 'subscriptions';
 
+enum RegistryWrite {
+  FAILED,
+  UNCONFIRMED,
+  DURABLE
+}
+
 /** Registry JSON model (IPreferencesStore holds strings). */
 interface RegistryEntry {
   id: string;
@@ -81,6 +87,7 @@ export interface SubscriptionOpResult {
   /** True only when a failed refresh returned the unchanged local cache. */
   fromCache?: boolean;
   memoryOnly?: boolean;
+  registrySaveFailed?: boolean;
   record?: SubscriptionRecord;
   data?: ParsedSubscriptionData;
   error?: string;
@@ -99,6 +106,7 @@ export interface BatchRefreshSummary {
   failed: number;
   failedNames: Array<string>;
   memoryOnly?: number;
+  registrySaveFailed?: boolean;
 }
 
 /**
@@ -791,6 +799,8 @@ export class Subscriptions {
   private requestSequence: number = 0;
   private requestGenerations: Map<string, number> = new Map();
   private pendingImports: Set<string> = new Set<string>();
+  private registryWrite: Promise<RegistryWrite> | null = null;
+  private registryNeedsRetry: boolean = false;
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
@@ -1174,7 +1184,7 @@ export class Subscriptions {
 
   /**
    * Invalidate the enabled-pool cache. Called by EVERY mutation (add /
-   * update / remove / toggleEnabled / refresh / registry or YAML disk write)
+   * update / remove / toggleEnabled / refresh / YAML disk write)
    * so a stale merged view can never be served after the source changed.
    */
   private invalidatePoolCache(): void {
@@ -1228,11 +1238,12 @@ export class Subscriptions {
       const existing: SubscriptionRecord = this.records[i];
       const existingUrl: string = await this.resolveRecordUrl(existing);
       if (existingUrl.length > 0 && existingUrl === trimmed) {
+        const saved: boolean = await this.retryPendingRegistrySave();
         await this.getPooledData();
         if (this.records.indexOf(existing) < 0) {
           return { ok: false, error: '订阅已删除，请重新添加' };
         }
-        return { ok: true, record: existing };
+        return this.importResult(existing, saved);
       }
     }
     const id: string = this.nextRegistrationId();
@@ -1280,10 +1291,22 @@ export class Subscriptions {
     if (this.activeId.length === 0) {
       this.activeId = id;
     }
-    await this.persist();
+    const saved: boolean = await this.persist() === RegistryWrite.DURABLE;
     // Rebuild the merged redundant pool so the new provider is usable.
     await this.getPooledData();
-    return { ok: true, record: record, data: fetched.data };
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: '订阅已删除或导入已被替代' };
+    }
+    return this.importResult(record, saved, fetched.data);
+  }
+
+  private importResult(record: SubscriptionRecord, saved: boolean, data?: ParsedSubscriptionData): SubscriptionOpResult {
+    const result: SubscriptionOpResult = { ok: true, record: record, data: data };
+    if (!saved) {
+      result.registrySaveFailed = true;
+      result.error = '配置已导入，但订阅信息未能保存';
+    }
+    return result;
   }
 
   /** Add a subscription from directly pasted YAML / URI text (no network). */
@@ -1331,13 +1354,13 @@ export class Subscriptions {
         if (this.activeId.length === 0) { this.activeId = id; }
       }
       this.dataCache.set(id, parsed.data);
-      const saved: boolean = await this.persist(this.records, this.activeId, true);
+      this.invalidatePoolCache();
+      const saved: boolean = await this.persist() === RegistryWrite.DURABLE;
       await this.getPooledData();
       if (this.requestGenerations.get(id) !== generation) {
         return { ok: false, error: '订阅已删除或导入已被替代' };
       }
-      return { ok: true, record: record, data: parsed.data,
-        error: saved ? undefined : '配置已导入，但订阅信息未能保存' };
+      return this.importResult(record, saved, parsed.data);
     } finally {
       this.pendingImports.delete(id);
       if (existing === undefined && !this.dataCache.has(id) && this.requestGenerations.get(id) === generation) {
@@ -1363,10 +1386,17 @@ export class Subscriptions {
     if (target === null) {
       return { ok: false, error: 'subscription not found' };
     }
+    if (!this.hasRefreshableSource(id)) {
+      return { ok: false, error: '无可用订阅链接，请重新导入' };
+    }
     const generation: number = this.beginRequest(target.id);
     const result: SubscriptionOpResult = await this.fetchInto(target, generation);
-    if (result.ok) {
-      await this.persist();
+    if (this.requestGenerations.get(id) !== generation) {
+      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
+    }
+    if (result.ok && result.fromCache !== true && result.memoryOnly !== true && result.error === undefined &&
+      await this.persist() !== RegistryWrite.DURABLE) {
+      result.registrySaveFailed = true;
     }
     // Cache may have changed (or fallen back to disk): refresh the pool.
     await this.getPooledData();
@@ -1428,20 +1458,24 @@ export class Subscriptions {
       workers.push(this.refreshBatchWorker(targets, results, state, timed));
     }
     await Promise.all(workers);
-    const outcomes: Array<SubscriptionOpResult> = [];
-    for (let i = 0; i < total; i++) {
-      const result: SubscriptionOpResult | null = results[i];
-      // A worker slot that never produced a result is a failure, not a skip.
-      outcomes.push(result !== null ? result : { ok: false, error: 'refresh did not run' });
+    const currentSummary = (): BatchRefreshSummary => {
+      const outcomes: Array<SubscriptionOpResult> = [];
+      for (let index = 0; index < total; index++) {
+        const result: SubscriptionOpResult | null = results[index];
+        const current: boolean = this.requestGenerations.get(targets[index].id) === state.generations[index];
+        outcomes.push(current && result !== null ? result : { ok: false, error: 'refresh did not complete' });
+      }
+      return summarizeBatchResults(names, outcomes);
+    };
+    const summary: BatchRefreshSummary = currentSummary();
+    const saved: boolean = summary.succeeded === 0 || await this.persist() === RegistryWrite.DURABLE;
+    if (summary.succeeded + (summary.memoryOnly ?? 0) === 0) {
+      return summary;
     }
-    const summary: BatchRefreshSummary = summarizeBatchResults(names, outcomes);
-    if (summary.succeeded > 0) {
-      await this.persist();
-    }
-    if (summary.succeeded + (summary.memoryOnly ?? 0) > 0) {
-      await this.getPooledData();
-    }
-    return summary;
+    await this.getPooledData();
+    const settled: BatchRefreshSummary = currentSummary();
+    if (!saved && settled.succeeded > 0) { settled.registrySaveFailed = true; }
+    return settled;
   }
 
   /** Worker body: claim the next index, refresh it, record the result. */
@@ -1478,7 +1512,7 @@ export class Subscriptions {
       ? (next.length > 0 ? next[0].id : '')
       : this.activeId;
     this.requestGenerations.delete(id);
-    if (!await this.persist(next, nextActiveId, true)) {
+    if (await this.persist(next, nextActiveId) === RegistryWrite.FAILED) {
       throw new Error('Subscription removal was not persisted');
     }
     this.records = next;
@@ -1913,14 +1947,35 @@ export class Subscriptions {
     return out;
   }
 
+  get registrySavePending(): boolean {
+    return this.registryNeedsRetry;
+  }
+
+  async retryPendingRegistrySave(): Promise<boolean> {
+    if (this.registryWrite !== null) {
+      return await this.registryWrite === RegistryWrite.DURABLE;
+    }
+    return !this.registryNeedsRetry || await this.persist() === RegistryWrite.DURABLE;
+  }
+
   private async persist(records: Array<SubscriptionRecord> = this.records,
-    activeId: string = this.activeId, requireDurable: boolean = false): Promise<boolean> {
-    // Registry persistence is a source mutation boundary: any merged view
-    // built before this write must not be served afterwards.
-    this.invalidatePoolCache();
+    activeId: string = this.activeId): Promise<RegistryWrite> {
+    const write: Promise<RegistryWrite> = this.writeRegistry(records, activeId);
+    this.registryWrite = write;
+    const result: RegistryWrite = await write;
+    if (this.registryWrite === write) {
+      this.registryWrite = null;
+      if (result === RegistryWrite.DURABLE || records === this.records) {
+        this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
+      }
+    }
+    return result;
+  }
+
+  private async writeRegistry(records: Array<SubscriptionRecord>, activeId: string): Promise<RegistryWrite> {
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
-      return true;
+      return RegistryWrite.UNCONFIRMED;
     }
     try {
       // Registry entries carry the encrypted URL separately so the persisted
@@ -1954,21 +2009,21 @@ export class Subscriptions {
       // Registry + active id are one logical snapshot; issue them together so
       // the preferences facade performs a single coalesced flush.
       const registryJson: string = JSON.stringify(entries);
-      if (requireDurable && prefs.putStringDurable !== undefined) {
-        await Promise.all([
-          prefs.putStringDurable(KEY_REGISTRY, registryJson),
-          prefs.putStringDurable(KEY_ACTIVE_ID, activeId)
-        ]);
-      } else {
-        await Promise.all([
-          prefs.putString(KEY_REGISTRY, registryJson),
-          prefs.putString(KEY_ACTIVE_ID, activeId)
-        ]);
+      const durable: boolean = prefs.putStringDurable !== undefined;
+      const write = async (key: string, value: string): Promise<void> => {
+        if (prefs.putStringDurable !== undefined) { return prefs.putStringDurable(key, value); }
+        return prefs.putString(key, value);
+      };
+      const writes: Array<Promise<void>> = [write(KEY_REGISTRY, registryJson), write(KEY_ACTIVE_ID, activeId)];
+      const results: Array<PromiseSettledResult<void>> = await Promise.allSettled(writes);
+      if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
+        this.logWarn('subscription registry write failed');
+        return RegistryWrite.FAILED;
       }
-      return true;
+      return durable ? RegistryWrite.DURABLE : RegistryWrite.UNCONFIRMED;
     } catch (err) {
-      this.logWarn('persist failed: ' + JSON.stringify(err));
-      return false;
+      this.logWarn('subscription registry write failed');
+      return RegistryWrite.FAILED;
     }
   }
 

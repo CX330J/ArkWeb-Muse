@@ -12,7 +12,10 @@ harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
   '\nmodule.exports = { root, kit, log };', file);
 const { root, kit, log } = harness.exports;
 const load = name => require(path.join(root, 'proxy', name + '.ets'));
-const { Subscriptions } = load('subscription/Subscriptions');
+kit['@kit.ArkData'] = { preferences: {} };
+const { PreferencesStore } = require(path.join(root, 'core/storage/PreferencesStore.ets'));
+const { Subscriptions, KEY_REGISTRY, KEY_ACTIVE_ID } = load('subscription/Subscriptions');
+const { SubscriptionUpdater, SUBSCRIPTION_CHECK_IDLE_TTL_MS } = load('subscription/SubscriptionUpdater');
 const { SubscriptionLoader } = load('subscription/SubscriptionLoader');
 const disk = new Map();
 const writes = [];
@@ -47,7 +50,7 @@ function subscriptions(...ids) {
   const subs = new Subscriptions(null, '/offline', log);
   subs.records = ids.map(id => ({ id, name: id, url: 'https://fixture.invalid/' + id,
     enabled: true, updatedAt: 0, nodeCount: 0 }));
-  subs.activeId = ids[0];
+  subs.activeId = ids[0] ?? '';
   return subs;
 }
 test('all-enabled getPooledData reuses one merge for the enabled cache', async () => {
@@ -129,6 +132,244 @@ test('an old batch slot cannot replace a newer manual result even if its worker 
   assert.equal(summary.succeeded, 1);
   assert.equal(calls, 2);
   assert.equal(subs.dataCache.get('b').proxies[0].name, 'manual');
+});
+test('a completed batch slot superseded while waiting for another provider is not counted', async () => {
+  const subs = subscriptions('first', 'second');
+  await subs.init();
+  const waiting = deferred();
+  let calls = 0;
+  SubscriptionLoader.fetchAndParse = async () => ++calls === 2 ? waiting.promise : response('revision' + calls);
+  const batch = subs.refreshAllSubscriptions(1);
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal((await subs.refreshSubscription('first')).ok, true);
+  waiting.resolve(response('other'));
+  const summary = await batch;
+  assert.equal(summary.succeeded, 1);
+  assert.deepEqual(summary.failedNames, ['first']);
+  assert.equal(subs.dataCache.get('first').proxies[0].name, 'revision3');
+});
+test('fallback and memory-only refreshes do not rewrite metadata or advance last success', async () => {
+  const subs = subscriptions('first');
+  await subs.init();
+  let persisted = 0;
+  subs.persist = async () => { persisted++; return true; };
+  subs.dataCache.set('first', parsed('old'));
+  SubscriptionLoader.fetchAndParse = async () => ({ ok: false });
+  assert.equal((await subs.refreshSubscription('first')).fromCache, true);
+  SubscriptionLoader.fetchAndParse = async () => response('new');
+  subs.writeRawYaml = async () => false;
+  assert.equal((await subs.refreshSubscription('first')).memoryOnly, true);
+  assert.equal(persisted, 0);
+  assert.equal(subs.records[0].updatedAt, 0);
+  assert.equal(subs.dataCache.get('first').proxies[0].name, 'new');
+});
+test('metadata write rejection stays distinct from both a lost node cache and a successful save', async () => {
+  const subs = subscriptions('first');
+  await subs.init();
+  let durableWrites = 0;
+  subs.prefs = { async putStringDurable() { durableWrites++; throw Error('offline fixture'); },
+    async putString() { assert.fail('must observe durable write result'); } };
+  SubscriptionLoader.fetchAndParse = async () => response('fresh');
+  const result = await subs.refreshSubscription('first');
+  assert.equal(result.ok, true);
+  assert.equal(result.registrySaveFailed, true);
+  assert.equal(result.memoryOnly, undefined);
+  assert.equal(result.fromCache, undefined);
+  assert.equal(subs.dataCache.get('first').proxies[0].name, 'fresh');
+  const batch = await subs.refreshAllSubscriptions(1);
+  assert.equal(batch.succeeded, 1);
+  assert.equal(batch.registrySaveFailed, true);
+  assert.equal(durableWrites, 4);
+});
+test('neither missing preferences nor a buffered putString confirms registry persistence', async () => {
+  for (const prefs of [null, { async putString() {} }, new PreferencesStore()]) {
+    const subs = subscriptions('first');
+    await subs.init();
+    subs.prefs = prefs;
+    SubscriptionLoader.fetchAndParse = async () => response('fresh');
+    const result = await subs.refreshSubscription('first');
+    assert.equal(result.registrySaveFailed, true);
+    assert.equal(result.memoryOnly, undefined);
+    assert.equal(disk.get(subs.cachePath('first')), response('fresh').rawYaml);
+    const batch = await subs.refreshAllSubscriptions(1);
+    assert.equal(batch.succeeded, 1);
+    assert.equal(batch.registrySaveFailed, true);
+  }
+});
+test('registry and active ID settle together even when either key rejects first', async () => {
+  for (const failedKey of [KEY_REGISTRY, KEY_ACTIVE_ID]) {
+    const subs = subscriptions('first');
+    await subs.init();
+    const pending = deferred();
+    const keys = [];
+    subs.prefs = { async putStringDurable(key) {
+      keys.push(key);
+      if (key === failedKey) throw Error('private fixture');
+      await pending.promise;
+    } };
+    SubscriptionLoader.fetchAndParse = async () => response('fresh');
+    let completed = false;
+    const refresh = subs.refreshSubscription('first').then(result => { completed = true; return result; });
+    await settle();
+    assert.deepEqual(keys, [KEY_REGISTRY, KEY_ACTIVE_ID]);
+    assert.equal(completed, false);
+    pending.resolve();
+    assert.equal((await refresh).registrySaveFailed, true);
+  }
+});
+test('real preference facade waits for shared flush, rolls back failure and retries locally after backoff', async () => {
+  const subs = subscriptions('first');
+  await subs.init();
+  const prefs = new PreferencesStore();
+  const memory = new Map([[KEY_REGISTRY, '[]'], [KEY_ACTIVE_ID, 'old']]);
+  let persisted = new Map(memory);
+  const gates = [];
+  prefs.store = {
+    getSync: (key, fallback) => memory.get(key) ?? fallback, hasSync: key => memory.has(key),
+    putSync: (key, value) => memory.set(key, value), deleteSync: key => memory.delete(key),
+    flush: () => new Promise((resolve, reject) => {
+      const snapshot = new Map(memory);
+      gates.push({ commit() { persisted = snapshot; resolve(); }, fail() { reject(Error('fixture')); } });
+    })
+  };
+  subs.prefs = prefs;
+  const originalNow = Date.now;
+  let now = 48 * 3600000;
+  Date.now = () => now;
+  SubscriptionUpdater.lastCheckAt = 0;
+  try {
+    subs.records[0].updatedAt = 1;
+    let fetches = 0;
+    let reloads = 0;
+    SubscriptionLoader.fetchAndParse = async () => { fetches++; return response('fresh'); };
+    const update = () => SubscriptionUpdater.maybeUpdate(subs, () => false, async () => { reloads++; return true; });
+    const running = update();
+    await settle();
+    assert.equal(gates.length, 1);
+    assert.equal(JSON.parse(memory.get(KEY_REGISTRY))[0].updatedAt, now);
+    assert.equal(prefs.getString(KEY_REGISTRY, ''), '[]');
+    assert.equal(persisted.get(KEY_ACTIVE_ID), 'old');
+    assert.equal(reloads, 0);
+    gates.shift().fail();
+    const result = await running;
+    assert.equal(result.updated, true);
+    assert.match(result.error, /订阅信息保存失败/);
+    assert.deepEqual(memory, persisted);
+    assert.equal(SubscriptionUpdater.lastCheckAt, now - SUBSCRIPTION_CHECK_IDLE_TTL_MS + 600000);
+    now += 599999;
+    assert.equal(await update(), null);
+    assert.equal(gates.length, 0);
+    now++;
+    const poolBeforeRetry = subs.getPoolCacheStats();
+    const retry = update();
+    await settle();
+    assert.equal(gates.length, 1);
+    gates.shift().commit();
+    assert.equal(await retry, null);
+    assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].updatedAt, now - 600000);
+    assert.equal(persisted.get(KEY_ACTIVE_ID), 'first');
+    assert.equal(SubscriptionUpdater.lastCheckAt, now);
+    assert.deepEqual(subs.getPoolCacheStats(), poolBeforeRetry);
+    assert.equal(fetches, 1);
+    assert.equal(reloads, 1);
+  } finally {
+    Date.now = originalNow;
+    SubscriptionUpdater.lastCheckAt = 0;
+  }
+});
+test('URL and pasted imports disclose a failed registry save without discarding cached nodes', async () => {
+  const subs = subscriptions();
+  await subs.init();
+  const stored = new Map();
+  let failing = true;
+  subs.prefs = { async putStringDurable(key, value) {
+    if (failing) throw Error('private fixture');
+    stored.set(key, value);
+  } };
+  let fetches = 0;
+  SubscriptionLoader.fetchAndParse = async () => { fetches++; return response('url'); };
+  SubscriptionLoader.parsePasted = async () => response('paste');
+  const address = 'https://fixture.invalid/provider';
+  const added = await subs.addSubscriptionFromUrl(address, 'link');
+  const pasted = await subs.addSubscriptionFromText('fixture', 'paste');
+  const replaced = await subs.addSubscriptionFromText('fixture', 'paste', pasted.record.id);
+  for (const result of [added, pasted, replaced]) {
+    assert.equal(result.ok, true);
+    assert.equal(result.registrySaveFailed, true);
+    assert.match(result.error, /订阅信息.*保存/);
+    assert.doesNotMatch(result.error, /private/);
+    assert.ok(disk.has(subs.cachePath(result.record.id)));
+  }
+  failing = false;
+  const duplicate = await subs.addSubscriptionFromUrl(address, 'link');
+  assert.equal(duplicate.registrySaveFailed, undefined);
+  assert.equal(duplicate.record.id, added.record.id);
+  assert.equal(fetches, 1);
+  assert.equal(JSON.parse(stored.get(KEY_REGISTRY)).length, 2);
+});
+test('a late registry failure cannot turn a superseded slot into a fresh update or a pending retry', async () => {
+  for (const batch of [false, true]) {
+    const subs = subscriptions('first');
+    await subs.init();
+    const pending = deferred();
+    let calls = 0;
+    subs.prefs = { async putStringDurable() {
+      if (++calls <= 2) { await pending.promise; throw Error('old write'); }
+    } };
+    let fetches = 0;
+    SubscriptionLoader.fetchAndParse = async () => response('revision' + ++fetches);
+    const old = batch ? subs.refreshAllSubscriptions(1) : subs.refreshSubscription('first');
+    await settle();
+    assert.equal(calls, 2);
+    const current = await subs.refreshSubscription('first');
+    assert.equal(current.ok, true);
+    assert.equal(current.registrySaveFailed, undefined);
+    pending.resolve();
+    const result = await old;
+    if (batch) assert.equal(result.succeeded, 0);
+    else assert.equal(result.ok, false);
+    assert.equal(result.registrySaveFailed, undefined);
+    assert.equal(subs.registrySavePending, false);
+    assert.equal(subs.dataCache.get('first').proxies[0].name, 'revision2');
+  }
+});
+test('retry does not re-register a provider while its removal is awaiting acknowledgement', async () => {
+  const subs = subscriptions('first');
+  await subs.init();
+  const pending = deferred();
+  const snapshots = [];
+  let failing = true;
+  subs.prefs = { async putStringDurable(key, value) {
+    if (failing) throw Error('fixture');
+    if (key === KEY_REGISTRY) snapshots.push(JSON.parse(value).map(row => row.id));
+    await pending.promise;
+  } };
+  SubscriptionLoader.fetchAndParse = async () => response('fresh');
+  assert.equal((await subs.refreshSubscription('first')).registrySaveFailed, true);
+  failing = false;
+  const removal = subs.remove('first');
+  await settle();
+  SubscriptionUpdater.lastCheckAt = 0;
+  const update = SubscriptionUpdater.maybeUpdate(subs, () => false, async () => true);
+  await settle();
+  pending.resolve();
+  await Promise.all([removal, update]);
+  SubscriptionUpdater.lastCheckAt = 0;
+  assert.deepEqual(snapshots, [[]]);
+  assert.equal(subs.registrySavePending, false);
+});
+test('a direct refresh of a pasted record cannot supersede its pending re-import', async () => {
+  const subs = subscriptions('paste');
+  await subs.init();
+  subs.records[0].url = '';
+  const pending = deferred();
+  SubscriptionLoader.parsePasted = () => pending.promise;
+  const replacing = subs.addSubscriptionFromText('fixture', 'paste', 'paste');
+  await settle();
+  assert.equal((await subs.refreshSubscription('paste')).ok, false);
+  pending.resolve(response('replacement'));
+  assert.equal((await replacing).ok, true);
 });
 test('deletion during URL decryption prevents dispatch, publication and stale pool reads', async () => {
   const subs = subscriptions('one', 'two');
