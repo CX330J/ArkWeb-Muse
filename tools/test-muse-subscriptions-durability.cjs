@@ -144,19 +144,22 @@ async function test(name, body) {
     assert.equal(events.some(event => event.startsWith('unlink:')), false);
   });
 
-  await test('stores without durable writes still persist before cache deletion', async () => {
-    const events = [];
-    const prefs = {
-      async putString(key) { events.push('persist:' + key); }
-    };
-    const subscriptions = makeSubscriptions(prefs, events);
-
-    await subscriptions.remove('removed');
-
-    const firstUnlink = events.findIndex(event => event.startsWith('unlink:'));
-    assert.ok(firstUnlink >= 0);
-    assert.ok(events.indexOf('persist:' + KEY_REGISTRY) < firstUnlink);
-    assert.ok(events.indexOf('persist:' + KEY_ACTIVE_ID) < firstUnlink);
+  await test('missing and buffered-only stores cannot stage a deletion or invalidate either cache', async () => {
+    for (const buffered of [true, false]) {
+      const events = [];
+      const prefs = buffered ? { async putString(key) { events.push('persist:' + key); } } : null;
+      const subscriptions = makeSubscriptions(prefs, events);
+      await subscriptions.remove('missing');
+      await assert.rejects(subscriptions.remove('removed'), /not persisted/);
+      assert.deepEqual(events, []);
+      assert.equal(subscriptions.getActiveId(), 'removed');
+      assert.deepEqual(subscriptions.list().map(record => record.id), ['removed', 'kept']);
+      assert.equal(subscriptions.dataCache.has('removed'), true);
+      assert.equal(subscriptions.encryptedUrls.has('removed'), true);
+      assert.equal(subscriptions.requestGenerations.get('removed'), 4);
+      assert.equal(subscriptions.registrySavePending, false);
+      assert.equal(subscriptions.pendingRemovals.size, 0);
+    }
   });
 
   await test('info-only refresh preserves the last-known-good cache and metadata', async () => {

@@ -221,11 +221,18 @@ test('provider SSRF/IP rejection precedes dispatch and provider handoff stays cl
   normalize = input => ({ ok: true, yaml: input.body, providers: [] });
 });
 
-test('remove during disk read cannot publish data, resurrect files or warm a parsed sibling', async () => {
-  const subs = new Subscriptions(null, '/fixture', log);
+async function removableSubscription(directory) {
+  const stored = new Map();
+  const subs = new Subscriptions({ getString: (key, fallback) => stored.get(key) ?? fallback,
+    async putStringDurable(key, value) { stored.set(key, value); } }, directory, log);
   await subs.init();
   subs.records = [{ id: 'one', name: 'fixture', url: '', enabled: true }];
   subs.activeId = 'one';
+  return subs;
+}
+
+test('remove during disk read cannot publish data, resurrect files or warm a parsed sibling', async () => {
+  const subs = await removableSubscription('/fixture');
   const path = subs.cachePath('one');
   disk.set(path, yaml);
   const pending = deferred(), entered = deferred(), readText = io.readText;
@@ -260,10 +267,7 @@ test('independent port saves start together and settle only after both writes', 
 });
 
 test('remove waits for an in-flight rename and cannot leave a late raw or parsed file', async () => {
-  const subs = new Subscriptions(null, '/rename-race', log);
-  await subs.init();
-  subs.records = [{ id: 'one', name: 'fixture', url: '', enabled: true }];
-  subs.activeId = 'one';
+  const subs = await removableSubscription('/rename-race');
   subs.beginRequest('one');
   const entered = deferred(), pending = deferred(), rename = io.rename;
   const path = subs.cachePath('one');

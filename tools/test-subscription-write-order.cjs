@@ -996,9 +996,32 @@ test('a direct refresh of a pasted record cannot supersede its pending re-import
   pending.resolve(response('replacement'));
   assert.equal((await replacing).ok, true);
 });
+test('a rejected buffered deletion retains both files and any earlier pending save across retry and restart', async () => {
+  const { subs, persisted, snapshots, release } = await heldRegistry('A', 'B');
+  release();
+  const durable = subs.prefs;
+  const buffered = new Map();
+  subs.prefs = { async putString(key, value) { buffered.set(key, value); } };
+  assert.equal((await subs.refreshSubscription('A')).registrySaveFailed, true);
+  const prior = new Map(buffered);
+  const files = [subs.cachePath('A'), subs.parsedCachePath('A')];
+  const contents = files.map(name => disk.get(name));
+  assert.ok(contents.every(Boolean));
+  await assert.rejects(subs.remove('A'), /not persisted/);
+  assert.deepEqual(buffered, prior);
+  assert.equal(subs.registrySavePending, true);
+  assert.deepEqual(files.map(name => disk.get(name)), contents);
+  subs.prefs = durable;
+  assert.equal(await subs.retryPendingRegistrySave(), true);
+  assert.equal(snapshots.length, 1);
+  await assertRestored(subs, persisted, ['A', 'B'], 'A');
+  await subs.remove('A');
+  await assertRestored(subs, persisted, ['B'], 'B');
+  assert.ok(files.every(name => !disk.has(name)));
+});
 test('deletion during URL decryption prevents dispatch, publication and stale pool reads', async () => {
-  const subs = subscriptions('one', 'two');
-  await subs.init();
+  const { subs, release } = await heldRegistry('one', 'two');
+  release();
   subs.dataCache.set('one', parsed('old'));
   subs.dataCache.set('two', parsed('remaining'));
   await subs.getPooledData();
@@ -1152,8 +1175,8 @@ test('pending removal suppresses new network dispatch even before its registry t
   await assertRestored(subs, persisted, ['B'], 'B');
 });
 test('a re-import cannot race another import or resurrect a deleted target', async () => {
-  const subs = subscriptions('paste');
-  await subs.init();
+  const { subs, release } = await heldRegistry('paste');
+  release();
   subs.records[0].url = '';
   const gate = deferred();
   SubscriptionLoader.parsePasted = () => gate.promise;

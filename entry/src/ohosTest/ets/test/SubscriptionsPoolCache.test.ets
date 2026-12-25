@@ -46,6 +46,10 @@ class MemoryPrefs implements IPreferencesStore {
     return Promise.resolve();
   }
 
+  putStringDurable(key: string, value: string): Promise<void> {
+    return this.putString(key, value);
+  }
+
   getNumber(key: string, fallback: number): number {
     return this.numbers.has(key) ? this.numbers.get(key)! : fallback;
   }

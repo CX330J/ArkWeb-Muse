@@ -17,7 +17,7 @@ const { root, log, kit, callbacks, timers, ticks, WebEgressGate, NetworkWatcher,
 const load = name => require(path.join(root, 'proxy', name + '.ets'));
 const { createDefaultAutomationConfig, UNKNOWN_WIFI_HOLD_LABEL } = load('core/NetworkAutoRuleEngine');
 const { computeProxyGateView, computePoolSignature } = load('core/ProxyRecoveryPolicy');
-const { Subscriptions } = load('subscription/Subscriptions');
+const { Subscriptions, KEY_REGISTRY, KEY_ACTIVE_ID } = load('subscription/Subscriptions');
 const { SubscriptionLoader } = load('subscription/SubscriptionLoader');
 const { LatencyHealthController } = load('core/ProxyRankingPolicy');
 const { PoolTier, FAILOVER_MAX_CANDIDATES } = load('chain/StickyHealthController');
@@ -118,11 +118,11 @@ const node = name => ({ name, type: 'ss', server: 'proxy.example.org', port: 443
 const parsed = name => ({ proxies: [node(name)], groups: [], rules: [], ruleProviders: [] });
 const response = name => ({ ok: true, rawYaml: 'proxies: [' + name + ']', data: parsed(name), updateIntervalHours: 6 });
 function subscriptions(...ids) {
-  const subs = new Subscriptions(null, '/offline', log);
-  subs.records = ids.map(id => ({ id, name: id, url: 'https://fixture.invalid/' + id,
+  const records = ids.map(id => ({ id, name: id, url: 'https://fixture.invalid/' + id,
     enabled: true, updatedAt: 0, nodeCount: 0 }));
-  subs.activeId = ids[0];
-  return subs;
+  const stored = new Map([[KEY_REGISTRY, JSON.stringify(records)], [KEY_ACTIVE_ID, ids[0]]]);
+  return new Subscriptions({ getString: (key, fallback) => stored.get(key) ?? fallback,
+    async putStringDurable(key, value) { stored.set(key, value); } }, '/offline', log);
 }
 test('P1-2 removed provider cannot write YAML or parsed cache from a late response', async () => {
   const subs = subscriptions('one');

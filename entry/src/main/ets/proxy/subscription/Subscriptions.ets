@@ -1538,13 +1538,14 @@ export class Subscriptions {
     const result: RegistryWrite = await this.queueRegistry(async (): Promise<RegistryWrite> => {
       const next: Array<SubscriptionRecord> = this.records.filter((row: SubscriptionRecord) => row.id !== id);
       if (next.length === this.records.length) { return RegistryWrite.SKIPPED; }
+      if (this.prefs === null || this.prefs.putStringDurable === undefined) { return RegistryWrite.FAILED; }
       const active: string = this.activeId === id ? (next.length > 0 ? next[0].id : '') : this.activeId;
       const saved: RegistryWrite = await this.saveRegistry(next, active);
       if (saved === RegistryWrite.PARTIAL) {
         await this.saveRegistry(this.records, this.activeId);
         return RegistryWrite.FAILED;
       }
-      if (saved === RegistryWrite.FAILED) { return saved; }
+      if (saved !== RegistryWrite.DURABLE) { return RegistryWrite.FAILED; }
       this.requestGenerations.delete(id);
       this.publications.delete(id);
       this.records = next;
@@ -1557,7 +1558,7 @@ export class Subscriptions {
       return saved;
     });
     if (result === RegistryWrite.SKIPPED) { return; }
-    if (result === RegistryWrite.FAILED) { throw new Error('Subscription removal was not persisted'); }
+    if (result !== RegistryWrite.DURABLE) { throw new Error('Subscription removal was not persisted'); }
     // Wait behind any in-flight rename for each path. A deleted provider must
     // not reappear if a background serialization finishes after removal.
     await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
