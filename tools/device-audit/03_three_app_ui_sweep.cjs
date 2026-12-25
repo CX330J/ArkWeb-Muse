@@ -20,7 +20,7 @@ const MODULE_ID = '03_ui_sweep';
 function textValueSet(root) {
   const values = new Set();
   for (const entry of lib.walkLayout(root)) {
-    if (entry.inWeb) continue;
+    if (entry.inWeb || !entry.visible) continue;
     for (const value of lib.textOf(entry.attributes)) {
       values.add(value);
     }
@@ -51,10 +51,10 @@ async function ensureVisible(hdc, screen, state, matcher, maxSwipes) {
     const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
     await lib.swipe(hdc, width * 0.5, height * 0.72, width * 0.5, height * 0.36, 1100);
     await lib.wait(420);
-    const dump = await lib.safeDumpLayout(hdc, null);
-    if (dump.root) {
-      current = { root: dump.root, summary: lib.summarizeLayout(dump.root) };
-    }
+    const bundle = state.summary.bundle;
+    const dump = await lib.safeDumpLayout(hdc, bundle);
+    if (!dump.root) throw new lib.AuditError('LAYOUT_UNAVAILABLE');
+    current = { root: dump.root, summary: lib.summarizeLayout(dump.root, { bundle }) };
   }
   return { node: null, state: current, swipes: limit };
 }
@@ -100,7 +100,10 @@ async function runOneApp(app, context) {
   let state = null;
   async function refresh() {
     const dump = await lib.safeDumpLayout(hdc, app.bundle);
-    if (!dump.root) return null;
+    if (!dump.root) {
+      if (state) throw new lib.AuditError('LAYOUT_UNAVAILABLE');
+      return null;
+    }
     state = { root: dump.root, summary: lib.summarizeLayout(dump.root, { bundle: app.bundle }) };
     return state;
   }
@@ -113,7 +116,7 @@ async function runOneApp(app, context) {
 
   async function tapAndSettle(node) {
     const tapAt = Date.now();
-    await lib.clickNode(hdc, node);
+    if (!node || !await lib.clickNode(hdc, node)) throw new lib.AuditError('ACTION_UNAVAILABLE');
     await lib.wait(1000);
     await refresh();
     return { status: state ? 'settled' : 'layout-unavailable', tapToSettleMs: Date.now() - tapAt };
@@ -137,7 +140,7 @@ async function runOneApp(app, context) {
     if (!record.hub.hubOpened) {
       // Strict proxy gate exposes only `代理设置`; it opens the Control Hub
       // PROXY tab natively and is safe to exercise.
-      const gateButton = lib.findNodeByText(state.root, /^代理设置$/);
+      const gateButton = lib.findNodeByText(state.root, /^(?:打开)?代理设置$/);
       if (gateButton) {
         record.hub.gateEntry = 'proxy-gate-button';
         await tapAndSettle(gateButton);
@@ -212,6 +215,30 @@ async function runOneApp(app, context) {
         return { entry: entry, expandedValues: expandedValues };
       }
 
+      async function museDrawer(header) {
+        const match = value => header.open.test(value) || header.close.test(value);
+        const located = await ensureVisible(hdc, screen, state, match, 6);
+        state = located.state;
+        const diagnostics = header === lib.MUSE_DRAWERS.diagnostics;
+        const before = diagnostics ? textValueSet(state.root) : null;
+        let after;
+        const control = await lib.checkDrawer(header, located.node, () => state.root, async node => {
+          const transition = await tapAndSettle(node);
+          if (diagnostics && !after) after = textValueSet(state.root);
+          return transition;
+        });
+        if (control.stateChanged) control.status = 'settled';
+        record.controls.push(control);
+        if (diagnostics && control.stateChanged) {
+          const [open, closed] = control.initiallyExpanded ? [before, after] : [after, before];
+          const extra = [...open].filter(value => !closed.has(value));
+          const findings = scanPii(extra);
+          const visible = extra.some(value => value.startsWith('仅本地记录脱敏事件与耗时'));
+          record.diagnostics = { entriesVisible: extra.length, piiPatternsDetected: findings,
+            zeroPii: visible ? findings.length === 0 : lib.UNAVAILABLE, sanitizedCopyLinePresent: visible };
+        }
+      }
+
       // ---- 多开账号 tab ----
       const accountsTab = await visitTab('多开账号');
       if (accountsTab) {
@@ -221,20 +248,32 @@ async function runOneApp(app, context) {
           controlsExpected: accountControls.length,
           complete: Boolean(lib.findNodeByText(state.root, /新建独立美区账号|打开无痕会话|打开通用设置|通用设置|暂无账号/))
         };
+        if (app.id === 'muse') {
+          await tapAndSettle(lib.findNodeByText(state.root, '打开通用设置'));
+          if (!lib.findNodeByText(state.root, '返回多开账号')) throw new lib.AuditError('SETTINGS_UNCONFIRMED');
+          await museDrawer(lib.MUSE_DRAWERS.diagnostics);
+          await tapAndSettle(lib.findNodeByText(state.root, '返回多开账号'));
+          if (!lib.findNodeByText(state.root, '打开通用设置')) throw new lib.AuditError('RETURN_UNCONFIRMED');
+        }
       }
 
       // ---- 代理网络 tab ----
       const proxyTab = await visitTab('代理网络');
       if (proxyTab) {
-        await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则(?: ▾)?|收起(?: ▴)?)$/, /^网络切换$/);
+        if (app.id === 'muse') {
+          await museDrawer(lib.MUSE_DRAWERS.network);
+          await museDrawer(lib.MUSE_DRAWERS.schedule);
+        } else {
+          await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则(?: ▾)?|收起(?: ▴)?)$/, /^网络切换$/);
+          await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动切换|自动测速间隔/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$/);
+        }
         const networkValues = [...textValueSet(state.root)].join('\n');
         record.networkSwitch = {
           manualOverrideHintPresent: /手动操作优先|已手动覆盖/.test(networkValues),
           manualOverridePolicy: 'detected-only'
         };
-        await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动切换|自动测速间隔/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$/);
         const diagBefore = textValueSet(state.root);
-        const diag = await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
+        const diag = app.id === 'muse' ? null : await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
         if (diag) {
           const newValues = [...diag.expandedValues].filter(value => !diagBefore.has(value));
           record.diagnostics = {
@@ -244,18 +283,25 @@ async function runOneApp(app, context) {
             sanitizedCopyLinePresent: newValues.some(value => value.indexOf('仅本地记录脱敏事件与耗时') >= 0)
           };
         }
-        const nodeLocated = await ensureVisible(hdc, screen, state, /^节点列表/, 10);
+        const nodeHeader = app.id === 'muse' ? value => lib.MUSE_DRAWERS.nodes.open.test(value) || lib.MUSE_DRAWERS.nodes.close.test(value) : /^节点列表/;
+        const nodeLocated = await ensureVisible(hdc, screen, state, nodeHeader, 10);
         if (nodeLocated.node) {
           state = nodeLocated.state;
-          let action = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || nodeLocated.node;
+          const nodeAction = () => app.id === 'muse'
+            ? lib.findNodeByText(state.root, nodeHeader)
+            : lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || lib.findNodeByText(state.root, /^节点列表/);
+          let action = nodeAction();
+          if (!action) throw new lib.AuditError('NODE_HEADER_UNAVAILABLE');
           const actionText = lib.textOf(action.attributes || {}).join(' ');
-          if (/收起|▴/.test(actionText)) {
+          const wasOpen = /收起|▴/.test(actionText);
+          if (wasOpen) {
             // Normalize a previously expanded drawer before measuring expansion.
             await tapAndSettle(action);
-            action = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || action;
+            action = nodeAction();
+            if (!action || /收起|▴/.test(lib.textOf(action.attributes).join(' '))) throw new lib.AuditError('NODE_COLLAPSE_UNCONFIRMED');
           }
           const expand = await tapAndSettle(action);
-          const actionAfterExpand = lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/);
+          const actionAfterExpand = nodeAction();
           const expandedAtTap = /收起|▴/.test(lib.textOf((actionAfterExpand || action).attributes || {}).join(' ')) ||
             lib.countLabelsMatching(state.summary, label => /搜索节点|仅看可用|地区筛选/.test(label)) > 0;
           const valuesAtExpand = [...textValueSet(state.root)];
@@ -278,11 +324,17 @@ async function runOneApp(app, context) {
           const regionFilterCount = values.filter(value => /^地区筛选 /.test(value)).length;
           const latencyPillCount = values.filter(value => /^测速节点 |^节点 .*延迟 /.test(value)).length;
           const expanded = expandedAtTap || search || availableOnly || regionFilterCount > 0;
+          let collapsed = lib.UNAVAILABLE;
+          if (app.id === 'muse' && !wasOpen) {
+            const close = lib.findNodeByText(state.root, lib.MUSE_DRAWERS.nodes.close);
+            if (close) await tapAndSettle(close);
+            collapsed = Boolean(close && lib.findNodeByText(state.root, lib.MUSE_DRAWERS.nodes.open));
+          }
           record.controls.push({
             id: 'node-list',
-            status: expand.status,
+            status: collapsed === false ? 'restore-unconfirmed' : expand.status,
             expanded: expanded,
-            collapsed: lib.UNAVAILABLE,
+            collapsed,
             tapToSettleMs: expand.tapToSettleMs
           });
           record.nodeList = {
@@ -370,7 +422,7 @@ async function runOneApp(app, context) {
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
   if (record.status === 'running') {
     const gaps = record.controls.filter(item => item.status !== 'settled').length +
-      (record.hub.hubOpened ? 0 : 1) + record.newFaultlogs.length +
+      (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + record.newFaultlogs.length +
       (record.accounts && record.accounts.complete === false ? 1 : 0) +
       (record.diagnostics && record.diagnostics.zeroPii === false ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
@@ -473,7 +525,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run: run };
+module.exports = { id: MODULE_ID, run, runOneApp };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

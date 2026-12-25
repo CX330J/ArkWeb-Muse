@@ -33,6 +33,12 @@ const APPS = Object.freeze({
   gemini: Object.freeze({ id: 'gemini', bundle: 'com.arkweb.gemini', ability: 'EntryAbility', windowHint: 'gemini0', label: 'Gemini' })
 });
 const APP_ORDER = Object.freeze(['muse', 'chatgpt', 'gemini']);
+const MUSE_DRAWERS = Object.freeze({
+  diagnostics: { id: 'diagnostics', label: '本地诊断日志', open: /^查看本地诊断日志$/, close: /^收起本地诊断日志$/ },
+  network: { id: 'network-switch', label: '网络切换', open: /^展开网络自动切换规则$/, close: /^收起网络自动切换设置$/ },
+  schedule: { id: 'auto-schedule', label: '自动切换', open: /^自动切换，.*，调整$/, close: /^自动切换，.*，收起$/ },
+  nodes: { id: 'node-list', label: '节点列表', open: /^展开节点列表，共\d+个节点$/, close: /^收起节点列表，共\d+个节点$/ }
+});
 
 const UNAVAILABLE = 'unavailable';
 
@@ -1236,6 +1242,26 @@ function findNodeByText(root, matcher) {
   return entries.length > 0 ? entries[0] : null;
 }
 
+async function checkDrawer(header, node, root, toggle) {
+  const result = { id: header.id, label: header.label, status: 'header-not-found', stateChanged: false };
+  if (!node) return result;
+  const find = matcher => findNodeByText(root(), matcher);
+  const wasOpen = Boolean(find(header.close));
+  const next = wasOpen ? header.open : header.close;
+  const original = wasOpen ? header.close : header.open;
+  result.status = 'state-not-confirmed';
+  if (find(next) || !find(original)) return result;
+  const first = await toggle(node, !wasOpen);
+  result.tapToSettleMs = first.tapToSettleMs;
+  result.initiallyExpanded = wasOpen;
+  const inverse = find(next);
+  if (!inverse || find(original)) return result;
+  const second = await toggle(inverse, wasOpen);
+  result.stateChanged = Boolean(first.status === 'settled' && second.status === 'settled' && find(original) && !find(next));
+  if (result.stateChanged) result.status = 'exercised';
+  return result;
+}
+
 function findAllNodesByText(root, matcher) {
   const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
   return findNodes(root, entry => !entry.inWeb && textOf(entry.attributes).some(test));
@@ -1481,6 +1507,7 @@ module.exports = {
   REPO_ROOT,
   APPS,
   APP_ORDER,
+  MUSE_DRAWERS,
   UNAVAILABLE,
   AuditError,
   wait,
@@ -1543,6 +1570,7 @@ module.exports = {
   findNodes,
   findNodeByText,
   findAllNodesByText,
+  checkDrawer,
   findCapsuleNode,
   doubleTapCapsule,
   findRowAction,

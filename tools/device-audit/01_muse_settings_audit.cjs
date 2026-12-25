@@ -24,12 +24,7 @@ const SETTINGS_CHILD_LABELS = [
   '通用', '账户', '账号', '外观', '显示', '通知', '隐私', '安全', '关于',
   'General', 'Account', 'Appearance', 'Notifications', 'Privacy', 'About'
 ];
-const DIAGNOSTICS = { id: 'diagnostics', label: '本地诊断日志', open: /^查看本地诊断日志$/, close: /^收起本地诊断日志$/ };
-const CONTROL_HEADERS = [
-  { id: 'network-switch', label: '网络切换', open: /^展开网络自动切换规则$/, close: /^收起网络自动切换设置$/ },
-  { id: 'auto-schedule', label: '自动切换', open: /^自动切换，.*，调整$/, close: /^自动切换，.*，收起$/ },
-  { id: 'node-list', label: '节点列表', open: /^展开节点列表，共\d+个节点$/, close: /^收起节点列表，共\d+个节点$/ }
-];
+const CONTROL_HEADERS = [lib.MUSE_DRAWERS.network, lib.MUSE_DRAWERS.schedule, lib.MUSE_DRAWERS.nodes];
 
 function webAction(root, label) {
   const matches = lib.findNodes(root, entry => entry.inWeb && !entry.isWebRoot &&
@@ -234,12 +229,6 @@ async function run(context) {
 
   async function exerciseDrawer(header, parent) {
     const located = await ensureTextVisible(value => header.open.test(value) || header.close.test(value), 6);
-    const record = { id: header.id, label: header.label, status: 'header-not-found', stateChanged: false };
-    result.controls.push(record);
-    if (!located.node) return;
-    const initiallyExpanded = Boolean(lib.findNodeByText(last.root, header.close));
-    const next = initiallyExpanded ? header.open : header.close;
-    const original = initiallyExpanded ? header.close : header.open;
     const toggle = async (node, opening) => {
       const direction = opening ? 'expand' : 'collapse';
       const child = parent + '+' + header.id;
@@ -248,16 +237,8 @@ async function run(context) {
         track: 'drawer', control: header.id, direction
       });
     };
-    const first = await toggle(located.node, !initiallyExpanded);
-    record.tapToSettleMs = first.tapToSettleMs;
-    record.initiallyExpanded = initiallyExpanded;
-    record.status = 'state-not-confirmed';
-    const inverse = last && lib.findNodeByText(last.root, next);
-    if (!inverse || lib.findNodeByText(last.root, original)) return;
-    const second = await toggle(inverse, initiallyExpanded);
-    record.stateChanged = Boolean(first.status === 'settled' && second.status === 'settled' && last &&
-      lib.findNodeByText(last.root, original) && !lib.findNodeByText(last.root, next));
-    if (record.stateChanged) record.status = 'exercised';
+    const control = await lib.checkDrawer(header, located.node, () => last?.root, toggle);
+    result.controls.push(control);
   }
 
   async function ensureTextVisible(matcher, maxSwipes) {
@@ -416,7 +397,7 @@ async function run(context) {
             !lib.findNodeByText(last.root, /^打开通用设置$/)) {
           track.levelsReached = 2;
           track.status = 'reached-2';
-          await exerciseDrawer(DIAGNOSTICS, 'general-settings');
+          await exerciseDrawer(lib.MUSE_DRAWERS.diagnostics, 'general-settings');
           const button = last && lib.findNodeByText(last.root, /^返回多开账号$/);
           const back = await transitionTo('native-settings-back', button, {
             fromLevel: 'general-settings', toLevel: 'accounts-tab', track: 'native-settings', direction: 'back'
