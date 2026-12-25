@@ -14,7 +14,7 @@ const { root, kit, log, ts } = harness.exports;
 const load = name => require(path.join(root, 'proxy', name + '.ets'));
 kit['@kit.ArkData'] = { preferences: {} };
 const { PreferencesStore } = require(path.join(root, 'core/storage/PreferencesStore.ets'));
-const { Subscriptions, KEY_REGISTRY, KEY_ACTIVE_ID } = load('subscription/Subscriptions');
+const { Subscriptions, SubscriptionActivation, KEY_REGISTRY, KEY_ACTIVE_ID } = load('subscription/Subscriptions');
 const { SubscriptionUpdater, SUBSCRIPTION_CHECK_IDLE_TTL_MS } = load('subscription/SubscriptionUpdater');
 const { SubscriptionLoader } = load('subscription/SubscriptionLoader');
 function coordinator(subs, names, bindings = {}) {
@@ -489,7 +489,6 @@ function activationSubject(subs) {
 }
 test('missing activation targets return SKIPPED without a write or a pending retry', async () => {
   const { subs, snapshots, release } = await heldRegistry('A');
-  const { SubscriptionActivation } = load('subscription/Subscriptions');
   release();
   for (const staleId of ['', 'removed', 'a']) {
     assert.equal(await subs.setActive(staleId), SubscriptionActivation.SKIPPED);
@@ -793,33 +792,48 @@ async function checkRegistryInterleavings(faultMasks) {
         persisted.set(key, value);
       } };
       SubscriptionLoader.fetchAndParse = async () => response('fresh');
-      let removed = false;
+      const scenario = `${order.join(' -> ')}, failure mask ${failedWrites}`;
+      let expectedWrites = 0;
+      let shouldRemove = false;
       const tasks = [];
       for (const action of order) {
+        const failedKeys = (failedWrites >> expectedWrites) & 3;
+        expectedWrites += 2;
         if (action === 'remove') {
-          tasks.push(subs.remove('A').then(() => { removed = true; }, error => assert.match(error.message, /not persisted/)));
+          shouldRemove = failedKeys === 0;
+          if (failedKeys === 1 || failedKeys === 2) expectedWrites += 2;
+          const removal = subs.remove('A');
+          tasks.push(shouldRemove ? removal : assert.rejects(removal, /not persisted/, scenario));
         } else if (action === 'refresh') {
-          tasks.push(subs.refreshSubscription('B').then(result => assert.equal(result.ok, true)));
+          tasks.push(subs.refreshSubscription('B').then(result => {
+            assert.equal(result.ok, true, scenario);
+            assert.equal(result.registrySaveFailed === true, failedKeys !== 0, scenario);
+          }));
         } else {
-          tasks.push(subs.setActive('C'));
+          const expected = failedKeys === 0 ? SubscriptionActivation.DURABLE : SubscriptionActivation.SESSION_ONLY;
+          tasks.push(subs.setActive('C').then(result => assert.equal(result, expected, scenario)));
         }
         await settle();
         assert.equal(keys.length, 2);
       }
       first.resolve();
       await Promise.all(tasks);
-      assert.ok(keys.length === 6 || keys.length === 8);
-      if (subs.registrySavePending) {
-        const retryFails = ((failedWrites >> keys.length) & 3) !== 0;
+      assert.equal(keys.length, expectedWrites, scenario);
+      const pending = ((failedWrites >> (expectedWrites - 2)) & 3) !== 0;
+      assert.equal(subs.registrySavePending, pending, scenario);
+      if (pending) {
+        const retryFails = ((failedWrites >> expectedWrites) & 3) !== 0;
         assert.equal(await subs.retryPendingRegistrySave(), !retryFails);
         assert.equal(subs.registrySavePending, retryFails);
         if (retryFails) assert.equal(await subs.retryPendingRegistrySave(), true);
+        expectedWrites += retryFails ? 4 : 2;
       }
+      assert.equal(keys.length, expectedWrites, scenario);
       assert.equal(subs.registrySavePending, false);
       assert.equal(subs.registryWrite, null);
       assert.equal(subs.pendingRemovals.size, 0);
       assert.deepEqual(keys, Array(keys.length / 2).fill([KEY_REGISTRY, KEY_ACTIVE_ID]).flat());
-      await assertRestored(subs, persisted, removed ? ['B', 'C'] : ['A', 'B', 'C'], 'C');
+      await assertRestored(subs, persisted, shouldRemove ? ['B', 'C'] : ['A', 'B', 'C'], 'C');
       checked++;
     }
   }
