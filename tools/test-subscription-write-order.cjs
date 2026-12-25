@@ -60,6 +60,7 @@ async function heldRegistry(...ids) {
   const memory = new Map([[KEY_REGISTRY, JSON.stringify(subs.list())], [KEY_ACTIVE_ID, subs.getActiveId()]]);
   const persisted = new Map(memory);
   const snapshots = [];
+  const failedFlushes = new Set();
   const first = deferred();
   prefs.store = {
     getSync: (key, fallback) => memory.get(key) ?? fallback, hasSync: key => memory.has(key),
@@ -68,12 +69,13 @@ async function heldRegistry(...ids) {
       const snapshot = new Map(memory);
       snapshots.push(snapshot);
       if (snapshots.length === 1) await first.promise;
+      if (failedFlushes.has(snapshots.length)) throw Error('flush failed');
       for (const [key, value] of snapshot) persisted.set(key, value);
     }
   };
   subs.prefs = prefs;
   SubscriptionLoader.fetchAndParse = async () => response('fresh');
-  return { subs, snapshots, release: first.resolve, persisted };
+  return { subs, snapshots, release: first.resolve, persisted, failedFlushes };
 }
 async function assertRestored(subs, persisted, ids, activeId) {
   const restored = new Subscriptions({ getString: (key, fallback) => persisted.get(key) ?? fallback }, '/offline', log);
@@ -360,6 +362,114 @@ test('concurrent registry snapshots serialize so an older write cannot overwrite
   assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].updatedAt, 2);
   assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].urlEncrypted, 'fixture-cipher');
   assert.equal(persisted.get(KEY_ACTIVE_ID), 'new');
+});
+test('two failed shared flushes retain the refreshed timestamp and the rejected removal for retry', async () => {
+  const { subs, release, persisted, failedFlushes, snapshots } = await heldRegistry('A', 'B');
+  failedFlushes.add(1);
+  failedFlushes.add(2);
+  const refresh = subs.refreshSubscription('B');
+  await settle();
+  const removal = assert.rejects(subs.remove('A'), /not persisted/);
+  await settle();
+  release();
+  await removal;
+  assert.equal((await refresh).registrySaveFailed, true);
+  assert.equal(snapshots.length, 2);
+  assert.ok(subs.list()[1].updatedAt > 0);
+  assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[1].updatedAt, 0);
+  assert.equal(subs.registrySavePending, true);
+  assert.equal(await subs.retryPendingRegistrySave(), true);
+  assert.equal(snapshots.length, 3);
+  assert.equal(subs.registrySavePending, false);
+  await assertRestored(subs, persisted, ['A', 'B'], 'A');
+});
+async function checkRegistryPair(refreshFailures, removalFailures, order) {
+  const subs = subscriptions('A', 'B');
+  await subs.init();
+  const persisted = new Map([[KEY_REGISTRY, JSON.stringify(subs.list())], [KEY_ACTIVE_ID, 'A']]);
+  const keys = [KEY_REGISTRY, KEY_ACTIVE_ID];
+  const calls = [];
+  const failures = [refreshFailures, removalFailures];
+  subs.prefs = { async putStringDurable(key, value) {
+    const round = Math.floor(calls.length / 2);
+    const gate = deferred();
+    calls.push({ key, value, release: gate.resolve });
+    if (round < failures.length) {
+      await gate.promise;
+      if (failures[round].includes(key)) throw Error('fixture');
+    }
+    persisted.set(key, value);
+  } };
+  SubscriptionLoader.fetchAndParse = async () => response('fresh');
+  disk.set(subs.cachePath('A'), 'old');
+  subs.dataCache.set('A', parsed('old'));
+  const refresh = subs.refreshSubscription('B');
+  await settle();
+  const removal = subs.remove('A').then(() => true, error => {
+    assert.match(error.message, /not persisted/);
+    return false;
+  });
+  for (const round of [0, 1]) {
+    await settle();
+    const pair = calls.slice(round * 2);
+    assert.deepEqual(pair.map(call => call.key), keys);
+    assert.deepEqual(JSON.parse(pair[0].value).map(row => row.id), round === 0 ? ['A', 'B'] : ['B']);
+    assert.equal(pair[1].value, round === 0 ? 'A' : 'B');
+    pair[order[0]].release();
+    await settle();
+    assert.equal(calls.length, (round + 1) * 2, 'a half-settled pair still owns the queue');
+    assert.equal(subs.getActiveId(), 'A');
+    assert.equal(disk.has(subs.cachePath('A')), true);
+    pair[order[1]].release();
+  }
+  const removed = removalFailures.length === 0;
+  assert.equal(await removal, removed);
+  assert.equal((await refresh).registrySaveFailed === true, refreshFailures.length !== 0);
+  assert.equal(subs.dataCache.has('A'), !removed);
+  assert.equal(disk.has(subs.cachePath('A')), !removed);
+  assert.equal(calls.length, removalFailures.length === 1 ? 6 : 4);
+  assert.equal(subs.registrySavePending, removalFailures.length === 2);
+  if (subs.registrySavePending) assert.equal(await subs.retryPendingRegistrySave(), true);
+  assert.equal(calls.length, removed ? 4 : 6);
+  assert.equal(subs.registrySavePending, false);
+  await assertRestored(subs, persisted, removed ? ['B'] : ['A', 'B'], removed ? 'B' : 'A');
+}
+test('32 independent two-key combinations: refresh B then delete A, four outcomes per pair, both completion orders', async () => {
+  const outcomes = [[], [KEY_REGISTRY], [KEY_ACTIVE_ID], [KEY_REGISTRY, KEY_ACTIVE_ID]];
+  let checked = 0;
+  for (const refresh of outcomes) {
+    for (const removal of outcomes) {
+      for (const order of [[0, 1], [1, 0]]) {
+        disk.clear();
+        await checkRegistryPair(refresh, removal, order);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 32);
+});
+test('failed compensation retains both caches and retries the live pair, not the rejected deletion', async () => {
+  for (const failedKey of [KEY_REGISTRY, KEY_ACTIVE_ID]) {
+    const subs = subscriptions('A', 'B');
+    await subs.init();
+    const persisted = new Map([[KEY_REGISTRY, JSON.stringify(subs.list())], [KEY_ACTIVE_ID, 'A']]);
+    const paths = [subs.cachePath('A'), subs.parsedCachePath('A')];
+    for (const cache of paths) disk.set(cache, 'old');
+    let writes = 0;
+    subs.prefs = { async putStringDurable(key, value) {
+      writes++;
+      if (writes <= 2 ? key === failedKey : writes <= 4) throw Error('fixture');
+      persisted.set(key, value);
+    } };
+    await assert.rejects(subs.remove('A'), /not persisted/);
+    assert.equal(writes, 4);
+    assert.ok(paths.every(cache => disk.get(cache) === 'old'));
+    assert.equal(subs.registrySavePending, true);
+    assert.equal(await subs.retryPendingRegistrySave(), true);
+    assert.equal(writes, 6);
+    assert.equal(subs.registrySavePending, false);
+    await assertRestored(subs, persisted, ['A', 'B'], 'A');
+  }
 });
 test('real preference facade waits for shared flush, rolls back failure and retries locally after backoff', async () => {
   const subs = subscriptions('first');

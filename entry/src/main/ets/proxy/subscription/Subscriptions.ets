@@ -56,6 +56,7 @@ export const SUB_DIR: string = 'subscriptions';
 
 enum RegistryWrite {
   FAILED,
+  PARTIAL,
   UNCONFIRMED,
   DURABLE,
   SKIPPED
@@ -1517,6 +1518,10 @@ export class Subscriptions {
       if (next.length === this.records.length) { return RegistryWrite.SKIPPED; }
       const active: string = this.activeId === id ? (next.length > 0 ? next[0].id : '') : this.activeId;
       const saved: RegistryWrite = await this.saveRegistry(next, active);
+      if (saved === RegistryWrite.PARTIAL) {
+        await this.saveRegistry(this.records, this.activeId);
+        return RegistryWrite.FAILED;
+      }
       if (saved === RegistryWrite.FAILED) { return saved; }
       this.records = next;
       this.activeId = active;
@@ -1959,10 +1964,12 @@ export class Subscriptions {
   }
 
   async retryPendingRegistrySave(): Promise<boolean> {
-    if (this.registryWrite !== null) {
-      return await this.registryWrite === RegistryWrite.DURABLE;
-    }
-    return !this.registryNeedsRetry || await this.persist() === RegistryWrite.DURABLE;
+    if (this.registryWrite === null && !this.registryNeedsRetry) { return true; }
+    const result: RegistryWrite = await this.queueRegistry((): Promise<RegistryWrite> => {
+      if (!this.registryNeedsRetry) { return Promise.resolve(RegistryWrite.DURABLE); }
+      return this.saveRegistry(this.records, this.activeId);
+    });
+    return result === RegistryWrite.DURABLE;
   }
 
   private persist(change?: () => boolean): Promise<RegistryWrite> {
@@ -2012,7 +2019,7 @@ export class Subscriptions {
           // Redaction is idempotent and applied on EVERY write, so no code
           // path can leak a token into preferences.
           url: redactUrlSecrets(record.url),
-          urlEncrypted: hasCipher ? (encrypted as string) : '',
+          urlEncrypted: encrypted ?? '',
           updatedAt: record.updatedAt,
           nodeCount: record.nodeCount,
           updateIntervalHours: record.updateIntervalHours,
@@ -2032,7 +2039,11 @@ export class Subscriptions {
       };
       const writes: Array<Promise<void>> = [write(KEY_REGISTRY, registryJson), write(KEY_ACTIVE_ID, activeId)];
       const results: Array<PromiseSettledResult<void>> = await Promise.allSettled(writes);
-      if (results.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected')) {
+      if (results[0].status !== results[1].status) {
+        this.logWarn('subscription registry write incomplete');
+        return RegistryWrite.PARTIAL;
+      }
+      if (results[0].status === 'rejected') {
         this.logWarn('subscription registry write failed');
         return RegistryWrite.FAILED;
       }
