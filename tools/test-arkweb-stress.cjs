@@ -13,7 +13,8 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
   await test('trace selects one main process and motion range without counting VSync or renderers', async () => {
     const file = path.join(directory, 'trace.txt');
     fs.writeFileSync(file, [traceLine(1, '42'), traceLine(2, '42'), traceLine(2, '42'), traceLine(2.016, '42'), traceLine(2.066, '42'),
-      traceLine(2.008, '142'), traceLine(2.03, '777'), traceLine(2.04, '42', 'H:OnVSync'), traceLine(4, '42')].join('\n'));
+      traceLine(2.008, '142'), traceLine(2.03, '777'), traceLine(2.04, '42', 'H:OnVSync'), traceLine(4, '42'),
+      traceLine(2.03, '42', 'H:NativeWindowFlushBufferOther'), traceLine(2.01, '42', 'H:other H:NativeWindowFlushBuffer')].join('\n'));
     const result = await parseFrameTrace(file, '42', { start: 2, end: 3 });
     assert.equal(result.frames, 3);
     assert.deepEqual(result.intervalsMs, [16, 50]);
@@ -22,6 +23,16 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(result.over66Ms, 0);
     assert.match(result.source, /not display FPS/);
     await assert.rejects(parseFrameTrace(file, ''), /Invalid frame/);
+  });
+  await test('large captures retain long-frame counts without spreading arrays onto the stack', () => {
+    const intervalsMs = Array(150000).fill(16);
+    intervalsMs.push(null, 0, NaN, 50, 51, 90);
+    const summary = summarize([{ frames: { available: true, intervalsMs } }]);
+    assert.equal(summary.frameSamples, 150003);
+    assert.equal(summary.longestFrameIntervalMs, 90);
+    assert.equal(summary.longFrameCountOver50ms, 2);
+    assert.equal(summary.p99FrameIntervalMs, 16);
+    assert.equal(summarize([]).longFrameCountOver50ms, null);
   });
   await test('missing frame, RSS and renderer measurements remain unavailable', async () => {
     const file = path.join(directory, 'empty.trace'); fs.writeFileSync(file, '');

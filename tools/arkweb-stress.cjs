@@ -14,9 +14,9 @@ const { promisify } = require('node:util');
 const execute = promisify(execFile);
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const option = (args, name, fallback) => args.includes('--' + name) ? args[args.indexOf('--' + name) + 1] : fallback;
-const percentile = (values, proportion) => values.length ? values.slice().sort((a, b) => a - b)[Math.min(values.length - 1, Math.ceil(values.length * proportion) - 1)] : null;
+const { percentile, numericValues } = audit;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const numericValues = values => values.filter(value => typeof value === 'number' && Number.isFinite(value));
+const peak = values => values.length ? values.reduce((highest, value) => Math.max(highest, value)) : null;
 const errorCode = error => String(error.code || error.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
 
 // Windows indexers and report readers can briefly hold an open handle
@@ -64,32 +64,30 @@ async function parseFrameTrace(filename, pid, range = {}) {
   // One app process only. Never combine app and renderer submissions into display FPS.
   const stamps = [];
   const targetPid = String(pid);
-  if (!/^\d+$/.test(targetPid)) throw Error('Invalid frame process id');
+  if (!/^[1-9]\d*$/.test(targetPid)) throw Error('Invalid frame process id');
   const lines = readline.createInterface({ input: fs.createReadStream(filename), crlfDelay: Infinity });
   for await (const line of lines) {
-    if (!line.includes('B|' + targetPid + '|') || !line.includes('H:NativeWindowFlushBuffer')) continue;
-    const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):/);
-    if (!match) continue;
-    const stamp = Number(match[1]);
+    const stamp = audit.bufferTimestamp(line, targetPid);
+    if (stamp === null) continue;
     if (Number.isFinite(range.start) && stamp < range.start) continue;
     if (Number.isFinite(range.end) && stamp > range.end) continue;
     stamps.push(stamp * 1000);
   }
   const unique = [...new Set(stamps)].sort((a, b) => a - b);
-  const intervals = unique.slice(1).map((value, index) => value - unique[index]);
+  const intervals = unique.slice(1).map((value, index) => Math.round((value - unique[index]) * 1000) / 1000);
   return {
     source: 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS',
     pid: targetPid, frames: unique.length, available: unique.length >= 2,
     fps: unique.length > 1 ? (unique.length - 1) * 1000 / (unique.at(-1) - unique[0]) : null,
     frameIntervalP50Ms: percentile(intervals, 0.5), frameIntervalP95Ms: percentile(intervals, 0.95),
-    frameIntervalP99Ms: percentile(intervals, 0.99), longestIntervalMs: intervals.length ? Math.max(...intervals) : null,
+    frameIntervalP99Ms: percentile(intervals, 0.99), longestIntervalMs: peak(intervals),
     over33Ms: intervals.length ? intervals.filter(value => value > 33.34).length : null,
     over66Ms: intervals.length ? intervals.filter(value => value > 66.67).length : null, intervalsMs: intervals
   };
 }
 
 function summarize(samples) {
-  const intervals = samples.flatMap(sample => sample.frames?.intervalsMs || []);
+  const intervals = samples.flatMap(sample => sample.frames?.intervalsMs || []).filter(value => Number.isFinite(value) && value > 0);
   const fps = numericValues(samples.map(sample => sample.frames?.fps));
   const rss = numericValues(samples.map(sample => sample.rssKb));
   const hotTimes = numericValues(samples.filter(sample => sample.backgroundForegroundScenario === true &&
@@ -98,9 +96,10 @@ function summarize(samples) {
   return {
     samples: samples.length, frameSamples: intervals.length, frameTraceSamples: samples.filter(sample => sample.frames?.available).length,
     medianAppBufferFps: percentile(fps, 0.5), p95FrameIntervalMs: percentile(intervals, 0.95),
-    p99FrameIntervalMs: percentile(intervals, 0.99), longestFrameIntervalMs: intervals.length ? Math.max(...intervals) : null,
+    p99FrameIntervalMs: percentile(intervals, 0.99), longestFrameIntervalMs: peak(intervals),
+    longFrameCountOver50ms: intervals.length ? intervals.filter(value => value > 50).length : null,
     over33MsRate: intervals.length ? intervals.filter(value => value > 33.34).length / intervals.length : null,
-    rssSamples: rss.length, peakRssKb: rss.length ? Math.max(...rss) : null,
+    rssSamples: rss.length, peakRssKb: peak(rss),
     hotSamples: hotTimes.length, medianHotTotalMs: percentile(hotTimes, 0.5),
     capsuleProxyAttempts: samples.filter(sample => typeof sample.capsuleProxyScenario === 'boolean').length,
     capsuleProxyPasses: samples.filter(sample => sample.capsuleProxyScenario === true).length,
@@ -140,7 +139,7 @@ function writeReports(output, state) {
     return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   };
   fs.writeFileSync(path.join(output, 'summary.csv'), columns.join(',') + '\n' + rows.map(row => columns.map(key => csvCell(row[key])).join(',')).join('\n'));
-  const displayColumns = ['app', 'phase', 'round', 'status', 'elapsedSeconds', 'failures', 'samples', 'medianColdTotalMs', 'medianHotTotalMs', 'frameSamples', 'medianAppBufferFps', 'p95FrameIntervalMs', 'p99FrameIntervalMs', 'longestFrameIntervalMs', 'over33MsRate', 'peakRssKb', 'unexpectedRestarts', 'renderExits'];
+  const displayColumns = ['app', 'phase', 'round', 'status', 'elapsedSeconds', 'failures', 'samples', 'medianColdTotalMs', 'medianHotTotalMs', 'frameSamples', 'medianAppBufferFps', 'p95FrameIntervalMs', 'p99FrameIntervalMs', 'longestFrameIntervalMs', 'longFrameCountOver50ms', 'over33MsRate', 'peakRssKb', 'unexpectedRestarts', 'renderExits'];
   const table = '<div class=table-wrap><table><thead><tr>' + displayColumns.map(key => '<th>' + escapeHtml(key) + '</th>').join('') + '</tr></thead><tbody>' + rows.map(row => '<tr>' + displayColumns.map(key => '<td>' + escapeHtml(row[key] ?? 'unavailable') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
   // Hierarchy: completion and failures first; numerical evidence second; metric scope third.
   // Uses a restrained system font, neutral surfaces and a readable 68ch text measure.

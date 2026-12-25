@@ -835,9 +835,10 @@ async function sampleFrameMetrics(targetOrHdc, bundle, options) {
   return result;
 }
 
-function parseTraceTimestamp(line) {
-  const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):/);
-  return match ? Number(match[1]) : null;
+function bufferTimestamp(line, targetPid) {
+  if (!line.includes('H:NativeWindowFlushBuffer')) return null;
+  const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):\s*B\|([1-9]\d*)\|H:NativeWindowFlushBuffer\b/);
+  return match && match[2] === targetPid && Number.isFinite(Number(match[1])) ? Number(match[1]) : null;
 }
 
 function summarizeIntervals(stampsMs, sourceDescription) {
@@ -893,8 +894,7 @@ function parseFrameTraceText(text, pid, sourceDescription) {
   }
   const stamps = [];
   for (const line of String(text || '').split(/\r?\n/)) {
-    if (!line.includes('B|' + targetPid + '|') || !line.includes('H:NativeWindowFlushBuffer')) continue;
-    const stamp = parseTraceTimestamp(line);
+    const stamp = bufferTimestamp(line, targetPid);
     if (stamp !== null) stamps.push(stamp * 1000);
   }
   return summarizeIntervals(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
@@ -1523,6 +1523,7 @@ module.exports = {
   findWindowName,
   sampleFrameMetrics,
   parseFrameTraceText,
+  bufferTimestamp,
   parseFrameTraceFile,
   summarizeIntervals,
   snapshotFaultlogs,
