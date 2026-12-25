@@ -16,6 +16,31 @@ const path = require('node:path');
 const lib = require('./audit_lib.cjs');
 
 const MODULE_ID = '03_ui_sweep';
+const ACCOUNT_OPERATIONS = [
+  { id: 'create', labels: ['新建独立美区账号', '新建账号'] },
+  { id: 'incognito', labels: ['打开无痕会话', '无痕浏览'] },
+  { id: 'general-settings', labels: ['打开通用设置', '通用设置'] }
+];
+
+function sweepStatus(record) {
+  const diagnostics = record.diagnostics;
+  const faults = lib.faultCount(record);
+  if (diagnostics?.zeroPii === false || diagnostics?.piiPatternsDetected?.length || faults > 0) return 'completed-with-failures';
+  const groups = record.accounts?.operationGroups;
+  const accounts = record.accounts?.complete === true && groups?.length === ACCOUNT_OPERATIONS.length &&
+    ACCOUNT_OPERATIONS.every(operation => groups.some(group => group.id === operation.id && operation.labels.includes(group.matched)));
+  const hub = record.hub;
+  const tabs = hub?.hubOpened === true && hub.closed === true && ['多开账号', '代理网络', '高级代理'].every(label =>
+    hub.tabsVisited?.includes(label) && hub.tabResults?.some(item => item.label === label && item.status === 'verified'));
+  const controls = record.controls?.length === 4 && Object.values(lib.MUSE_DRAWERS).every(header =>
+    record.controls.some(item => item.id === header.id && item.status === 'settled' &&
+      (item.stateChanged === true || (item.expanded === true && item.collapsed === true && item.restored === true))));
+  const verified = diagnostics?.zeroPii === true && diagnostics.sanitizedCopyLinePresent === true &&
+    Number.isSafeInteger(diagnostics.entriesVisible) && diagnostics.entriesVisible > 0 && diagnostics.piiPatternsDetected?.length === 0;
+  return faults === 0 && accounts && tabs && controls && verified && record.nodeList?.expanded === true &&
+    record.nodeList.toolbarComplete === true && record.advanced?.smartFilterOpened === true &&
+    ['链式代理', '智能筛选'].every(label => record.advanced.segmentsPresent?.includes(label)) ? 'completed' : 'completed-with-gaps';
+}
 
 function textValueSet(root) {
   const values = new Set();
@@ -39,7 +64,7 @@ function scanPii(values) {
 
 function diagnosticEvidence(open, closed) {
   const extra = [...open].filter(value => !closed.has(value));
-  const samples = extra.filter(value => /\d{2}:\d{2}:\d{2}\s+\[(?:OK|ERR)\]\s+\S/.test(value));
+  const samples = extra.filter(value => /^(?:(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\s+)?(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\s+\[(?:OK|ERR)\]\s+\S/.test(value));
   const findings = scanPii(extra);
   const visible = extra.some(value => value.startsWith('仅本地记录脱敏事件与耗时'));
   return { entriesVisible: samples.length, piiPatternsDetected: findings, sanitizedCopyLinePresent: visible,
@@ -170,10 +195,9 @@ async function runOneApp(app, context) {
             tab = lib.findNodeByText(state.root, label);
           }
         }
-        if (!tab) return false;
-        const alreadyVisible = Boolean(lib.findNodeByText(state.root, contentMatcher));
+        if (!tab || String(tab.attributes.clickable) !== 'true' || lib.findNodeByText(state.root, contentMatcher)) return false;
         await tapAndSettle(tab);
-        const verified = Boolean(lib.findNodeByText(state.root, contentMatcher)) && (!alreadyVisible || label === '多开账号');
+        const verified = Boolean(lib.findNodeByText(state.root, contentMatcher));
         (record.hub.tabResults ||= []).push({ label: label, status: verified ? 'verified' : 'content-unconfirmed' });
         if (verified) record.hub.tabsVisited.push(label);
         return verified;
@@ -231,33 +255,32 @@ async function runOneApp(app, context) {
       }
 
       // ---- 多开账号 tab ----
-      const accountsTab = await visitTab('多开账号', /^(新建独立美区账号|新建账号|打开无痕会话|无痕浏览|打开通用设置|通用设置|暂无账号)$/);
+      const accountContent = /^(新建独立美区账号|新建账号|打开无痕会话|无痕浏览|打开通用设置|通用设置|暂无账号)$/;
+      const initiallyAccounts = Boolean(lib.findNodeByText(state.root, accountContent));
+      const accountsTab = initiallyAccounts || await visitTab('多开账号', accountContent);
       if (accountsTab) {
-        const accountOperations = [
-          { id: 'create', labels: ['新建独立美区账号', '新建账号'] },
-          { id: 'incognito', labels: ['打开无痕会话', '无痕浏览'] },
-          { id: 'general-settings', labels: ['打开通用设置', '通用设置'] }
-        ];
-        const operationGroups = accountOperations.map(operation => ({
-          id: operation.id,
-          labels: operation.labels,
-          matched: operation.labels.find(label => lib.findNodeByText(state.root, label)) || null
+        const actions = ACCOUNT_OPERATIONS.map(operation => {
+          const candidates = lib.findAllNodesByText(state.root, value => operation.labels.includes(value))
+            .filter(item => String(item.attributes.clickable) === 'true');
+          return candidates.length === 1 ? candidates[0] : null;
+        });
+        const operationGroups = ACCOUNT_OPERATIONS.map((operation, index) => ({
+          ...operation, matched: operation.labels.find(label => lib.textOf(actions[index]?.attributes).includes(label)) || null
         }));
         const emptyState = Boolean(lib.findNodeByText(state.root, '暂无账号'));
         record.accounts = {
           operationGroups: operationGroups,
           emptyState: emptyState,
-          complete: operationGroups.every(operation => operation.matched !== null),
+          complete: actions.every(Boolean) && new Set(actions.map(item => item.node)).size === ACCOUNT_OPERATIONS.length,
           controlsPresent: operationGroups.flatMap(operation => operation.matched ? [operation.matched] : []),
-          controlsExpected: accountOperations.length
+          controlsExpected: ACCOUNT_OPERATIONS.length
         };
-        if (app.id === 'muse') {
-          const settingsButton = lib.findNodeByText(state.root, '打开通用设置') || lib.findNodeByText(state.root, '通用设置');
-          await tapAndSettle(settingsButton);
+        if (app.id === 'muse' && record.accounts.complete) {
+          await tapAndSettle(actions[ACCOUNT_OPERATIONS.findIndex(operation => operation.id === 'general-settings')]);
           if (!lib.findNodeByText(state.root, '返回多开账号')) throw new lib.AuditError('SETTINGS_UNCONFIRMED');
           await museDrawer(lib.MUSE_DRAWERS.diagnostics);
           await tapAndSettle(lib.findNodeByText(state.root, '返回多开账号'));
-          if (!lib.findNodeByText(state.root, '打开通用设置') && !lib.findNodeByText(state.root, '通用设置')) throw new lib.AuditError('RETURN_UNCONFIRMED');
+          if (lib.findNodeByText(state.root, '返回多开账号') || !lib.findNodeByText(state.root, /^(打开)?通用设置$/)) throw new lib.AuditError('RETURN_UNCONFIRMED');
         }
       }
 
@@ -304,20 +327,20 @@ async function runOneApp(app, context) {
         const topValues = textValueSet(state.root);
         const segments = ['链式代理', '智能筛选'].filter(label => [...topValues].some(value => value === label));
         const filterSegment = lib.findNodeByText(state.root, /^智能筛选$/);
-        if (filterSegment) {
+        const filterContent = /可用节点目标数|自动选优评分权重|^(?:开始智能筛选|筛选|停止筛选|停止|一键智能筛选|筛选偏好)$/;
+        const canSwitch = String(filterSegment?.attributes.clickable) === 'true' && !lib.findNodeByText(state.root, filterContent);
+        if (canSwitch) {
           await tapAndSettle(filterSegment);
         }
-        const advancedLocated = await ensureVisible(hdc, screen, state, /可用节点目标数|自动选优评分权重|^(?:开始智能筛选|筛选|停止筛选|停止|一键智能筛选|筛选偏好)$/, 6);
-        if (advancedLocated.node) {
-          state = advancedLocated.state;
-        }
+        const advancedLocated = await ensureVisible(hdc, screen, state, filterContent, 6);
+        state = advancedLocated.state;
         const values = textValueSet(state.root);
         const cards = ['链式出口设置卡片', '落地代理设置卡片'].filter(label => values.has(label));
         const advancedToggleCount = ['严格协议门控', '跳过证书验证', '拒绝海外 QUIC', '机场域名直连', '容灾池大小', '连续故障阈值']
           .filter(label => values.has(label)).length;
         record.advanced = {
           segmentsPresent: segments,
-          smartFilterOpened: Boolean(filterSegment && advancedLocated.node),
+          smartFilterOpened: Boolean(canSwitch && advancedLocated.node),
           smartFilterControlsPresent: ['筛选', '开始智能筛选', '停止', '停止筛选', '一键智能筛选', '筛选偏好'].filter(label => values.has(label)),
           cardsPresent: cards,
           poolTargetPresent: [...values].some(value => value.indexOf('可用节点目标数') >= 0),
@@ -345,6 +368,7 @@ async function runOneApp(app, context) {
         }
       }
       // Dismiss sheet.
+      if (initiallyAccounts) await visitTab('多开账号', accountContent);
       const close = lib.findNodeByText(state.root, /关闭控制中枢/);
       if (close) {
         await tapAndSettle(close);
@@ -367,15 +391,7 @@ async function runOneApp(app, context) {
   record.faults = { before: faultsBefore, after: faultsAfter };
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
   if (record.status === 'running') {
-    const gaps = record.controls.filter(item => item.status !== 'settled').length +
-      (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + (record.newFaultlogs ? 0 : 1) +
-      (record.accounts?.complete && record.controls.length === 4 && record.advanced.smartFilterOpened ? 0 : 1) +
-      (record.diagnostics && record.diagnostics.zeroPii !== true ? 1 : 0) +
-      (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
-      (record.nodeList && record.nodeList.expanded && record.nodeList.toolbarComplete === false ? 1 : 0) +
-      (record.advanced && record.advanced.segmentsPresent && record.advanced.segmentsPresent.length < 2 ? 1 : 0);
-    record.status = record.diagnostics.zeroPii === false || record.newFaultlogs?.length ? 'completed-with-failures' :
-      gaps > 0 ? 'completed-with-gaps' : 'completed';
+    record.status = sweepStatus(record);
   } else if (record.status === 'hub-not-opened') {
     record.status = 'completed-with-gaps';
   }
@@ -476,7 +492,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run, runOneApp };
+module.exports = { id: MODULE_ID, run, runOneApp, sweepStatus };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

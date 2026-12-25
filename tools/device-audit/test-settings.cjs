@@ -64,8 +64,9 @@ async function replay(context, problem = '') {
     if (page === 'accounts') return tree([...tabs, node('新建独立美区账号', 350), node('无痕浏览', 390), node('打开通用设置', 430)]);
     if (page === 'general') return tree([node('返回多开账号', 400), node('后台推送', 450), node('解除绑定', 500),
       node(drawers[0] ? '收起本地诊断日志' : '查看本地诊断日志', 550), node('清空', 600),
-      ...(drawers[0] ? [node('仅本地记录脱敏事件与耗时', 800), node('12:34:56 [OK] fixture', 870)] : [])]);
-    if (page === 'advanced') return tree([...tabs, node('链式代理', 400), node('智能筛选', 450), node('筛选偏好', 500)]);
+      ...(drawers[0] ? [node('仅本地记录脱敏事件与耗时', 800), node('12-25 12:34:56 [OK] fixture', 870)] : [])]);
+    if (page === 'advanced' || page === 'filter') return tree([...tabs, node('链式代理', 400), node('智能筛选', 450),
+      ...(page === 'filter' ? [node('筛选偏好', 500)] : [])]);
     if (page === 'proxy') return tree([...tabs, node(drawers[1] ? '收起网络自动切换设置' : '展开网络自动切换规则', 650),
       node(drawers[2] ? '自动切换，状态，收起' : '自动切换，状态，调整', 700), node('自动选优切换', 750),
       node((drawers[3] ? '收起' : '展开') + '节点列表，共2个节点', 800),
@@ -98,7 +99,8 @@ async function replay(context, problem = '') {
     else if (label === '多开账号' || label === '返回多开账号') page = 'accounts';
     else if (label === '打开通用设置') page = 'general';
     else if (label === '代理网络') page = 'proxy';
-    else if (label === '高级代理' || label === '智能筛选') page = 'advanced';
+    else if (label === '高级代理') page = 'advanced';
+    else if (label === '智能筛选') page = 'filter';
     else if (label === '关闭控制中枢') page = 'web';
     else {
       const index = ['本地诊断日志', '网络自动切换', '自动切换，', '节点列表'].findIndex(part => label.includes(part));
@@ -135,7 +137,8 @@ test('ambiguous open and close actions cannot initiate a drawer tap', async () =
   assert.equal(record.stateChanged, false);
 });
 
-for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only-settings', 'empty-account', 'empty-log', 'no-filter', 'initial-open']) {
+for (const scenario of ['valid', 'noop-tab', 'noop-account', 'noop-drawer', 'stuck-nodes', 'only-settings', 'empty-account',
+  'static-label', 'duplicate-action', 'empty-log', 'bad-timestamp', 'pii-log', 'no-filter', 'stale-filter', 'initial-open']) {
   test('non-Muse sweep requires independent action and restoration evidence: ' + scenario, async context => {
     let page = '多开账号';
     const tabs = ['多开账号', '代理网络', '高级代理', '关闭控制中枢'];
@@ -143,14 +146,16 @@ for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only
     const buttons = ['规则', '调整', '查看', '展开'];
     const open = rows.map(() => scenario === 'initial-open');
     const content = [['蜂窝网络'], ['自动测速间隔'], ['仅本地记录脱敏事件与耗时', '刷新',
-      scenario === 'empty-log' ? '暂无代理诊断事件' : '12:34:56 [OK] sample'], ['搜索节点', '仅看可用']];
+      scenario === 'empty-log' ? '暂无代理诊断事件' : scenario === 'bad-timestamp' ? '29:99:99 [OK] sample' :
+        scenario === 'pii-log' ? '12:34:56 [ERR] test@example.org' : '12:34:56 [OK] sample'], ['搜索节点', '仅看可用']];
     const layout = () => {
       if (page === '关闭控制中枢') return tree([node('控制悬浮条', 80)]);
       const children = tabs.map((value, index) => node(value, index * 45));
       if (page === '多开账号') {
         const actions = scenario === 'only-settings' ? ['通用设置'] : scenario === 'empty-account' ? ['暂无账号'] :
           ['新建账号', '无痕浏览', '通用设置', '暂无账号'];
-        children.push(...actions.map((value, index) => node(value, 250 + index * 50)));
+        children.push(...actions.map((value, index) => node(value, 250 + index * 50, { clickable: scenario !== 'static-label' || index !== 0 })));
+        if (scenario === 'duplicate-action') children.push(node('新建账号', 500));
       } else if (page === '代理网络') {
         rows.forEach((value, index) => {
           const top = 220 + index * 230;
@@ -159,7 +164,7 @@ for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only
         });
       } else {
         children.push(node('链式代理', 250), node('智能筛选', 300));
-        if (page === '智能筛选') children.push(node('筛选偏好', 350));
+        if (page === '智能筛选' || scenario === 'stale-filter') children.push(node('筛选偏好', 350));
       }
       return tree(children);
     };
@@ -174,6 +179,7 @@ for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only
     stub('clickNode', async (hdc, entry) => {
       const { text, row } = entry.attributes;
       if (tabs.includes(text)) {
+        if (scenario === 'noop-account' && text === '多开账号') return true;
         if (scenario !== 'noop-tab' || text === '关闭控制中枢') page = text;
       } else if (text === '智能筛选') {
         if (scenario !== 'no-filter') page = text;
@@ -184,14 +190,20 @@ for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only
       return true;
     });
     const result = await sweep.runOneApp(lib.APPS[scenario === 'initial-open' ? 'gemini' : 'chatgpt'], { hdc: {} });
-    assert.equal(result.status, ['valid', 'initial-open'].includes(scenario) ? 'completed' : 'completed-with-gaps', JSON.stringify(result.controls));
-    if (scenario === 'empty-log') {
+    assert.equal(result.status, ['valid', 'initial-open'].includes(scenario) ? 'completed' :
+      scenario === 'pii-log' ? 'completed-with-failures' : 'completed-with-gaps', JSON.stringify(result.controls));
+    if (scenario === 'pii-log') {
+      assert.equal(result.diagnostics.zeroPii, false);
+      assert.ok(!JSON.stringify(result).includes('test@example.org'));
+    }
+    if (['empty-log', 'bad-timestamp'].includes(scenario)) {
       assert.equal(result.diagnostics.entriesVisible, 0);
       assert.equal(result.diagnostics.zeroPii, lib.UNAVAILABLE);
     }
     if (scenario === 'noop-drawer') assert.ok(result.controls.every(item => item.status !== 'settled'));
-    if (scenario === 'noop-tab') assert.deepEqual(result.hub.tabsVisited, ['多开账号']);
-    if (['only-settings', 'empty-account'].includes(scenario)) assert.equal(result.accounts.complete, false);
+    if (scenario === 'noop-tab') assert.deepEqual(result.hub.tabsVisited, []);
+    if (scenario === 'noop-account') assert.ok(!result.hub.tabsVisited.includes('多开账号'));
+    if (['only-settings', 'empty-account', 'static-label', 'duplicate-action'].includes(scenario)) assert.equal(result.accounts.complete, false);
     if (scenario === 'initial-open') assert.ok(open.every(Boolean));
     assert.ok(!JSON.stringify(result).includes('[OK] sample'));
   });
