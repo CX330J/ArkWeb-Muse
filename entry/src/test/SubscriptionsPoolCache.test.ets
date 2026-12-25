@@ -194,17 +194,24 @@ export default function subscriptionsPoolCacheTest() {
       const idB: string = await fixture.add('JP 01', 'jp2.beta.test', '机场B');
       expect(idA.length > 0).assertTrue();
       expect(idB.length > 0).assertTrue();
-      await fixture.subs.setSubscriptionEnabled(idA, false);
-
       const before: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(await fixture.subs.setSubscriptionEnabled(idA, false)).assertTrue();
+      const afterToggle: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(afterToggle.builds).assertEqual(before.builds + 1);
+
       const pooled: ParsedSubscriptionData | null = await fixture.subs.getPooledData();
       expect(pooled !== null).assertTrue();
       expect(nodeNames(pooled!.proxies).length).assertEqual(2);
+      const afterPool: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(afterPool.builds).assertEqual(afterToggle.builds);
+      expect(afterPool.hits).assertEqual(afterToggle.hits + 1);
       const enabled: ParsedSubscriptionData | null = await fixture.subs.getEnabledPooledData();
       expect(enabled !== null).assertTrue();
       expect(nodeNames(enabled!.proxies).indexOf('US 01')).assertEqual(-1);
       expect(nodeNames(enabled!.proxies).indexOf('JP 01')).assertLarger(-1);
-      expect(fixture.subs.getPoolCacheStats().builds).assertEqual(before.builds + 1);
+      const afterEnabled: PoolCacheStats = fixture.subs.getPoolCacheStats();
+      expect(afterEnabled.builds).assertEqual(afterToggle.builds);
+      expect(afterEnabled.hits).assertEqual(afterPool.hits + 1);
     });
 
     it('removeInvalidatesAndExcludesProvider', 0, async () => {
