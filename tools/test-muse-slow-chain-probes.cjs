@@ -105,6 +105,15 @@ async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6
   };
   return { m, names, requests, writes, proofs, peak: () => peak, active: () => active };
 }
+function handoffPlan(scenario, { sameNetwork = false, foreground = true } = {}) {
+  const manager = scenario.m;
+  manager.snapshot.networkTransitionPending = true;
+  manager.snapshot.verifiedExitReady = false;
+  manager.networkObservationSettled = true;
+  manager.appForeground = foreground;
+  manager.rememberedVerifiedNetworkKey = sameNetwork ? NetworkWatcher.queryCurrentEnvironment().networkKey : '';
+  return { targetGroup: GROUP_FALLBACK, candidates: scenario.names };
+}
 process.on('beforeExit', () => {
   if (!finished && !process.exitCode) throw Error('slow-chain regression did not finish');
 });
@@ -217,7 +226,7 @@ process.on('beforeExit', () => {
     const probe = (timeout, cache, priority) => scenario.m.probeDelay(
       scenario.names[0], PRIMARY_PROBE_URL, timeout, cache, new Set(), priority);
     const reserve = probe(800, false, ProbePriority.HANDOFF_RESERVE);
-    for (const budget of [undefined, NaN, 0, 799]) {
+    for (const budget of [undefined, NaN, Infinity, -Infinity, -1, 0, 799]) {
       assert.equal(await probe(budget, false, ProbePriority.HANDOFF_RESERVE), -3);
     }
     assert.equal(await probe(800, true, ProbePriority.HANDOFF_RESERVE), -3);
@@ -232,15 +241,12 @@ process.on('beforeExit', () => {
   for (const recoveryMs of [699, 700, 701]) {
     const scenario = await fixture(2, false, [8500, 90], [5000, recoveryMs]);
     const manager = scenario.m;
-    manager.snapshot.networkTransitionPending = true;
-    manager.snapshot.verifiedExitReady = false;
-    manager.networkObservationSettled = true;
+    const plan = handoffPlan(scenario);
     manager.bootVerificationDeadlineAt = now + 8500;
     assert.equal(await manager.probeDelay(scenario.names[1], PRIMARY_PROBE_URL, 1075, false), -3);
     assert.equal(scenario.requests.length, 0, 'ordinary chain admission still needs 1500 ms');
     const started = now;
-    const accepted = await complete(manager.tryHandoffPlan(
-      { targetGroup: GROUP_FALLBACK, candidates: scenario.names }, scenario.names[0], manager.lifecycleGeneration));
+    const accepted = await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration));
     assert.deepEqual(scenario.requests.map(row => row.timeout), [1075], 'the reserve must actually reach the controller');
     assert.deepEqual(scenario.proofs.map(row => [row.at - started, row.timeout]), [[0, 1800], [1100, 8500]]);
     assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names);
@@ -251,6 +257,60 @@ process.on('beforeExit', () => {
     assert.equal(scenario.active(), 0);
   }
   console.log('PASS a chained reserve requires a separate proof before the 700 ms remainder expires');
+  for (const launchMs of [300, 301]) {
+    const scenario = await fixture(2, true, [8500, 90], [5000]);
+    const manager = scenario.m;
+    const plan = handoffPlan(scenario);
+    const started = now;
+    const handoff = manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration);
+    await new Promise(resolve => setImmediate(resolve));
+    const launches = [...jobs.values()].filter(job => job.at === started + 25);
+    assert.equal(launches.length, 1);
+    launches[0].at = started + launchMs;
+    assert.equal(await complete(handoff), false);
+    assert.equal(now - started, 1800);
+    const sent = launchMs === 300;
+    assert.deepEqual(scenario.requests.map(row => row.timeout), sent ? [800] : []);
+    assert.equal(manager.lastHandoffFastFailure, sent, 'only a sent reserve can signal a fast failure');
+    assert.deepEqual(plan.exhaustedHandoff.names, sent ? scenario.names : [scenario.names[0]]);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS delayed reserve launch distinguishes an 800 ms failed request from an unsent 799 ms probe');
+  for (const recoveryMs of [399, 400, 401]) {
+    const scenario = await fixture(2, false, [8500, 90], [5000, recoveryMs]);
+    const manager = scenario.m;
+    const plan = handoffPlan(scenario, { sameNetwork: true });
+    const started = now;
+    const accepted = await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration));
+    assert.deepEqual(scenario.requests.map(row => row.timeout), [1425]);
+    assert.deepEqual(scenario.proofs.map(row => row.at - started), [0, 1500]);
+    assert.equal(accepted, recoveryMs < 400, 'same-network recovery latency: ' + recoveryMs);
+    assert.equal(now - started, 1500 + Math.min(recoveryMs, 400));
+    assert.deepEqual([...new Set(manager.getMeasuredDelays().values())], accepted ? [399] : []);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS same-network reserves publish only an independent proof strictly before the 400 ms remainder');
+  {
+    const scenario = await fixture(2, false, [8500, 90], [5000, 100]);
+    const manager = scenario.m;
+    const plan = handoffPlan(scenario, { sameNetwork: true, foreground: false });
+    manager.bootVerificationDeadlineAt = now + 18000;
+    manager.bootPlanCache = plan;
+    const started = now;
+    assert.equal(await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration)), false);
+    assert.equal(now - started, 1900);
+    assert.equal(scenario.requests.length, 0, '500 ms of hidden reserve budget cannot start a controller request');
+    assert.equal(manager.getMeasuredDelays().size, 0);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.deepEqual(plan.exhaustedHandoff.names, [scenario.names[0]], 'an unsent reserve is not exhausted');
+    assert.equal(await complete(manager.runAutoSelectInternal(true, manager.lifecycleGeneration)), true);
+    assert.deepEqual(scenario.requests.map(row => row.primary), [true]);
+    assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS a budget-skipped hidden reserve remains eligible for the next primary endpoint and fresh proof');
   {
     const f = await fixture(8, false, [], 900);
     f.m.snapshot.networkTransitionPending = true;
