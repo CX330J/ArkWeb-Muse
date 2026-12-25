@@ -531,6 +531,65 @@ test('real preference facade waits for shared flush, rolls back failure and retr
     SubscriptionUpdater.lastCheckAt = 0;
   }
 });
+test('manual save failure retries locally after ten minutes inside a persisted or in-memory eight-hour window', async () => {
+  const originalNow = Date.now;
+  const lastCheck = 48 * 3600000;
+  let now = lastCheck;
+  Date.now = () => now;
+  try {
+    for (const persistedThrottle of [false, true]) {
+      now = lastCheck + 3600000;
+      SubscriptionUpdater.lastCheckAt = persistedThrottle ? 0 : lastCheck;
+      const subs = subscriptions('A', 'B');
+      await subs.init();
+      subs.records[0].updatedAt = 1;
+      const stored = new Map();
+      let calls = 0;
+      let fetches = 0;
+      let checks = 0;
+      let reloads = 0;
+      let clockWrites = 0;
+      const prefs = {
+        getNumber: () => persistedThrottle ? lastCheck : 0,
+        async putNumber() { clockWrites++; },
+        async putStringDurable(key, value) {
+          if (++calls <= 4) throw Error('fixture');
+          stored.set(key, value);
+        }
+      };
+      subs.prefs = prefs;
+      SubscriptionLoader.fetchAndParse = async () => { fetches++; return response('manual'); };
+      const update = () => SubscriptionUpdater.maybeUpdate(subs, () => { checks++; return false; },
+        async () => { reloads++; return true; }, undefined, prefs);
+      assert.equal((await subs.refreshSubscription('B')).registrySaveFailed, true);
+      const pool = subs.getPoolCacheStats();
+      now += 599999;
+      assert.equal(await update(), null);
+      assert.equal(calls, 2);
+      now++;
+      const retry = update();
+      assert.equal(update(), retry);
+      assert.equal(await retry, null);
+      assert.equal(calls, 4);
+      assert.equal(subs.registrySavePending, true);
+      now += 599999;
+      assert.equal(await update(), null);
+      assert.equal(calls, 4);
+      now += 2400001;
+      assert.equal(await update(), null);
+      assert.equal(calls, 6);
+      assert.equal(subs.registrySavePending, false);
+      assert.equal(await update(), null);
+      assert.deepEqual([calls, fetches, checks, reloads, clockWrites], [6, 1, 0, 0, 0]);
+      assert.equal(SubscriptionUpdater.lastCheckAt, persistedThrottle ? 0 : lastCheck);
+      assert.deepEqual(subs.getPoolCacheStats(), pool);
+      await assertRestored(subs, stored, ['A', 'B'], 'A');
+    }
+  } finally {
+    Date.now = originalNow;
+    SubscriptionUpdater.lastCheckAt = 0;
+  }
+});
 test('URL and pasted imports disclose a failed registry save without discarding cached nodes', async () => {
   const subs = subscriptions();
   await subs.init();

@@ -803,7 +803,7 @@ export class Subscriptions {
   private pendingImports: Set<string> = new Set<string>();
   private pendingRemovals: Map<string, Promise<void>> = new Map();
   private registryWrite: Promise<RegistryWrite> | null = null;
-  private registryNeedsRetry: boolean = false;
+  private registryFailureAt: number | null = null;
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
@@ -1960,13 +1960,17 @@ export class Subscriptions {
   }
 
   get registrySavePending(): boolean {
-    return this.registryNeedsRetry;
+    return this.registryFailureAt !== null;
+  }
+
+  get registrySaveFailedAt(): number {
+    return this.registryFailureAt ?? 0;
   }
 
   async retryPendingRegistrySave(): Promise<boolean> {
-    if (this.registryWrite === null && !this.registryNeedsRetry) { return true; }
+    if (this.registryWrite === null && !this.registrySavePending) { return true; }
     const result: RegistryWrite = await this.queueRegistry((): Promise<RegistryWrite> => {
-      if (!this.registryNeedsRetry) { return Promise.resolve(RegistryWrite.DURABLE); }
+      if (!this.registrySavePending) { return Promise.resolve(RegistryWrite.DURABLE); }
       return this.saveRegistry(this.records, this.activeId);
     });
     return result === RegistryWrite.DURABLE;
@@ -1991,7 +1995,7 @@ export class Subscriptions {
 
   private async saveRegistry(records: Array<SubscriptionRecord>, activeId: string): Promise<RegistryWrite> {
     const result: RegistryWrite = await this.writeRegistry(records, activeId);
-    this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
+    this.registryFailureAt = result === RegistryWrite.DURABLE ? null : Date.now();
     return result;
   }
 

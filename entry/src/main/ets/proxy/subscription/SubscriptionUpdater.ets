@@ -78,11 +78,15 @@ export class SubscriptionUpdater {
     const persistedCheckAt: number = prefs !== undefined
       ? prefs.getNumber(LAST_CHECKED_AT_KEY, 0) : 0;
     const latestCheckAt: number = Math.max(SubscriptionUpdater.lastCheckAt, persistedCheckAt);
-    if (now - latestCheckAt < CHECK_THROTTLE_MS) {
+    const throttled: boolean = now - latestCheckAt < CHECK_THROTTLE_MS;
+    if (throttled && (!subs.registrySavePending || now - subs.registrySaveFailedAt < CHECK_RETRY_BACKOFF_MS)) {
       return Promise.resolve(null);
     }
+    const round: Promise<UpdateOutcome | null> = throttled
+      ? subs.retryPendingRegistrySave().then((): null => null)
+      : SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks, prefs);
     const task: Promise<UpdateOutcome | null> =
-      SubscriptionUpdater.run(subs, isBusy, onActiveUpdated, hooks, prefs).then(
+      round.then(
         (value: UpdateOutcome | null): UpdateOutcome | null => {
           SubscriptionUpdater.inFlight = null;
           return value;
