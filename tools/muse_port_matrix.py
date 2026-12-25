@@ -246,11 +246,17 @@ def verify_test_plan(inventory, spec, review, targets):
                 raise ValueError(f'missing test in pinned {app} tree: {case}')
 
 
-def verify_docs(inventory, recent, targets):
-    if INDEX.read_text(encoding='utf-8') != index_text(inventory, recent):
+def read_docs():
+    return {name: INDEX.with_name(f'muse-port-{name}.md').read_text(encoding='utf-8')
+            for name in ('index', 'spec', 'review')}
+
+
+def verify_docs(inventory, recent, targets, documents=None):
+    if documents is None:
+        documents = read_docs()
+    if documents['index'] != index_text(inventory, recent):
         raise ValueError('index drift: compare --index output before approval')
-    spec = (INDEX.parent / 'muse-port-spec.md').read_text(encoding='utf-8')
-    review = (INDEX.parent / 'muse-port-review.md').read_text(encoding='utf-8')
+    spec, review = documents['spec'], documents['review']
     if any(snapshot_text(recent) not in doc.splitlines() for doc in (spec, review)):
         raise ValueError('snapshot drift in specification or review')
     assignments = spec.partition('## 最近 30 条派发单\n')[2].partition('\n## ')[0]
@@ -258,6 +264,86 @@ def verify_docs(inventory, recent, targets):
     if assigned != Counter(item['sha'][:7] for item in recent):
         raise ValueError('dispatch coverage drift: assign each recent commit exactly once')
     verify_test_plan(inventory, spec, review, targets)
+
+
+def check_cli(repos_root):
+    command = [sys.executable, '-B', str(Path(__file__).resolve()), '--repos-root', str(repos_root)]
+    invalid = 'needs 7-40 lowercase hexadecimal digits'
+    outside = 'expected one unique SHA in the pinned range'
+    cases = [(['--commit', value], invalid) for value in
+             ('', PRODUCT[:6], PRODUCT + '0', PRODUCT[:7].upper(), 'abc123g', ' ' + PRODUCT[:7], PRODUCT[:7] + '\n')]
+    cases.extend([(['--ranges'], '--ranges needs --commit'), (['--commit', BASE], outside),
+                  (['--recent', '--commit', SOURCE], outside)])
+    for arguments, message in cases:
+        result = subprocess.run(command + arguments, capture_output=True)
+        if result.returncode != 2 or result.stdout or message.encode() not in result.stderr:
+            raise AssertionError(f'wrong CLI rejection: {arguments!r}')
+    short, full = [json.loads(subprocess.check_output(command + ['--commit', sha])) for sha in (PRODUCT[:7], PRODUCT)]
+    if short != full or len(full) != 1 or full[0]['sha'] != PRODUCT:
+        raise AssertionError('7/40-digit selectors disagree')
+    print(f'PASS {len(cases)} invalid arguments; 7/40-digit selectors agree')
+
+
+def expect_rejection(message, check, *args):
+    try:
+        check(*args)
+    except ValueError as error:
+        if not str(error).startswith(message):
+            raise
+    else:
+        raise AssertionError('accepted mismatch: ' + message)
+
+
+def check_doc_mutations(inventory, recent, targets, documents):
+    snapshot = snapshot_text(recent)
+    dispatch = '`825ff49`'
+    pairing = '|`a680f42` `wave9-c1-audit-fixes`|'
+    cases = [
+        ('index', snapshot, '', 'index drift'),
+        ('spec', snapshot, '', 'snapshot drift'),
+        ('review', snapshot, '', 'snapshot drift'),
+        ('spec', dispatch, '', 'dispatch coverage drift'),
+        ('spec', dispatch, dispatch * 2, 'dispatch coverage drift'),
+        ('spec', pairing, '', 'T0 commit/test mismatch in spec'),
+        ('review', pairing, '|`377f581` `wave9-c1-audit-fixes`|', 'T0 commit/test mismatch in review'),
+        ('review', "'wave9-c1-audit-fixes','network-handoff'", "'network-handoff','wave9-c1-audit-fixes'",
+         'T0 runner mismatch'),
+        ('spec', '$common = ', "$common = 'duplicate'\n$common = ", 'invalid test list: $common'),
+        ('spec', "'network-direct-authorization',", '', 'expected 6 common and 4 distinct extra tests'),
+        ('spec', "'handoff-speed-contract'", "'network-handoff'", 'expected 6 common and 4 distinct extra tests'),
+    ]
+    for name, original, replacement, message in cases:
+        altered = documents[name].replace(original, replacement, 1)
+        expect_rejection(message, verify_docs, inventory, recent, targets, {**documents, name: altered})
+    for app, blobs in targets.items():
+        missing = suite_names(documents['spec'], app)[0]
+        altered = blobs.copy()
+        del altered[f'tools/test-{missing}.cjs']
+        expect_rejection(f'missing test in pinned {app} tree: {missing}', verify_docs,
+                         inventory, recent, {**targets, app: altered}, documents)
+    verify_docs(inventory, recent, targets, documents)
+    print(f'PASS {len(cases) + len(targets)} in-memory document and target mismatches')
+
+
+def check_history_mutations(inventory, recent):
+    recent_shas = {item['sha'] for item in recent}
+    merge = next(item for item in inventory if item['sha'] not in recent_shas and
+                 len(item['parents']) == 2 and item['changes'])
+    altered = deepcopy(inventory)
+    altered[inventory.index(merge)]['parents'].reverse()
+    expect_rejection('commit inventory or parent order mismatch', verify_history, altered)
+    current = tree(ROOT, merge['sha'])
+    parents = [tree(ROOT, parent) for parent in merge['parents']]
+    changes = merge['changes']
+    first = changes[0]
+    cases = [changes[1:], changes + [first], [{**first, 'op': 'M'}, *changes[1:]],
+             [{**first, 'before': first['before'][::-1]}, *changes[1:]],
+             [{**first, 'after': first['before'][0]}, *changes[1:]]]
+    for modified in cases:
+        expect_rejection('parent/blob mismatch: ' + merge['sha'], verify_changes,
+                         {**merge, 'changes': modified}, current, parents)
+    verify_changes(merge, current, parents)
+    print(f'PASS {len(cases) + 1} older merge mismatches ({merge["sha"][:7]})')
 
 
 def index_text(records, recent, focused=False):
@@ -290,12 +376,15 @@ def main():
     mode.add_argument('--commit', help='unique Muse SHA prefix (7-40 hex digits); show file and target blobs')
     mode.add_argument('--json', action='store_true', help='all records with exact paths and blob identifiers')
     mode.add_argument('--index', action='store_true', help='print the Markdown inventory')
+    mode.add_argument('--self-test', action='store_true', help='audit and test invalid arguments and in-memory mismatches')
     parser.add_argument('--ranges', action='store_true', help='with --commit: target to Muse final, zero-based half-open')
     args = parser.parse_args()
     if args.commit is not None and not re.fullmatch(r'[0-9a-f]{7,40}', args.commit):
         parser.error('--commit needs 7-40 lowercase hexadecimal digits')
     if args.ranges and not args.commit:
         parser.error('--ranges needs --commit')
+    if args.self_test and args.recent:
+        parser.error('--self-test requires the full history view')
     repos = {app: args.repos_root / ('ArkWeb-' + app) for app in TARGETS}
     verify_snapshots(repos)
     inventory = history()
@@ -319,7 +408,12 @@ def main():
             raise ValueError('unknown priority override')
         if args.recent:
             populate(inventory, repos, False, SOURCE)
-        verify_docs(inventory, recent, targets)
+        documents = read_docs()
+        verify_docs(inventory, recent, targets, documents)
+        if args.self_test:
+            check_cli(args.repos_root)
+            check_doc_mutations(inventory, recent, targets, documents)
+            check_history_mutations(inventory, recent)
         print('Verified parent trees and blobs:', len(inventory), 'commits,',
               sum(len(item['changes']) for item in inventory), 'file occurrences')
         print(snapshot_text(recent))
