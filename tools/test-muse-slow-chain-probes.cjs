@@ -335,6 +335,30 @@ process.on('beforeExit', () => {
   }
   console.log('PASS a budget-skipped hidden reserve remains eligible for the next primary endpoint and fresh proof');
   {
+    const scenario = await fixture(3, false, [8500, 8500, 8500], [5000, 100]);
+    const manager = scenario.m;
+    const plan = handoffPlan(scenario, { sameNetwork: true, foreground: false });
+    manager.bootVerificationDeadlineAt = now + 18000;
+    manager.bootPlanCache = plan;
+    const probeDelay = manager.probeDelay.bind(manager);
+    manager.probeDelay = async (name, url, budget, cacheResult, pending, priority) => {
+      if (priority === ProbePriority.HANDOFF_RESERVE) {
+        await wait(budget);
+        return -3;
+      }
+      return probeDelay(name, url, budget, cacheResult, pending, priority);
+    };
+    const started = now;
+    assert.equal(await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration)), false);
+    assert.equal(now - started, 1900);
+    assert.equal(scenario.requests.length, 0, 'exact-expiry reserve candidates never create controller requests');
+    assert.deepEqual(plan.exhaustedHandoff.names, [scenario.names[0]],
+      'reserve candidates settled as budget-exhausted remain eligible for the next wave');
+    assert.equal(manager.getMeasuredDelays().size, 0);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS exact-expiry reserve settlement records unsent candidates independently of dropped rows');
+  {
     const f = await fixture(8, false, [], 900);
     f.m.snapshot.networkTransitionPending = true;
     f.m.snapshot.verifiedExitReady = false;

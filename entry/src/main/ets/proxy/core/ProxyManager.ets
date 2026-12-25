@@ -8278,13 +8278,13 @@ export class ProxyManagerImpl implements IProxyManager {
           (name: string, remaining: number): Promise<number> => {
             sampled.add(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
-              ProbePriority.HANDOFF_RESERVE);
+              ProbePriority.HANDOFF_RESERVE).then((delay: number): number => {
+                if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) { sampled.delete(name); }
+                return delay;
+              });
           }, current, started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
-            for (const row of rows) {
-              if (row.delay === STICKY_PROBE_BUDGET_EXHAUSTED) { sampled.delete(row.name); }
-            }
             const elapsed: number = Math.max(0, Date.now() - started);
             const anyValid: boolean = rows.some((row: RouteSample): boolean =>
               validLatency(row.delay) && this.stickyHealth.eligible(row.name));
