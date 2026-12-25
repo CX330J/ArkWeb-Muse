@@ -839,6 +839,50 @@ test('invalid, info-only and unwritable re-imports retain original metadata and 
     assert.equal(target.updatedAt, 0);
   }
 });
+test('failed deletion cannot discard an earlier queued replacement after its file was published', async () => {
+  const { subs, failedFlushes, persisted, release, snapshots } = await heldRegistry('A', 'paste');
+  subs.records[1].url = '';
+  subs.dataCache.set('paste', parsed('old'));
+  disk.set(subs.cachePath('paste'), response('old').rawYaml);
+  SubscriptionLoader.parsePasted = async () => response('replacement');
+  const first = subs.refreshSubscription('A');
+  await settle();
+  const replacement = subs.addSubscriptionFromText('fixture', 'paste', 'paste');
+  await settle();
+  assert.equal(disk.get(subs.cachePath('paste')), response('replacement').rawYaml);
+  failedFlushes.add(3);
+  const removal = assert.rejects(subs.remove('paste'), /not persisted/);
+  await settle();
+  assert.equal((await subs.addSubscriptionFromText('later', 'paste', 'paste')).ok, false);
+  release();
+  await Promise.all([first, removal]);
+  assert.equal((await replacement).ok, true);
+  assert.equal(snapshots.length, 3);
+  assert.ok(subs.list()[1].updatedAt > 0);
+  assert.equal(subs.dataCache.get('paste').proxies[0].name, 'replacement');
+  assert.equal(subs.pendingRemovals.size, 0);
+  assert.equal(await subs.retryPendingRegistrySave(), true);
+  await assertRestored(subs, persisted, ['A', 'paste'], 'A');
+});
+test('pending removal suppresses new network dispatch even before its registry turn', async () => {
+  const { subs, release, persisted } = await heldRegistry('A', 'B');
+  const activation = subs.setActive('B');
+  const source = deferred();
+  subs.resolveRecordUrl = () => source.promise;
+  let fetches = 0;
+  SubscriptionLoader.fetchAndParse = async () => { fetches++; return response('unexpected'); };
+  const earlier = subs.refreshSubscription('A');
+  await settle();
+  const removal = subs.remove('A');
+  await settle();
+  source.resolve('https://fixture.invalid/A');
+  assert.equal((await earlier).ok, false);
+  assert.equal((await subs.refreshSubscription('A')).ok, false);
+  assert.equal(fetches, 0);
+  release();
+  await Promise.all([activation, removal]);
+  await assertRestored(subs, persisted, ['B'], 'B');
+});
 test('a re-import cannot race another import or resurrect a deleted target', async () => {
   const subs = subscriptions('paste');
   await subs.init();

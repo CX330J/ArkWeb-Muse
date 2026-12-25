@@ -1333,7 +1333,7 @@ export class Subscriptions {
     const generation: number = this.beginRequest(id);
     try {
       const parsed: SubscriptionParseResult = await SubscriptionLoader.parsePasted(text);
-      if (this.requestGenerations.get(id) !== generation) {
+      if (this.requestGenerations.get(id) !== generation || this.pendingRemovals.has(id)) {
         return { ok: false, error: '订阅已删除或导入已被替代' };
       }
       if (!parsed.ok || !hasUsableSubscriptionProxyNodes(parsed.data.proxies)) {
@@ -1511,7 +1511,6 @@ export class Subscriptions {
     await this.init();
     const pending: Promise<void> | undefined = this.pendingRemovals.get(id);
     if (pending !== undefined) { return pending; }
-    this.requestGenerations.delete(id);
     const removal: Promise<void> = this.removeSubscription(id);
     this.pendingRemovals.set(id, removal);
     try {
@@ -1532,6 +1531,7 @@ export class Subscriptions {
         return RegistryWrite.FAILED;
       }
       if (saved === RegistryWrite.FAILED) { return saved; }
+      this.requestGenerations.delete(id);
       this.records = next;
       this.activeId = active;
       this.dataCache.delete(id);
@@ -1710,16 +1710,18 @@ export class Subscriptions {
     const generation: number = reserved ?? this.beginRequest(record.id);
     const current = (): boolean => this.requestGenerations.get(record.id) === generation;
     const stale: SubscriptionOpResult = { ok: false, error: '订阅已删除或刷新请求已被替代' };
-    if (!current()) { return stale; }
+    if (!current() || this.pendingRemovals.has(record.id)) { return stale; }
     const sourceUrl: string = await this.resolveRecordUrl(record);
-    if (!current() || (timed !== undefined && !timed.canFetch())) { return stale; }
+    if (!current() || this.pendingRemovals.has(record.id) || (timed !== undefined && !timed.canFetch())) {
+      return stale;
+    }
     if (sourceUrl.length === 0) {
       // Pasted subscriptions have no source URL; nothing to refresh.
       return { ok: false, error: 'subscription has no source url (pasted content)' };
     }
     if (timed !== undefined) { timed.started.add(record.id); }
     const parsed: SubscriptionParseResult = await SubscriptionLoader.fetchAndParse(sourceUrl);
-    if (!current()) { return stale; }
+    if (!current() || this.pendingRemovals.has(record.id)) { return stale; }
     if (!parsed.ok) {
       if (this.records.indexOf(record) < 0) {
         return { ok: false, error: parsed.error !== undefined ? parsed.error : '订阅下载失败' };
