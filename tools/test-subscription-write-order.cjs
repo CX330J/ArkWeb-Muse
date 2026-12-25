@@ -491,6 +491,56 @@ test('32 independent two-key combinations: refresh B then delete A, four outcome
   }
   assert.equal(checked, 32);
 });
+test('384 interleavings converge after retry across activation, removal and refresh', async () => {
+  const orders = [
+    ['remove', 'refresh', 'activate'], ['remove', 'activate', 'refresh'],
+    ['refresh', 'remove', 'activate'], ['refresh', 'activate', 'remove'],
+    ['activate', 'remove', 'refresh'], ['activate', 'refresh', 'remove']
+  ];
+  let checked = 0;
+  for (const order of orders) {
+    for (let failedWrites = 0; failedWrites < 64; failedWrites++) {
+      disk.clear();
+      const subs = subscriptions('A', 'B', 'C');
+      await subs.init();
+      const persisted = new Map([[KEY_REGISTRY, JSON.stringify(subs.list())], [KEY_ACTIVE_ID, 'A']]);
+      const first = deferred();
+      const keys = [];
+      subs.prefs = { async putStringDurable(key, value) {
+        const position = keys.length;
+        keys.push(key);
+        if (position < 2) await first.promise;
+        if (failedWrites & (1 << position)) throw Error('fixture');
+        persisted.set(key, value);
+      } };
+      SubscriptionLoader.fetchAndParse = async () => response('fresh');
+      let removed = false;
+      const tasks = [];
+      for (const action of order) {
+        if (action === 'remove') {
+          tasks.push(subs.remove('A').then(() => { removed = true; }, error => assert.match(error.message, /not persisted/)));
+        } else if (action === 'refresh') {
+          tasks.push(subs.refreshSubscription('B').then(result => assert.equal(result.ok, true)));
+        } else {
+          tasks.push(subs.setActive('C'));
+        }
+        await settle();
+        assert.equal(keys.length, 2);
+      }
+      first.resolve();
+      await Promise.all(tasks);
+      assert.ok(keys.length === 6 || keys.length === 8);
+      if (subs.registrySavePending) assert.equal(await subs.retryPendingRegistrySave(), true);
+      assert.equal(subs.registrySavePending, false);
+      assert.equal(subs.registryWrite, null);
+      assert.equal(subs.pendingRemovals.size, 0);
+      assert.deepEqual(keys, Array(keys.length / 2).fill([KEY_REGISTRY, KEY_ACTIVE_ID]).flat());
+      await assertRestored(subs, persisted, removed ? ['B', 'C'] : ['A', 'B', 'C'], 'C');
+      checked++;
+    }
+  }
+  assert.equal(checked, 384);
+});
 test('failed compensation retains both caches and retries the live pair, not the rejected deletion', async () => {
   for (const failedKey of [KEY_REGISTRY, KEY_ACTIVE_ID]) {
     const subs = subscriptions('A', 'B');
