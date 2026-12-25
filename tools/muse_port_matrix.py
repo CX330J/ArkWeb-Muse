@@ -242,11 +242,13 @@ def main():
     parser.add_argument('--repos-root', type=Path, default=Path('F:/xiangmu'))
     parser.add_argument('--recent', action='store_true', help='only the last 30 origin/main commits, without local tests')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--commit', help='unique Muse SHA prefix (7+ digits); show file and target blobs')
+    mode.add_argument('--commit', help='unique Muse SHA prefix (7-40 hex digits); show file and target blobs')
     mode.add_argument('--json', action='store_true', help='all records with exact paths and blob identifiers')
     mode.add_argument('--index', action='store_true', help='print the Markdown inventory')
     parser.add_argument('--ranges', action='store_true', help='with --commit: target to Muse final, zero-based half-open')
     args = parser.parse_args()
+    if args.commit is not None and not re.fullmatch(r'[0-9a-f]{7,40}', args.commit):
+        parser.error('--commit needs 7-40 lowercase hexadecimal digits')
     if args.ranges and not args.commit:
         parser.error('--ranges needs --commit')
     repos = {app: args.repos_root / ('ArkWeb-' + app) for app in TARGETS}
@@ -256,7 +258,7 @@ def main():
     records = recent if args.recent else inventory
     if args.commit:
         records = [item for item in records if item['sha'].startswith(args.commit)]
-        if len(args.commit) < 7 or len(records) != 1:
+        if len(records) != 1:
             parser.error('expected one unique SHA in the pinned range')
     populate(records, repos, args.ranges, PRODUCT if args.recent else SOURCE)
     if args.commit or args.json:
