@@ -17,7 +17,10 @@ const option = (args, name, fallback) => args.includes('--' + name) ? args[args.
 const { percentile, numericValues } = audit;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const peak = values => values.length ? values.reduce((highest, value) => Math.max(highest, value)) : null;
-const errorCode = error => /^(HDC_COMMAND_FAILED|APP_NOT_INSTALLED|BUILD_CHANGED|LAUNCH_REJECTED|SCREEN_LOCKED|LAUNCH_PROCESS_MISSING|PROCESS_RECOVERY_FAILED|REQUIRED_CLEANUP_FAILED|EACCES|EBUSY|ENOENT|EPERM|ENOSPC|ETIMEDOUT)$/.test(error?.code) ? error.code : 'COMMAND_ERROR';
+const knownCode = code => typeof code === 'string' && /^(COMMAND_ERROR|HDC_COMMAND_FAILED|APP_NOT_INSTALLED|BUILD_CHANGED|LAUNCH_REJECTED|SCREEN_LOCKED|LAUNCH_PROCESS_MISSING|PROCESS_RECOVERY_FAILED|REQUIRED_CLEANUP_FAILED|EACCES|EBUSY|ENOENT|EPERM|ENOSPC|ETIMEDOUT)$/.test(code);
+const errorCode = error => knownCode(error?.code) ? error.code : 'COMMAND_ERROR';
+const frameSource = 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS';
+const rendererAttribution = 'unavailable; no reliable app-to-renderer process mapping configured';
 const { runtimeAlias } = audit;
 const faultAlias = value => 'fault-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
 
@@ -75,23 +78,72 @@ function configuration(args) {
   return config;
 }
 
-function validateResume(state, config, manifestHash) {
+function safeCheckpoint(state, config, apps) {
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const shape = rules => value => record(value) && Object.keys(value).every(key => Object.hasOwn(rules, key) && rules[key](value[key]));
+  const list = check => value => Array.isArray(value) && value.every(check);
+  const matches = pattern => value => typeof value === 'string' && pattern.test(value);
+  const optional = check => value => value === null || check(value);
+  const flag = value => typeof value === 'boolean';
+  const metric = optional(Number.isFinite);
+  const timestamp = matches(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  const pid = matches(/^(?:[1-9]\d{0,9})?$/);
+  const digest = matches(/^[a-f0-9]{64}$/);
+  const status = matches(/^(running|interrupted|blocked_screen_locked|blocked-cleanup|completed|completed-with-gaps|completed-with-failures|failed)$/);
+  const phase = matches(/^(reference|acceptance)$/);
+  const page = matches(/^(layout-unavailable|proxy-gate|native-overlay|web-surface-unconfirmed|authentication-page|scrollability-unconfirmed|web-bounds-invalid|scrollable-web)$/);
+  const fault = matches(/^fault-[0-9a-f]{16}$/);
+  const failure = value => typeof value === 'string' && (fault(value) || knownCode(value.replace(/^cycle-\d+-/, '')) ||
+    ['unexpected-process-exit-or-restart', 'unexpected-process-change-during-cycle'].includes(value));
+  const build = shape({ commit: matches(/^(?:[a-f0-9]{40}|[a-f0-9]{64})?$/), localDiffHash: digest,
+    localHapSha256: optional(digest), installedHapBytesVerified: flag, versionCode: Number.isSafeInteger });
+  const frames = shape({ source: value => value === frameSource, pid, frames: Number.isSafeInteger, available: flag,
+    durationMs: metric, fps: metric, frameIntervalP50Ms: metric, frameIntervalP95Ms: metric, frameIntervalP99Ms: metric,
+    longestIntervalMs: metric, over33Ms: metric, over66Ms: metric, intervalsMs: list(Number.isFinite) });
+  const summary = shape({ ...Object.fromEntries(Object.keys(summarize([])).map(key => [key, metric])),
+    rendererAttribution: value => value === rendererAttribution });
+  const result = entry => {
+    const app = apps.find(candidate => candidate.id === entry?.app);
+    if (!app || entry.bundle !== app.bundle) return false;
+    const screenshot = value => typeof value === 'string' && value.startsWith(app.id + '-') &&
+      /^(reference|acceptance)-(failure|\d+(-(fault|process|error))?)-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\.png$/.test(value.slice(app.id.length + 1));
+    const launch = shape({ ok: flag, commandOk: flag, timingValid: flag, status: value => value === 'launched',
+      bundle: value => value === app.bundle, ability: value => value === app.ability, mode: matches(/^(Cold|Hot)$/),
+      totalTimeMs: metric, waitTimeMs: value => value === 'unavailable' || metric(value) });
+    const sample = shape({ cycle: Number.isSafeInteger, at: timestamp, pid, renderExits: metric, unexpectedRestart: flag,
+      screenshot, rssKb: metric, pageState: page, motionRange: shape({ start: metric, end: metric }), frames: optional(frames),
+      capsuleProxyScenario: flag, relaunch: launch, backgroundForegroundScenario: flag, faultsObserved: flag,
+      observedEndPid: pid, error: knownCode, hitches: optional(value => record(value) && Object.entries(value).every(([key, count]) =>
+        /^\d{1,4}(?:\.\d{1,4})?$/.test(key) && Number.isSafeInteger(count))) });
+    return shape({ app: value => value === app.id, bundle: value => value === app.bundle, round: Number.isSafeInteger,
+      phase, build, samples: list(sample), failures: list(failure), elapsedMs: Number.isFinite, budgetMs: Number.isFinite,
+      complete: flag, status, launches: list(launch), summary, screenshot })(entry);
+  };
+  const event = shape({ at: timestamp, app: value => value === 'environment' || config.apps.includes(value),
+    type: matches(/^(scenario-unavailable|scenario-complete|metric-unavailable|phase-start|local-artifact-unavailable|intentional-cold-start|unexpected-process-change|artifact-unavailable|new-fault|cycle-failed|phase-interrupted|phase-failed|phase-complete)$/),
+    scenario: matches(/^(capsule-selector|capsule-second-tap|capsule-proxy-panel|web-scroll|background-foreground)$/),
+    metric: matches(/^(cpu|system|refresh-rate|faultlog-list|window-list|rss|trace-start|app-buffer-frames|window-hitches|fault-header)$/),
+    reason: page, code: knownCode, fault, phase, status, round: Number.isSafeInteger, minutes: Number.isFinite,
+    cycle: Number.isSafeInteger, failures: Number.isSafeInteger });
+  return shape({ schema: Number.isInteger, runId: value => typeof value === 'string', startedAt: timestamp,
+    finishedAt: optional(timestamp), interrupted: flag, status, apps: list(value => config.apps.includes(value)),
+    device: value => value === state.device, minutes: Number.isFinite, referenceMinutes: Number.isFinite,
+    rounds: Number.isSafeInteger, traceEvery: Number.isSafeInteger, manifestHash: value => typeof value === 'string',
+    environment: shape({ cpu: optional(matches(/^(aarch64|arm64|x86_64|armv7l)$/)),
+      system: optional(matches(/^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/)),
+      refreshRate: optional(list(matches(/^Refresh Rate:\d{1,3}$/))) }),
+    results: list(result), events: list(event), cleanup: shape({ failures: value => Array.isArray(value) && !value.length, complete: flag }) })(state);
+}
+
+function validateResume(state, config, manifestHash, apps = []) {
   if (state.schema !== 3) throw Error('Unsupported checkpoint schema; use a new output directory');
   for (const key of ['device', 'minutes', 'referenceMinutes', 'rounds', 'traceEvery']) {
     const expected = key === 'device' ? runtimeAlias(config.device, state.runId) : config[key];
     if (state[key] !== expected) throw Error('Resume parameter changed: ' + key);
   }
   if (JSON.stringify(state.apps) !== JSON.stringify(config.apps) || state.manifestHash !== manifestHash) throw Error('Resume workload changed');
-  const digests = new Set(['manifestHash', 'localDiffHash', 'localHapSha256', 'commit']);
-  JSON.stringify(state, (key, value) => {
-    if (digests.has(key) && typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)) return value;
-    if (key === 'system' && /^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/.test(value)) return value;
-    if (/^(?:raw.*|.*(?:text|header|cookie|credential|secret|token|email|phone|ssid|accountName|profileName|nodeName|userName|deviceId|reasonText))$/i.test(key) ||
-        audit.findPrivacyViolations(key).length || (typeof value === 'string' && (audit.findPrivacyViolations(value).length ||
-        (config.device.length >= 6 && value.includes(config.device)))) ||
-        (key === 'fault' && !/^fault-[0-9a-f]{16}$/.test(value))) throw Error('Unsafe checkpoint content');
-    return value;
-  });
+  if (state.cleanup?.failures?.length) throw Error('Unresolved cleanup; do not resume');
+  if (!safeCheckpoint(state, config, apps)) throw Error('Unsafe checkpoint content');
 }
 
 async function parseFrameTrace(filename, pid, range = {}) {
@@ -109,7 +161,7 @@ async function parseFrameTrace(filename, pid, range = {}) {
   }
   const { unique, intervals, durationUs, rate } = audit.frameSeries(stamps);
   return {
-    source: 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS',
+    source: frameSource,
     pid: targetPid, frames: unique.length, available: rate !== null, durationMs: durationUs / 1000,
     fps: rate,
     frameIntervalP50Ms: percentile(intervals, 0.5), frameIntervalP95Ms: percentile(intervals, 0.95),
@@ -139,7 +191,7 @@ function summarize(samples) {
     backgroundRoundTrips: samples.filter(sample => sample.backgroundForegroundScenario === true).length,
     unexpectedRestarts: samples.filter(sample => sample.unexpectedRestart === true).length,
     renderExits: samples.length && renderCounts.length === samples.length ? renderCounts.reduce((sum, value) => sum + value, 0) : null,
-    rendererAttribution: 'unavailable; no reliable app-to-renderer process mapping configured'
+    rendererAttribution
   };
 }
 
@@ -220,7 +272,6 @@ async function main(args, dependencies = {}) {
   const resume = option(args, 'resume', '');
   const output = path.resolve(resume || option(args, 'output', path.join(require('node:os').tmpdir(), 'arkweb-stress', new Date().toISOString().replace(/[:.]/g, '-'))));
   audit.assertExternalOutput(output);
-  fs.mkdirSync(output, { recursive: true });
   const checkpoint = path.join(output, 'checkpoint.json');
   if (resume && !fs.existsSync(checkpoint)) throw Error('Resume checkpoint does not exist');
   if (!resume && fs.existsSync(checkpoint)) throw Error('Output already contains a checkpoint; use --resume or a new directory');
@@ -229,8 +280,10 @@ async function main(args, dependencies = {}) {
     schema: 3, runId, startedAt: new Date(now()).toISOString(), ...config, device: runtimeAlias(config.device, runId),
     manifestHash, environment: {}, results: [], events: [], cleanup: { failures: [], complete: false }
   };
-  validateResume(state, config, manifestHash);
+  validateResume(state, config, manifestHash, apps);
   if (!Array.isArray(state.cleanup?.failures) || state.cleanup.failures.length) throw Error('Unresolved cleanup; do not resume');
+  if (!Array.isArray(state.results) || !Array.isArray(state.events) || !state.environment) throw Error('Incomplete checkpoint');
+  if (!resume) fs.mkdirSync(output, { recursive: true });
   state.interrupted = false;
   for (const result of state.results) {
     const app = apps.find(candidate => candidate.id === result.app);

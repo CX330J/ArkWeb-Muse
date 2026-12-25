@@ -131,15 +131,30 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       cleanup: { failures: [] }, environment: { system: 'HarmonyOS-6.0.0.123' }, results: [], events: [] };
     validateResume(state, config, manifestHash);
     let attempts = 0;
-    for (const payload of [{ rawHeader: 'fixture' }, { accountName: 'fixture' }, { detail: 'test@example.org' },
-      { fault: 'jscrash-test.healthy-private-marker.log' }, { source: 'private-device' }, { '203.0.113.7': 5 }]) {
-      const text = JSON.stringify({ ...state, events: [payload] });
+    const eventPayloads = [{ rawHeader: 'fixture' }, { accountName: 'fixture' }, { detail: 'test@example.org' },
+      { fault: 'jscrash-test.healthy-private-marker.log' }, { source: 'private-device' }, { '203.0.113.7': 5 },
+      { description: 'fixture' }, { reason: 'fixture' }, { commit: 'f'.repeat(40) }, { code: ['COMMAND_ERROR'] }];
+    const result = { app: 'healthy', bundle: 'test.healthy', samples: [], failures: [] };
+    for (const payload of [...eventPayloads.map(entry => ({ events: [entry] })),
+      { environment: { notes: 'fixture' } }, { cleanup: { failures: [], path: 'fixture' } },
+      { results: [{ ...result, failures: ['jscrash-test.healthy-private-marker.log'] }] },
+      { results: [{ ...result, build: { commit: 'fixture' } }] },
+      { results: [{ ...result, samples: [{ hitches: { fixture: 1 } }] }] },
+      { results: [{ ...result, samples: [{ frames: { intervalsMs: [16, 'fixture'] } }] }] },
+      { results: [{ ...result, samples: [{ screenshot: 'fixture.png' }] }] },
+      { results: [{ ...result, launches: [{ ability: 'fixture' }] }] },
+      { results: [{ ...result, samples: [{ relaunch: { bundle: 'fixture' } }] }] }]) {
+      const text = JSON.stringify({ ...state, ...payload });
       const checkpoint = path.join(folder, 'checkpoint.json');
       fs.writeFileSync(checkpoint, text);
       await assert.rejects(main(args, { execute: async () => { attempts++; throw Error(); } }), /Unsafe checkpoint content/);
       assert.equal(fs.readFileSync(checkpoint, 'utf8'), text);
       assert.deepEqual(fs.readdirSync(folder), ['checkpoint.json']);
     }
+    assert.equal(attempts, 0);
+    const missing = path.join(directory, 'missing-resume');
+    await assert.rejects(main([...args.slice(0, -1), missing], { execute: async () => { attempts++; } }), /does not exist/);
+    assert.equal(fs.existsSync(missing), false);
     assert.equal(attempts, 0);
   });
   await test('mocked serial run continues after missing app and launch failure, tracks recovery and relative HDC transfers', async () => {
