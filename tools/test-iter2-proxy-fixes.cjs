@@ -175,8 +175,8 @@ async function schedulerCases() {
 
 function sourceCases() {
   const manager = fs.readFileSync(path.join(root, 'entry/src/main/ets/proxy/core/ProxyManager.ets'), 'utf8');
-  assert.match(manager, /const HANDOFF_SETTLE_MS: number = 500/);
-  assert.match(manager, /private scheduleHandoffRetry\(generation: number, epoch: number, networkId: number, key: string\)/);
+  assert.match(manager, /const HANDOFF_SETTLE_MS: number = 200;/);
+  assert.match(manager, /private scheduleHandoffRetry\(generation: number, epoch: number, networkId: number, key: string,\s*delayMs: number = HANDOFF_SETTLE_MS\)/);
   assert.match(manager, /if \(this\.handoffRetryTimer !== -1 \|\| this\.handoffRetryEpoch === epoch \|\| this\.poolTasksStopped \|\|/);
   assert.match(manager, /this\.snapshot\.networkTransitionPending = true;/);
   assert.match(manager, /this\.persistValidatedPool\(\);\s*return;/);

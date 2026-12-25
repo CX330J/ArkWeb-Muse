@@ -59,7 +59,7 @@ async function test(name, action) {
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
     assert.deepEqual(probes.map(row => row[0]).slice(0, 3), ['A', 'B', 'C']);
     assert.ok(probes.length >= 3, 'all fast candidates start in the bounded race');
-    assert.equal(serial.some(row => row[1] === 3500), false, 'old-bearer slot-0 timeout is skipped');
+    assert.deepEqual(serial.map(row => row[0]), ['B'], 'the old bearer must not get a serial write before the race');
     assert.equal(m.snapshot.activeNode, 'B', 'freshly verified candidate is selected');
     assert.equal(m.snapshot.verifiedExitReady, false, 'selector proof alone does not open the gate');
     assert.equal(m.snapshot.networkTransitionPending, true);
@@ -75,12 +75,12 @@ async function test(name, action) {
     const writes = [];
     m.writeRoute = async (group, name, generation, epoch, id, timeout) => {
       writes.push([name, timeout]);
-      advance(120);
+      advance(1900);
       return 200;
     };
     m.runAutoSelectInternal = async () => { throw Error('same bearer must not start the candidate race'); };
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
-    assert.deepEqual(writes, [['A', 3500]]);
+    assert.deepEqual(writes, [['A', 1800]]);
   });
 
   await test('same-bearer transition demotes an over-wall slot-0 proof into the verified race', async () => {
@@ -93,14 +93,14 @@ async function test(name, action) {
     const writes = [];
     m.writeRoute = async (group, name, generation, epoch, id, timeout) => {
       writes.push([name, timeout]);
-      advance(3300);
+      advance(1901);
       return 200;
     };
     let raceCalls = 0;
     m.hasActiveExitCandidates = () => false;
     m.runAutoSelectInternal = async () => { raceCalls++; return false; };
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), false);
-    assert.deepEqual(writes, [['A', 3500]]);
+    assert.deepEqual(writes, [['A', 1800]]);
     assert.equal(raceCalls, 1, 'an over-wall same-bearer proof falls through to the full verified race');
     assert.equal(m.snapshot.verifiedExitReady, false, 'the fast gate never opens on an over-wall proof');
   });
@@ -125,7 +125,7 @@ async function test(name, action) {
       budget, remembered) => runAutoSelect(initial, generation, concurrency, timeout, successes, 0, wave,
         budget, remembered);
     assert.equal(await m.verifyAndSelectInitialExit(m.lifecycleGeneration), true);
-    assert.equal(calls.some(row => row[1] === 3500), false, 'unknown remembered identity never gets serial proof');
+    assert.deepEqual(calls.map(row => row[0]), ['B'], 'unknown remembered identity never gets serial proof');
     assert.deepEqual(probes.map(row => row[0]).slice(0, 2), ['A', 'B']);
   });
 
