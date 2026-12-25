@@ -756,7 +756,7 @@ test('32 independent two-key combinations: refresh B then delete A, four outcome
   }
   assert.equal(checked, 32);
 });
-test('384 interleavings converge after retry across activation, removal and refresh', async () => {
+async function checkRegistryInterleavings(faultMasks) {
   const orders = [
     ['remove', 'refresh', 'activate'], ['remove', 'activate', 'refresh'],
     ['refresh', 'remove', 'activate'], ['refresh', 'activate', 'remove'],
@@ -764,7 +764,7 @@ test('384 interleavings converge after retry across activation, removal and refr
   ];
   let checked = 0;
   for (const order of orders) {
-    for (let failedWrites = 0; failedWrites < 64; failedWrites++) {
+    for (let failedWrites = 0; failedWrites < faultMasks; failedWrites++) {
       disk.clear();
       const subs = subscriptions('A', 'B', 'C');
       await subs.init();
@@ -795,7 +795,12 @@ test('384 interleavings converge after retry across activation, removal and refr
       first.resolve();
       await Promise.all(tasks);
       assert.ok(keys.length === 6 || keys.length === 8);
-      if (subs.registrySavePending) assert.equal(await subs.retryPendingRegistrySave(), true);
+      if (subs.registrySavePending) {
+        const retryFails = ((failedWrites >> keys.length) & 3) !== 0;
+        assert.equal(await subs.retryPendingRegistrySave(), !retryFails);
+        assert.equal(subs.registrySavePending, retryFails);
+        if (retryFails) assert.equal(await subs.retryPendingRegistrySave(), true);
+      }
       assert.equal(subs.registrySavePending, false);
       assert.equal(subs.registryWrite, null);
       assert.equal(subs.pendingRemovals.size, 0);
@@ -804,7 +809,13 @@ test('384 interleavings converge after retry across activation, removal and refr
       checked++;
     }
   }
-  assert.equal(checked, 384);
+  return checked;
+}
+test('384 interleavings converge after retry across activation, removal and refresh', async () => {
+  assert.equal(await checkRegistryInterleavings(64), 384);
+});
+test('1536 interleavings cover eight write faults including compensation and retry failure', async () => {
+  assert.equal(await checkRegistryInterleavings(256), 1536);
 });
 test('failed compensation retains both caches and retries the live pair, not the rejected deletion', async () => {
   for (const failedKey of [KEY_REGISTRY, KEY_ACTIVE_ID]) {
