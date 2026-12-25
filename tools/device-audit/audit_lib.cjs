@@ -1544,6 +1544,17 @@ async function analyzeImages(files) {
   }
 }
 
+function plausibleLuma(item) {
+  if (!item) return false;
+  const { nearWhiteRatio: white, nearBlackRatio: black, meanLuma: mean, lumaStd: deviation } = item;
+  if (![white, black, mean, deviation].every(Number.isFinite) || white < 0 || white > 1 || black < 0 || black > 1 ||
+      white + black > 1.0001 || mean < 0 || mean > 255 || deviation < 0 || deviation > 127.5) return false;
+  const middle = Math.max(0, 1 - white - black);
+  const roundingAllowance = 0.02;
+  return mean + roundingAllowance >= 245 * white + 11 * middle &&
+    mean - roundingAllowance <= 255 * white + 244 * middle + 10 * black;
+}
+
 function evaluateTransitionFrames(frames, analysis) {
   const output = {
     available: Boolean(analysis && analysis.available),
@@ -1555,9 +1566,7 @@ function evaluateTransitionFrames(frames, analysis) {
   };
   if (analysis?.available !== true || !frames.length || !Array.isArray(analysis.frames) || analysis.frames.length !== frames.length ||
       frames.some((frame, index) => !Number.isSafeInteger(frame?.atMs) || frame.atMs < 0 || (index && frame.atMs <= frames[index - 1].atMs)) ||
-      analysis.frames.some(item => ![item?.nearWhiteRatio, item?.nearBlackRatio, item?.lumaStd, item?.meanLuma].every(Number.isFinite) ||
-        item.nearWhiteRatio < 0 || item.nearBlackRatio < 0 || item.nearWhiteRatio + item.nearBlackRatio > 1.0001 ||
-        item.lumaStd < 0 || item.lumaStd > 127.5 || item.meanLuma < 0 || item.meanLuma > 255)) {
+      !analysis.frames.every(plausibleLuma)) {
     output.available = false;
     output.reason = (analysis && analysis.reason) || 'image-analysis-unavailable';
     return output;

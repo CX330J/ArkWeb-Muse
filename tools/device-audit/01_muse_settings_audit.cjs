@@ -52,7 +52,8 @@ function summarizeResult(result) {
   const valid = transitions.filter(item => {
     const samples = item.visualFrameSamples;
     if (item.visualFrameCount !== lib.FRAME_TIMES.length || !Array.isArray(samples) || samples.length !== item.visualFrameCount ||
-        !Number.isInteger(item.blankOrWhiteFlashFrames) || samples.some((sample, index) => sample?.index !== index)) return false;
+        !Number.isInteger(item.blankOrWhiteFlashFrames) ||
+        samples.some((sample, index) => sample?.index !== index || sample.atMs < lib.FRAME_TIMES[index])) return false;
     const replay = lib.evaluateTransitionFrames(samples, { available: true, frames: samples });
     return replay.available && replay.blankOrWhiteFlashFrames === item.blankOrWhiteFlashFrames;
   });

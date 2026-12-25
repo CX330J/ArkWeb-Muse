@@ -497,6 +497,8 @@ test('offline orchestrator binds run, device, times and module identity; replay 
     write(first, original);
     for (const [index, mutate, expected = 2] of [
       [0, item => { item.transitions[0].visualFrameSamples = [{}, {}, {}, {}]; }],
+      [0, item => { item.transitions[0].visualFrameSamples.forEach((sample, index) => { sample.atMs = index; }); }],
+      [0, item => { Object.assign(item.transitions[0].visualFrameSamples[1], { meanLuma: 0, lumaStd: 0, nearWhiteRatio: 0, nearBlackRatio: 0 }); }],
       [0, item => { item.settings.backChain[1].returnedToPreviousLevel = false; }],
       [0, item => { item.transitions.pop(); }],
       [0, item => { item.launch.commandOk = false; }],
