@@ -89,6 +89,27 @@ export function isNodeMatchingActive(nodeName: string, activeNodeName: string): 
   return nodeMatchesActiveKeys(nodeName, activeNodeMatchKeys(activeNodeName));
 }
 
+export function resolveActiveNodeRow(nodes: Array<ProxyNode>, activeNodeName: string): ProxyNode | undefined {
+  const active: string = activeNodeName.trim();
+  if (active.length === 0) { return undefined; }
+  const parsed: StructuredNodeName = parseStructuredName(active);
+  let exact: ProxyNode | undefined = undefined;
+  let leaf: ProxyNode | undefined = undefined;
+  let ambiguous: boolean = false;
+  for (const node of nodes) {
+    const name: string = node.name.trim();
+    if (name === active) {
+      if (exact !== undefined) { return undefined; }
+      exact = node;
+    } else if (parsed.role !== 'plain' && name.length > 0 && name === parsed.label.trim() &&
+      (node.airport.trim().length === 0 || node.airport.trim() === parsed.airport.trim())) {
+      if (leaf !== undefined) { ambiguous = true; }
+      leaf = node;
+    }
+  }
+  return exact !== undefined ? exact : (ambiguous ? undefined : leaf);
+}
+
 /** Classifier fallback used when the raw `regionCode` is not a real ISO-2. */
 function classifyEffectiveRegion(node: ProxyNode): string {
   const match = classifyNodeRegion(node.name, node.server);

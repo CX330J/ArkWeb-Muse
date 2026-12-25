@@ -48,18 +48,16 @@ import {
   isProxyUiDark
 } from './ProxyUiModels';
 import {
-  activeNodeMatchKeys,
   buildNodeRowKey,
   buildNodeRowVisualFor,
   compareNodeNames,
   effectiveRegionCode,
   filterNodesAndCountBuckets,
-  isNodeMatchingActive,
+  resolveActiveNodeRow,
   NODE_BUCKET_KEYS,
   NODE_REGION_MEMO_CAP,
   NodeRowPartition,
   NodeRowVisual,
-  nodeMatchesActiveKeys,
   nodeMatchesListFilterNormalized,
   partitionNodeRows,
   uniqueLazyForEachKeys
@@ -244,10 +242,10 @@ function applyNodeSort(rows: Array<ProxyNode>, sortMode: NodeSortMode,
     return;
   }
   if (sortMode === NodeSortMode.CURRENT) {
-    const activeKeys: Array<string> = activeNodeMatchKeys(activeNodeName);
+    const selected: ProxyNode | undefined = resolveActiveNodeRow(rows, activeNodeName);
     rows.sort((a: ProxyNode, b: ProxyNode) => {
-      const aActive: number = nodeMatchesActiveKeys(a.name, activeKeys) ? 1 : 0;
-      const bActive: number = nodeMatchesActiveKeys(b.name, activeKeys) ? 1 : 0;
+      const aActive: number = a === selected ? 1 : 0;
+      const bActive: number = b === selected ? 1 : 0;
       if (aActive !== bActive) {
         return bActive - aActive;
       }
@@ -690,7 +688,7 @@ export struct NodeExplorerView {
    * on the VERY NEXT FRAME (0ms perceived latency) instead of waiting for the
    * host echo; a 2s safety timer retires it if the host rejects/ignores.
    */
-  @State private pendingActiveName: string = '';
+  @State private pendingActiveId: string = '';
   /** Safety timeout that retires the optimistic selection (ms handle). */
   private pendingActiveTimer: number = -1;
 
@@ -729,9 +727,7 @@ export struct NodeExplorerView {
   private regionMemo: Map<string, string> = new Map<string, string>();
   private regionMemoPoolSize: number = -1;
   private regionMemoLeadKey: string = '';
-  /** Trimmed ` | ` segments of the active node label, split ONCE per change. */
-  private activeSegments: Array<string> = [];
-  private activeSegmentsSource: string = '';
+  @State private activeRowId: string = '';
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -769,8 +765,9 @@ export struct NodeExplorerView {
     this.primaryRowsAll = [];
     this.primarySource.replaceAll([]);
     this.timeoutSource.replaceAll([]);
-    this.activeSegments = [];
-    this.activeSegmentsSource = '';
+    this.activeRowId = '';
+    this.pendingActiveId = '';
+    this.locatePending = false;
     this.lastNodesSource = null;
     this.lastPuritySource = null;
     this.hasRebuildSnapshot = false;
@@ -974,8 +971,7 @@ export struct NodeExplorerView {
       this.hasRebuildSnapshot = true;
       this.purityByName = nextPurityByName;
       this.bucketCounts = bucketCounts;
-      this.reconcilePendingActive();
-      this.refreshActiveSegments();
+      this.refreshActiveRow();
       applyNodeSort(rows, NodeSortMode.DELAY, nextPurityByName, sourceActiveName);
       const cappedRows: Array<ProxyNode> = rows.length > NODE_LIST_MAX_COUNT
         ? rows.slice(0, NODE_LIST_MAX_COUNT) : rows;
@@ -1031,10 +1027,7 @@ export struct NodeExplorerView {
     this.lastAvailableOnly = this.availableOnly;
     this.hasRebuildSnapshot = true;
     // Host echo lands first: retire an optimistic selection it has confirmed.
-    this.reconcilePendingActive();
-    // Cache the active-name split once for this rebuild so isRowActive (up to
-    // 6 calls per row) never re-splits the composite `|` label.
-    this.refreshActiveSegments();
+    this.refreshActiveRow();
     this.refreshRegionMemoForPool();
     const rows: Array<ProxyNode> = filterAndSortNodes(this.lastNodesSource === null ? [] : this.lastNodesSource, this.purityEntries,
       this.countryKey, this.debouncedSearch, this.availableOnly, NodeSortMode.DELAY,
@@ -1143,7 +1136,7 @@ export struct NodeExplorerView {
 
   private rowSnapshots(rows: Array<ProxyNode>): Array<string> {
     return rows.map((node: ProxyNode): string => buildNodeRowKey(node.name, node.delayMs, node.alive,
-      this.isRowActive(node.name), this.isNodePinging(node.name),
+      this.isRowActive(node), this.isNodePinging(node.name),
       this.purityFor(node.name)) + (this.darkMode ? ":dark" : ":light"));
   }
 
@@ -1169,10 +1162,12 @@ export struct NodeExplorerView {
   private revealActiveRow(): void {
     this.locatePending = false;
     const active: string = this.activeNodeName;
-    let index: number = this.primaryRowsAll.findIndex((node: ProxyNode): boolean => isNodeMatchingActive(node.name, active));
+    const target: string = this.activeRowId;
+    if (target.length === 0) { return; }
+    let index: number = this.primaryRowsAll.findIndex((node: ProxyNode): boolean => nodeExplorerIdentity(node) === target);
     const timedOut: boolean = index < 0;
     if (timedOut) {
-      index = this.timedOutRows.findIndex((node: ProxyNode): boolean => isNodeMatchingActive(node.name, active));
+      index = this.timedOutRows.findIndex((node: ProxyNode): boolean => nodeExplorerIdentity(node) === target);
       if (index < 0) { return; }
       this.showTimedOut = true;
       this.timedOutVisibleCount = Math.max(this.timedOutVisibleCount, index + 1);
@@ -1186,7 +1181,7 @@ export struct NodeExplorerView {
       onIdle: (): void => {
         if (this.disposed || epoch !== this.lifecycleEpoch || !this.expanded || active !== this.activeNodeName) { return; }
         const source: NodeExplorerDataSource = timedOut ? this.timeoutSource : this.primarySource;
-        if (index >= source.totalCount() || !isNodeMatchingActive(source.getData(index).node.name, active)) { return; }
+        if (index >= source.totalCount() || this.activeRowId !== target || source.getData(index).identity !== target) { return; }
         if (timedOut && !this.showTimedOut) { return; }
         const scroller: Scroller = timedOut ? this.timeoutScroller : this.primaryScroller;
         scroller.scrollToIndex(index, true, ScrollAlign.CENTER);
@@ -1286,38 +1281,15 @@ export struct NodeExplorerView {
     }
   }
 
-  /**
-   * Host echo confirmed the optimistic pick → drop the local copy (the real
-   * `activeNodeName` now paints the same row). A mismatch is left to the 2s
-   * safety timer so a slow publish never flickers the selection off.
-   */
-  private reconcilePendingActive(): void {
-    if (this.pendingActiveName.length === 0) {
-      return;
+  private refreshActiveRow(): void {
+    const active: ProxyNode | undefined = resolveActiveNodeRow(this.nodes, this.activeNodeName);
+    const identity: string = active !== undefined ? nodeExplorerIdentity(active) : '';
+    if (this.activeRowId !== identity) { this.activeRowId = identity; }
+    if (this.pendingActiveId.length > 0 && (this.pendingActiveId === identity ||
+      !this.nodes.some((node: ProxyNode): boolean => nodeExplorerIdentity(node) === this.pendingActiveId))) {
+      this.clearPendingActiveTimer();
+      this.pendingActiveId = '';
     }
-    if (!isNodeMatchingActive(this.pendingActiveName, this.activeNodeName)) {
-      return;
-    }
-    this.clearPendingActiveTimer();
-    this.pendingActiveName = '';
-  }
-
-  /**
-   * Split the active node label into its exact-match keys ONCE per active-name
-   * change. `isRowActive` is consulted up to 6× per row, so re-deriving the
-   * composite `|` variants per call was pure waste.
-   *
-   * P2-17: a node LABEL may itself contain ` | `, so the cached key set
-   * includes the FULL `role | airport | <fullLabel>` remainder and every
-   * ` | `-boundary suffix — never a bare single-segment split — otherwise a
-   * row named `🇯🇵AWS-JP10 | ISP-Recommended` (two segments) never matches.
-   */
-  private refreshActiveSegments(): void {
-    if (this.activeSegmentsSource === this.activeNodeName) {
-      return;
-    }
-    this.activeSegmentsSource = this.activeNodeName;
-    this.activeSegments = activeNodeMatchKeys(this.activeNodeName);
   }
 
   /**
@@ -1342,11 +1314,11 @@ export struct NodeExplorerView {
    * revert, then ask the host to switch.
    */
   private selectNode(nodeName: string): void {
-    const trimmed: string = nodeName.trim();
-    if (!this.isRowActive(trimmed)) {
-      if (this.pendingActiveName !== trimmed) {
-        this.pendingActiveName = trimmed;
-      }
+    const selected: ProxyNode | undefined = resolveActiveNodeRow(this.nodes, nodeName);
+    if (selected === undefined || selected.name !== nodeName) { return; }
+    const target: string = nodeExplorerIdentity(selected);
+    if (target !== this.activeRowId) {
+      if (this.pendingActiveId !== target) { this.pendingActiveId = target; }
       this.clearPendingActiveTimer();
       const epoch: number = this.lifecycleEpoch;
       this.pendingActiveTimer = setTimeout((): void => {
@@ -1354,34 +1326,18 @@ export struct NodeExplorerView {
           return;
         }
         this.pendingActiveTimer = -1;
-        if (this.pendingActiveName.length > 0) {
-          this.pendingActiveName = '';
-        }
+        if (this.pendingActiveId === target) { this.pendingActiveId = ''; }
       }, OPTIMISTIC_ACTIVE_TIMEOUT_MS);
+    } else {
+      this.clearPendingActiveTimer();
+      this.pendingActiveId = '';
     }
     this.onSelectNode(nodeName);
   }
 
-  /**
-   * True when this row is the live exit (plain or chained composite name) or
-   * an optimistic pick awaiting the host echo. Uses the pre-split segment
-   * cache instead of re-splitting `activeNodeName` on every call.
-   */
-  private isRowActive(nodeName: string): boolean {
-    const node: string = nodeName.trim();
-    if (node.length === 0) {
-      return false;
-    }
-    // Between a prop publish and the coalesced rebuild, fall back to the live
-    // matcher so the selection never lags one frame behind the host echo.
-    if (this.activeSegmentsSource !== this.activeNodeName) {
-      return isNodeMatchingActive(nodeName, this.activeNodeName)
-        || (this.pendingActiveName.length > 0 && node === this.pendingActiveName);
-    }
-    if (nodeMatchesActiveKeys(node, this.activeSegments)) {
-      return true;
-    }
-    return this.pendingActiveName.length > 0 && node === this.pendingActiveName;
+  private isRowActive(node: ProxyNode): boolean {
+    const target: string = this.pendingActiveId.length > 0 ? this.pendingActiveId : this.activeRowId;
+    return target.length > 0 && nodeExplorerIdentity(node) === target;
   }
 
   // The standby kernel drops its live membership on idle teardown. Keep
@@ -1415,7 +1371,7 @@ export struct NodeExplorerView {
     // merge enrichment, and a mis-bucketed row must never fall back to 🌍.
     // The memo is shared with the bucket tally (cleared on pool shape change).
     const regionCode: string = effectiveRegionCode(node, this.regionMemo);
-    return buildNodeRowVisualFor(node, this.isRowActive(node.name),
+    return buildNodeRowVisualFor(node, this.isRowActive(node),
       this.purityFor(node.name), regionCode);
   }
 
@@ -1511,6 +1467,7 @@ export struct NodeExplorerView {
 
   /** Empty-state title: "all timed out" reads differently from "no rows". */
   private emptyStateTitle(): string {
+    if (this.nodes.length === 0) { return '暂无节点'; }
     if (this.isFilterEmptyState()) {
       return '无匹配节点';
     }
@@ -1522,6 +1479,7 @@ export struct NodeExplorerView {
 
   /** One calm line explaining WHY the list is empty. */
   private emptyStateHint(): string {
+    if (this.nodes.length === 0) { return '请添加或启用可用订阅'; }
     if (this.isFilterEmptyState()) {
       return '当前筛选没有匹配节点，清空筛选后可查看全部节点';
     }
@@ -1541,6 +1499,7 @@ export struct NodeExplorerView {
    * the all-timed-out or no-search-match empty states.
    */
   private showAllNodes(): void {
+    this.locatePending = false;
     this.clearSearchDebounce();
     const epoch: number = this.lifecycleEpoch;
     animateAt120Hz(this.getUIContext(), CHIP_ANIM_MS,
@@ -1585,8 +1544,8 @@ export struct NodeExplorerView {
         .width('100%')
         .textAlign(TextAlign.Center)
       Row({ space: 8 }) {
-        if (this.nodes.length > 0) {
-          Button(this.hasActiveExplorerFilter() ? '清空筛选' : '显示全部节点', { type: ButtonType.Normal })
+        if (this.nodes.length > 0 && this.hasActiveExplorerFilter()) {
+          Button('清空筛选', { type: ButtonType.Normal })
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontSize(BUTTON_COMPACT)
             .fontWeight(WEIGHT_MEDIUM)
@@ -1599,7 +1558,7 @@ export struct NodeExplorerView {
             .padding(COMPACT_INSETS)
             .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
             .onClick(() => this.showAllNodes())
-            .accessibilityText(this.hasActiveExplorerFilter() ? '清空筛选，显示全部节点' : '显示全部节点')
+            .accessibilityText('清空筛选，显示全部节点')
         }
         if (!this.isFilterEmptyState()) {
           Button(this.nodes.length === 0 ? '管理订阅' : (this.batchTesting ? '测速中…' : this.recoveryActionLabel()), { type: ButtonType.Normal })
@@ -1609,7 +1568,7 @@ export struct NodeExplorerView {
             .fontColor(ProxyUiColors.primary(this.darkMode))
             .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
             .layoutWeight(1)
-            .enabled(!this.batchTesting)
+            .enabled(this.nodes.length === 0 || !this.batchTesting)
             .stateEffect(true)
             .height(BUTTON_COMPACT_HEIGHT)
             .borderRadius(BUTTON_COMPACT_RADIUS)
@@ -1855,7 +1814,7 @@ export struct NodeExplorerView {
         .width('100%')
 
       Row({ space: 8 }) {
-        Text('筛选后 ' + this.resultCount.toString())
+        Text('筛选后 ' + (this.resultCount + this.timedOutRows.length).toString())
           .fontSize(TITLE_ROW)
           .fontWeight(WEIGHT_MEDIUM)
           .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -1940,7 +1899,7 @@ export struct NodeExplorerView {
             }
             this.scheduleSearchDebounce(value);
           })
-        if (this.activeNodeName.length > 0 && this.searchText.length === 0) {
+        if (this.activeRowId.length > 0 && this.searchText.length === 0) {
           Button('定位当前节点', { type: ButtonType.Normal })
             .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
             .fontSize(BUTTON_COMPACT)

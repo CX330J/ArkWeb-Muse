@@ -195,7 +195,7 @@ function testActiveNodeIdentity() {
   const chain = declarations('proxy/chain/ChainModel.ets',
     ['NAME_DELIMITER', 'TRANSIT_ROLE', 'parseStructuredName']);
   const model = declarations('ui/proxy/NodeListModel.ets', [
-    'activeNodeMatchKeys', 'nodeMatchesActiveKeys', 'isNodeMatchingActive'
+    'activeNodeMatchKeys', 'nodeMatchesActiveKeys', 'isNodeMatchingActive', 'resolveActiveNodeRow'
   ], { parseStructuredName: chain.parseStructuredName });
   for (const role of ['落地出口', '203.0.113.7', 'Custom landing']) {
     const active = role + ' | Airport | Tokyo | ISP';
@@ -211,6 +211,16 @@ function testActiveNodeIdentity() {
   assert.equal(model.isNodeMatchingActive('Tokyo', 'Landing|Airport|Tokyo'), false,
     'bare pipes are not structured-name delimiters');
   assert.equal(model.isNodeMatchingActive('', ''), false);
+  const raw = 'Landing | A | Tokyo | ISP';
+  const first = { name: 'Tokyo | ISP', airport: 'A' };
+  const other = { ...first, airport: 'B' };
+  const composite = { name: raw, airport: 'A' };
+  assert.equal(model.resolveActiveNodeRow([other, first], raw), first);
+  assert.equal(model.resolveActiveNodeRow([other], raw), undefined);
+  assert.equal(model.resolveActiveNodeRow([first, composite], raw), composite);
+  assert.equal(model.resolveActiveNodeRow([first, { ...first }], raw), undefined);
+  assert.equal(model.resolveActiveNodeRow([first, other], first.name), undefined);
+  assert.equal(model.resolveActiveNodeRow([first], 'ISP'), undefined);
   console.log('PASS B2 exact chain and complete leaf identity without token highlights');
 }
 
@@ -241,13 +251,21 @@ function testExplorerEmptyState() {
     assert.equal(subject.availableOnly, false);
   }
   assert.equal(subscriptionRequests, 0, 'clearing a filter never opens subscriptions or runs a scan');
+  subject.nodes = [{ name: 'test' }];
+  subject.timedOutRows = subject.nodes;
+  assert.equal(subject.isFilterEmptyState(), false);
+  assert.match(subject.emptyStateHint(), /超时/);
   subject.nodes = [];
+  subject.timedOutRows = [];
+  subject.countryKey = 'US';
+  subject.availableOnly = true;
+  assert.equal(subject.emptyStateTitle(), '暂无节点');
   assert.equal(subject.isFilterEmptyState(), false);
   assert.match(subject.emptyStateHint(), /订阅/);
   subject.runRecoveryAction();
   assert.equal(subscriptionRequests, 1, 'truly empty pools keep subscription recovery');
   assert.match(read('ui/proxy/NodeExplorerView.ets'),
-    /Button\(this\.hasActiveExplorerFilter\(\) \? '清空筛选'[\s\S]*?\.onClick\(\(\) => this\.showAllNodes\(\)\)/,
+    /this\.nodes\.length > 0 && this\.hasActiveExplorerFilter\(\)[\s\S]*?Button\('清空筛选'[\s\S]*?\.onClick\(\(\) => this\.showAllNodes\(\)\)/,
     'visible clear-filter CTA reaches the tested reset handler');
   console.log('PASS B2 search/region/availability empty states and clear-filter action');
 }
