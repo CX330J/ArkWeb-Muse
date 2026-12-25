@@ -39,7 +39,7 @@ async function replay(context, problem = '') {
   const drawers = [false, true, false, false];
   const tabs = [node('多开账号', 200), node('代理网络', 250), node('关闭控制中枢', 300), node('高级代理', 320)];
   const layout = () => {
-    if (page === 'accounts') return tree([...tabs, node('打开通用设置', 350)]);
+    if (page === 'accounts') return tree([...tabs, node('新建独立美区账号', 350), node('无痕浏览', 390), node('打开通用设置', 430)]);
     if (page === 'general') return tree([node('返回多开账号', 400), node('后台推送', 450), node('解除绑定', 500),
       node(drawers[0] ? '收起本地诊断日志' : '查看本地诊断日志', 550), node('清空', 600),
       ...(drawers[0] ? [node('仅本地记录脱敏事件与耗时', 800)] : [])]);

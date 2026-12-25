@@ -150,7 +150,7 @@ async function runOneApp(app, context) {
     if (!record.hub.hubOpened) {
       record.status = 'hub-not-opened';
     } else {
-      async function visitTab(label) {
+      async function visitTab(label, contentMatcher) {
         let tab = lib.findNodeByText(state.root, label);
         if (!tab) {
           const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
@@ -163,9 +163,12 @@ async function runOneApp(app, context) {
           }
         }
         if (!tab) return false;
-        await tapAndSettle(tab);
-        record.hub.tabsVisited.push(label);
-        return true;
+        const transition = await tapAndSettle(tab);
+        const content = contentMatcher ? lib.findNodeByText(state.root, contentMatcher) : true;
+        const verified = transition.status === 'settled' && Boolean(content);
+        (record.hub.tabResults ||= []).push({ label: label, status: verified ? 'verified' : 'content-unconfirmed' });
+        if (verified) record.hub.tabsVisited.push(label);
+        return verified;
       }
       async function exerciseControl(id, matcher, expandedMatcher, clickMatcher, rowAnchor) {
         const located = await ensureVisible(hdc, screen, state, matcher);
@@ -187,8 +190,9 @@ async function runOneApp(app, context) {
           : (clickMatcher ? (lib.findNodeByText(state.root, clickMatcher) || located.node) : located.node);
         const expand = await tapAndSettle(target);
         const expandedValues = textValueSet(state.root);
-        const expanded = expandedValues.size > beforeTextCount + 1 ||
-          lib.countLabelsMatching(state.summary, label => expandedMatcher.test(label)) > 0;
+        const expandedContent = Boolean(lib.findNodeByText(state.root, expandedMatcher));
+        const expanded = expandedContent && (expandedValues.size > beforeTextCount + 1 ||
+          lib.countLabelsMatching(state.summary, label => expandedMatcher.test(label)) > 0);
         let collapsed = lib.UNAVAILABLE;
         const collapseNode = rowAnchor
           ? (lib.findRowAction(state.root, rowAnchor, clickMatcher) || lib.findNodeByText(state.root, matcher))
@@ -200,13 +204,13 @@ async function runOneApp(app, context) {
               ? lib.findRowAction(state.root, rowAnchor, clickMatcher)
               : lib.findNodeByText(state.root, clickMatcher || matcher);
             const afterText = afterAction ? lib.textOf(afterAction.attributes || {}).join(' ') : '';
-            collapsed = /(?:^|\s)(?:规则|调整|查看|展开)(?: ▾)?(?:\s|$)/.test(afterText) ||
-              textValueSet(state.root).size < expandedValues.size;
+            collapsed = /(?:^|\s)(?:规则|调整|查看|展开)(?: ▾)?(?:\s|$)/.test(afterText) &&
+              !lib.findNodeByText(state.root, expandedMatcher);
           }
         }
         const entry = {
           id: id,
-          status: expand.status,
+          status: expand.status === 'settled' && expanded && collapsed === true ? 'settled' : 'verification-failed',
           expanded: expanded,
           collapsed: collapsed,
           tapToSettleMs: expand.tapToSettleMs
@@ -231,7 +235,7 @@ async function runOneApp(app, context) {
         record.controls.push(control);
         if (diagnostics && control.stateChanged) {
           const [open, closed] = control.initiallyExpanded ? [before, after] : [after, before];
-          const extra = [...open].filter(value => !closed.has(value));
+          const extra = [...open].filter(value => !closed.has(value) && !/^(?:查看|收起)本地诊断日志$/.test(value));
           const findings = scanPii(extra);
           const visible = extra.some(value => value.startsWith('仅本地记录脱敏事件与耗时'));
           record.diagnostics = { entriesVisible: extra.length, piiPatternsDetected: findings,
@@ -240,32 +244,45 @@ async function runOneApp(app, context) {
       }
 
       // ---- 多开账号 tab ----
-      const accountsTab = await visitTab('多开账号');
+      const accountsTab = await visitTab('多开账号', /新建独立美区账号|打开无痕会话|打开通用设置|通用设置|暂无账号/);
       if (accountsTab) {
-        const accountControls = ['新建独立美区账号', '打开无痕会话', '打开通用设置', '通用设置', '暂无账号'];
+        const accountOperations = [
+          { id: 'create', labels: ['新建独立美区账号'] },
+          { id: 'incognito', labels: ['打开无痕会话', '无痕浏览'] },
+          { id: 'general-settings', labels: ['打开通用设置', '通用设置'] }
+        ];
+        const operationGroups = accountOperations.map(operation => ({
+          id: operation.id,
+          labels: operation.labels,
+          matched: operation.labels.find(label => lib.findNodeByText(state.root, label)) || null
+        }));
+        const emptyState = Boolean(lib.findNodeByText(state.root, '暂无账号'));
         record.accounts = {
-          controlsPresent: accountControls.filter(label => lib.findNodeByText(state.root, label)),
-          controlsExpected: accountControls.length,
-          complete: Boolean(lib.findNodeByText(state.root, /新建独立美区账号|打开无痕会话|打开通用设置|通用设置|暂无账号/))
+          operationGroups: operationGroups,
+          emptyState: emptyState,
+          complete: operationGroups.every(operation => operation.matched !== null),
+          controlsPresent: operationGroups.flatMap(operation => operation.matched ? [operation.matched] : []),
+          controlsExpected: accountOperations.length
         };
         if (app.id === 'muse') {
-          await tapAndSettle(lib.findNodeByText(state.root, '打开通用设置'));
+          const settingsButton = lib.findNodeByText(state.root, '打开通用设置') || lib.findNodeByText(state.root, '通用设置');
+          await tapAndSettle(settingsButton);
           if (!lib.findNodeByText(state.root, '返回多开账号')) throw new lib.AuditError('SETTINGS_UNCONFIRMED');
           await museDrawer(lib.MUSE_DRAWERS.diagnostics);
           await tapAndSettle(lib.findNodeByText(state.root, '返回多开账号'));
-          if (!lib.findNodeByText(state.root, '打开通用设置')) throw new lib.AuditError('RETURN_UNCONFIRMED');
+          if (!lib.findNodeByText(state.root, '打开通用设置') && !lib.findNodeByText(state.root, '通用设置')) throw new lib.AuditError('RETURN_UNCONFIRMED');
         }
       }
 
       // ---- 代理网络 tab ----
-      const proxyTab = await visitTab('代理网络');
+      const proxyTab = await visitTab('代理网络', /代理开关|代理状态|网络切换状态|节点列表/);
       if (proxyTab) {
         if (app.id === 'muse') {
           await museDrawer(lib.MUSE_DRAWERS.network);
           await museDrawer(lib.MUSE_DRAWERS.schedule);
         } else {
           await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则(?: ▾)?|收起(?: ▴)?)$/, /^网络切换$/);
-          await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动切换|自动测速间隔/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$/);
+          await exerciseControl('auto-schedule', /^自动优选巡检$|自动切换/, /自动测速间隔|切换冷却时间/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$|自动切换/);
         }
         const networkValues = [...textValueSet(state.root)].join('\n');
         record.networkSwitch = {
@@ -275,11 +292,12 @@ async function runOneApp(app, context) {
         const diagBefore = textValueSet(state.root);
         const diag = app.id === 'muse' ? null : await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
         if (diag) {
-          const newValues = [...diag.expandedValues].filter(value => !diagBefore.has(value));
+          const newValues = [...diag.expandedValues].filter(value => !diagBefore.has(value) && !/^(?:查看|收起)本地诊断日志$/.test(value));
+          const piiPatternsDetected = scanPii(newValues);
           record.diagnostics = {
             entriesVisible: newValues.length,
-            piiPatternsDetected: scanPii(newValues),
-            zeroPii: scanPii(newValues).length === 0,
+            piiPatternsDetected: piiPatternsDetected,
+            zeroPii: newValues.length > 0 ? piiPatternsDetected.length === 0 : lib.UNAVAILABLE,
             sanitizedCopyLinePresent: newValues.some(value => value.indexOf('仅本地记录脱敏事件与耗时') >= 0)
           };
         }
@@ -351,7 +369,7 @@ async function runOneApp(app, context) {
       }
 
       // ---- 高级代理 tab ----
-      const advancedTab = await visitTab('高级代理');
+      const advancedTab = await visitTab('高级代理', /链式代理|智能筛选|高级设置|可用节点目标数/);
       if (advancedTab) {
         await lib.wait(400);
         await refresh();
@@ -424,7 +442,7 @@ async function runOneApp(app, context) {
     const gaps = record.controls.filter(item => item.status !== 'settled').length +
       (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + record.newFaultlogs.length +
       (record.accounts && record.accounts.complete === false ? 1 : 0) +
-      (record.diagnostics && record.diagnostics.zeroPii === false ? 1 : 0) +
+      (record.diagnostics && record.diagnostics.zeroPii !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded && record.nodeList.toolbarComplete === false ? 1 : 0) +
       (record.advanced && record.advanced.segmentsPresent && record.advanced.segmentsPresent.length < 2 ? 1 : 0);
