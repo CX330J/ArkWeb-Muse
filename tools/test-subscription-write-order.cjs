@@ -53,6 +53,40 @@ function subscriptions(...ids) {
   subs.activeId = ids[0] ?? '';
   return subs;
 }
+async function heldRegistry(...ids) {
+  const subs = subscriptions(...ids);
+  await subs.init();
+  const prefs = new PreferencesStore();
+  const memory = new Map([[KEY_REGISTRY, JSON.stringify(subs.list())], [KEY_ACTIVE_ID, subs.getActiveId()]]);
+  const persisted = new Map(memory);
+  const snapshots = [];
+  const first = deferred();
+  prefs.store = {
+    getSync: (key, fallback) => memory.get(key) ?? fallback, hasSync: key => memory.has(key),
+    putSync: (key, value) => memory.set(key, value), deleteSync: key => memory.delete(key),
+    async flush() {
+      const snapshot = new Map(memory);
+      snapshots.push(snapshot);
+      if (snapshots.length === 1) await first.promise;
+      for (const [key, value] of snapshot) persisted.set(key, value);
+    }
+  };
+  subs.prefs = prefs;
+  SubscriptionLoader.fetchAndParse = async () => response('fresh');
+  return { subs, snapshots, release: first.resolve, persisted };
+}
+async function assertRestored(subs, persisted, ids, activeId) {
+  const restored = new Subscriptions({ getString: (key, fallback) => persisted.get(key) ?? fallback }, '/offline', log);
+  await restored.init();
+  assert.equal(persisted.get(KEY_ACTIVE_ID), activeId);
+  assert.deepEqual(JSON.parse(persisted.get(KEY_REGISTRY)).map(row => row.id), ids);
+  for (const source of [subs, restored]) {
+    assert.deepEqual(source.list().map(row => row.id), ids);
+    assert.equal(source.getActiveId(), activeId);
+  }
+  assert.deepEqual(restored.list().map(row => [row.updatedAt, row.nodeCount, row.enabled]),
+    subs.list().map(row => [row.updatedAt, row.nodeCount, row.enabled]));
+}
 test('all-enabled getPooledData reuses one merge for the enabled cache', async () => {
   const subs = subscriptions('one', 'two');
   await subs.init();
@@ -218,6 +252,68 @@ test('registry and active ID settle together even when either key rejects first'
     assert.equal((await refresh).registrySaveFailed, true);
   }
 });
+test('queued refreshes cannot undo a later activation on the real preference pump', async () => {
+  const { subs, snapshots, release, persisted } = await heldRegistry('A', 'B');
+  const first = subs.refreshSubscription('A');
+  await settle();
+  const second = subs.refreshSubscription('B');
+  await settle();
+  const activation = subs.setActive('B');
+  await settle();
+  assert.equal(snapshots.length, 1);
+  release();
+  await Promise.all([first, second, activation]);
+  await assertRestored(subs, persisted, ['A', 'B'], 'B');
+  assert.deepEqual(snapshots.map(snapshot => snapshot.get(KEY_ACTIVE_ID)), ['A', 'A', 'B']);
+});
+test('removal commits before a queued refresh builds its snapshot', async () => {
+  const { subs, release, persisted } = await heldRegistry('A', 'B');
+  const removal = subs.remove('A');
+  await settle();
+  const refresh = subs.refreshSubscription('B');
+  await settle();
+  release();
+  await removal;
+  assert.equal((await refresh).ok, true);
+  assert.ok(subs.list()[0].updatedAt > 0);
+  await assertRestored(subs, persisted, ['B'], 'B');
+});
+test('two overlapping removals compose even when the last subscription disappears', async () => {
+  for (const remaining of [[], ['C']]) {
+    const { subs, release, persisted } = await heldRegistry('A', 'B', ...remaining);
+    const first = subs.remove('A');
+    await settle();
+    const second = subs.remove('B');
+    await settle();
+    release();
+    await Promise.all([first, second]);
+    await assertRestored(subs, persisted, remaining, remaining[0] ?? '');
+  }
+});
+test('removal cannot drop additions, revive stale UI targets or reset a queued pool toggle', async () => {
+  const { subs, release, persisted } = await heldRegistry('A', 'B', 'C');
+  SubscriptionLoader.parsePasted = async () => response('paste');
+  const removal = subs.remove('A');
+  await settle();
+  const paste = subs.addSubscriptionFromText('fixture', 'paste');
+  const url = subs.addSubscriptionFromUrl('https://fixture.invalid/new', 'new');
+  const toggle = subs.setSubscriptionEnabled('B', false);
+  const activation = subs.setActive('C');
+  const staleToggle = subs.setSubscriptionEnabled('A', false);
+  const staleActivation = subs.setActive('A');
+  await settle();
+  release();
+  await Promise.all([removal, activation, staleActivation]);
+  assert.equal(await toggle, true);
+  assert.equal(await staleToggle, false);
+  assert.equal(subs.list()[0].enabled, false);
+  const added = await Promise.all([paste, url]);
+  assert.ok(added.every(result => result.ok));
+  const ids = subs.list().map(row => row.id);
+  assert.deepEqual(ids.slice(0, 2), ['B', 'C']);
+  assert.deepEqual(ids.slice(2).sort(), added.map(result => result.record.id).sort());
+  await assertRestored(subs, persisted, ids, 'C');
+});
 test('concurrent registry snapshots serialize so an older write cannot overwrite a newer one', async () => {
   const subs = subscriptions('old');
   const gates = [];
@@ -242,17 +338,27 @@ test('concurrent registry snapshots serialize so an older write cannot overwrite
     updatedAt: 1, nodeCount: 1, updateIntervalHours: 6, active: true };
   const newRecord = { id: 'new', name: 'new', url: '', enabled: true,
     updatedAt: 2, nodeCount: 1, updateIntervalHours: 6, active: true };
-  const first = subs.persist([oldRecord], 'old');
+  subs.records = [oldRecord];
+  const first = subs.persist();
   await settle();
-  const second = subs.persist([newRecord], 'new');
+  const second = subs.persist();
   await settle();
   assert.equal(gates.length, 1);
+  subs.records = [newRecord];
+  subs.activeId = 'new';
+  subs.encryptedUrls.set('new', 'fixture-cipher');
   gates[0].finish();
   await settle();
   assert.equal(gates.length, 2);
+  assert.equal(JSON.parse(gates[0].registry)[0].id, 'old');
+  assert.equal(gates[0].active, 'old');
+  newRecord.updatedAt = 3;
+  subs.encryptedUrls.delete('new');
   gates[1].finish();
   await Promise.all([first, second]);
   assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].id, 'new');
+  assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].updatedAt, 2);
+  assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].urlEncrypted, 'fixture-cipher');
   assert.equal(persisted.get(KEY_ACTIVE_ID), 'new');
 });
 test('real preference facade waits for shared flush, rolls back failure and retries locally after backoff', async () => {

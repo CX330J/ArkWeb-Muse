@@ -57,7 +57,8 @@ export const SUB_DIR: string = 'subscriptions';
 enum RegistryWrite {
   FAILED,
   UNCONFIRMED,
-  DURABLE
+  DURABLE,
+  SKIPPED
 }
 
 /** Registry JSON model (IPreferencesStore holds strings). */
@@ -799,6 +800,7 @@ export class Subscriptions {
   private requestSequence: number = 0;
   private requestGenerations: Map<string, number> = new Map();
   private pendingImports: Set<string> = new Set<string>();
+  private pendingRemovals: Map<string, Promise<void>> = new Map();
   private registryWrite: Promise<RegistryWrite> | null = null;
   private registryNeedsRetry: boolean = false;
   /** Merged view over ALL saved subscriptions (redundant pool). */
@@ -949,6 +951,7 @@ export class Subscriptions {
    * at them every interval.
    */
   hasRefreshableSource(id: string): boolean {
+    if (this.pendingRemovals.has(id)) { return false; }
     if (this.encryptedUrls.has(id)) {
       return true;
     }
@@ -974,18 +977,13 @@ export class Subscriptions {
   async setActive(id: string): Promise<void> {
     // Idempotent: an early UI switch must not run against an empty registry.
     await this.init();
-    this.activeId = id;
-    // Active-first ordering changes the merged pool (and its duplicate-name
-    // disambiguation), so the enabled-pool cache is stale immediately.
-    this.invalidatePoolCache();
-    const prefs: IPreferencesStore | null = this.prefs;
-    if (prefs !== null) {
-      try {
-        await prefs.putString(KEY_ACTIVE_ID, id);
-      } catch (err) {
-        this.logWarn('setActive persist failed: ' + JSON.stringify(err));
-      }
-    }
+    const result: RegistryWrite = await this.persist((): boolean => {
+      if (!this.records.some((record: SubscriptionRecord): boolean => record.id === id)) { return false; }
+      this.activeId = id;
+      this.invalidatePoolCache();
+      return true;
+    });
+    if (result === RegistryWrite.SKIPPED) { return; }
     // Active-first ordering changed: refresh the merged redundant pool.
     await this.getPooledData();
   }
@@ -998,19 +996,14 @@ export class Subscriptions {
    */
   async setSubscriptionEnabled(id: string, enabled: boolean): Promise<boolean> {
     await this.init();
-    let found: boolean = false;
-    for (let i = 0; i < this.records.length; i++) {
-      if (this.records[i].id === id) {
-        this.records[i].enabled = enabled;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      return false;
-    }
-    this.invalidatePoolCache();
-    await this.persist();
+    const result: RegistryWrite = await this.persist((): boolean => {
+      const record: SubscriptionRecord | undefined = this.records.find((row: SubscriptionRecord) => row.id === id);
+      if (record === undefined) { return false; }
+      record.enabled = enabled;
+      this.invalidatePoolCache();
+      return true;
+    });
+    if (result === RegistryWrite.SKIPPED) { return false; }
     await this.getEnabledPooledData();
     return true;
   }
@@ -1285,19 +1278,23 @@ export class Subscriptions {
       this.dataCache.delete(id);
       return fetched;
     }
-    this.records.push(record);
-    // Registry changed: the merged enabled pool must be recomputed.
-    this.invalidatePoolCache();
-    if (this.activeId.length === 0) {
-      this.activeId = id;
-    }
-    const saved: boolean = await this.persist() === RegistryWrite.DURABLE;
+    const saved: boolean = await this.persist((): boolean => {
+      if (this.requestGenerations.get(id) !== generation) { return false; }
+      this.register(record);
+      return true;
+    }) === RegistryWrite.DURABLE;
     // Rebuild the merged redundant pool so the new provider is usable.
     await this.getPooledData();
     if (this.requestGenerations.get(id) !== generation) {
       return { ok: false, error: '订阅已删除或导入已被替代' };
     }
     return this.importResult(record, saved, fetched.data);
+  }
+
+  private register(record: SubscriptionRecord): void {
+    this.records.push(record);
+    if (this.activeId.length === 0) { this.activeId = record.id; }
+    this.invalidatePoolCache();
   }
 
   private importResult(record: SubscriptionRecord, saved: boolean, data?: ParsedSubscriptionData): SubscriptionOpResult {
@@ -1315,7 +1312,7 @@ export class Subscriptions {
     const existing: SubscriptionRecord | undefined = replaceId.length > 0
       ? this.records.find((row: SubscriptionRecord): boolean => row.id === replaceId) : undefined;
     if (replaceId.length > 0 && (existing === undefined || existing.url.trim().length > 0 ||
-      this.encryptedUrls.has(replaceId))) {
+      this.encryptedUrls.has(replaceId) || this.pendingRemovals.has(replaceId))) {
       return { ok: false, error: '原粘贴订阅已不存在或来源已更改' };
     }
     if (this.pendingImports.has(replaceId)) {
@@ -1339,23 +1336,23 @@ export class Subscriptions {
       if (!cached) {
         return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
       }
-      let record: SubscriptionRecord;
-      if (existing !== undefined) {
-        record = existing;
-        record.updatedAt = Math.max(Date.now(), record.updatedAt + 1);
-        record.nodeCount = parsed.data.proxies.length;
-      } else {
-        record = {
-          id: id, name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
-          url: '', updatedAt: Date.now(), nodeCount: parsed.data.proxies.length,
-          updateIntervalHours: 0, active: true, enabled: true
-        };
-        this.records.push(record);
-        if (this.activeId.length === 0) { this.activeId = id; }
-      }
-      this.dataCache.set(id, parsed.data);
-      this.invalidatePoolCache();
-      const saved: boolean = await this.persist() === RegistryWrite.DURABLE;
+      const record: SubscriptionRecord = existing ?? {
+        id: id, name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
+        url: '', updatedAt: Date.now(), nodeCount: parsed.data.proxies.length,
+        updateIntervalHours: 0, active: true, enabled: true
+      };
+      const saved: boolean = await this.persist((): boolean => {
+        if (this.requestGenerations.get(id) !== generation) { return false; }
+        if (existing !== undefined) {
+          record.updatedAt = Math.max(Date.now(), record.updatedAt + 1);
+          record.nodeCount = parsed.data.proxies.length;
+          this.invalidatePoolCache();
+        } else {
+          this.register(record);
+        }
+        this.dataCache.set(id, parsed.data);
+        return true;
+      }) === RegistryWrite.DURABLE;
       await this.getPooledData();
       if (this.requestGenerations.get(id) !== generation) {
         return { ok: false, error: '订阅已删除或导入已被替代' };
@@ -1502,26 +1499,36 @@ export class Subscriptions {
   /** Remove a subscription: registry entry, disk cache, memory cache. */
   async remove(id: string): Promise<void> {
     await this.init();
-    const next: Array<SubscriptionRecord> = [];
-    for (let i = 0; i < this.records.length; i++) {
-      if (this.records[i].id !== id) {
-        next.push(this.records[i]);
-      }
-    }
-    const nextActiveId: string = this.activeId === id
-      ? (next.length > 0 ? next[0].id : '')
-      : this.activeId;
+    const pending: Promise<void> | undefined = this.pendingRemovals.get(id);
+    if (pending !== undefined) { return pending; }
     this.requestGenerations.delete(id);
-    if (await this.persist(next, nextActiveId) === RegistryWrite.FAILED) {
-      throw new Error('Subscription removal was not persisted');
+    const removal: Promise<void> = this.removeSubscription(id);
+    this.pendingRemovals.set(id, removal);
+    try {
+      await removal;
+    } finally {
+      this.pendingRemovals.delete(id);
     }
-    this.records = next;
-    this.activeId = nextActiveId;
-    this.dataCache.delete(id);
-    this.pooledNodes = [];
-    this.pooledGroups = [];
-    this.encryptedUrls.delete(id);
-    this.invalidatePoolCache();
+  }
+
+  private async removeSubscription(id: string): Promise<void> {
+    const result: RegistryWrite = await this.queueRegistry(async (): Promise<RegistryWrite> => {
+      const next: Array<SubscriptionRecord> = this.records.filter((row: SubscriptionRecord) => row.id !== id);
+      if (next.length === this.records.length) { return RegistryWrite.SKIPPED; }
+      const active: string = this.activeId === id ? (next.length > 0 ? next[0].id : '') : this.activeId;
+      const saved: RegistryWrite = await this.saveRegistry(next, active);
+      if (saved === RegistryWrite.FAILED) { return saved; }
+      this.records = next;
+      this.activeId = active;
+      this.dataCache.delete(id);
+      this.pooledNodes = [];
+      this.pooledGroups = [];
+      this.encryptedUrls.delete(id);
+      this.invalidatePoolCache();
+      return saved;
+    });
+    if (result === RegistryWrite.SKIPPED) { return; }
+    if (result === RegistryWrite.FAILED) { throw new Error('Subscription removal was not persisted'); }
     // Wait behind any in-flight rename for each path. A deleted provider must
     // not reappear if a background serialization finishes after removal.
     await Promise.all([this.removeCacheFile(this.cachePath(id)), this.removeCacheFile(this.parsedCachePath(id))]);
@@ -1958,23 +1965,27 @@ export class Subscriptions {
     return !this.registryNeedsRetry || await this.persist() === RegistryWrite.DURABLE;
   }
 
-  private async persist(records: Array<SubscriptionRecord> = this.records,
-    activeId: string = this.activeId): Promise<RegistryWrite> {
+  private persist(change?: () => boolean): Promise<RegistryWrite> {
+    return this.queueRegistry((): Promise<RegistryWrite> => {
+      if (change !== undefined && !change()) { return Promise.resolve(RegistryWrite.SKIPPED); }
+      return this.saveRegistry(this.records, this.activeId);
+    });
+  }
+
+  private queueRegistry(commit: () => Promise<RegistryWrite>): Promise<RegistryWrite> {
     const previous: Promise<RegistryWrite> = this.registryWrite !== null
       ? this.registryWrite : Promise.resolve(RegistryWrite.DURABLE);
-    const write: Promise<RegistryWrite> = previous.then(
-      (): Promise<RegistryWrite> => this.writeRegistry(records, activeId),
-      (): Promise<RegistryWrite> => this.writeRegistry(records, activeId));
+    const write: Promise<RegistryWrite> = previous.then(commit, commit);
     this.registryWrite = write;
-    return write.then((result: RegistryWrite): RegistryWrite => {
-      if (this.registryWrite === write) {
-        this.registryWrite = null;
-        if (result === RegistryWrite.DURABLE || records === this.records) {
-          this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
-        }
-      }
-      return result;
+    return write.finally((): void => {
+      if (this.registryWrite === write) { this.registryWrite = null; }
     });
+  }
+
+  private async saveRegistry(records: Array<SubscriptionRecord>, activeId: string): Promise<RegistryWrite> {
+    const result: RegistryWrite = await this.writeRegistry(records, activeId);
+    this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
+    return result;
   }
 
   private async writeRegistry(records: Array<SubscriptionRecord>, activeId: string): Promise<RegistryWrite> {
