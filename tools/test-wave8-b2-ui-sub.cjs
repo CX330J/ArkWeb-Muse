@@ -276,7 +276,7 @@ testExplorerEmptyState();
 async function testSubscriptionSheet() {
   const logic = declarations('ui/proxy/SubscriptionSheetLogic.ets', [
     'SUBSCRIPTION_REFRESH_TIMEOUT_MS', 'requiresSubscriptionReimport',
-    'subscriptionRefreshActionLabel', 'didSubscriptionRefreshComplete'
+    'subscriptionRefreshActionLabel'
   ]);
   assert.ok(logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS >= 22000);
   const urlRecord = { id: 'url', name: 'Fixture', url: 'https://example.test/sub', nodeCount: 5, updatedAt: 100 };
@@ -332,9 +332,12 @@ async function testSubscriptionSheet() {
   assert.equal(subject.refreshingId, 'url', 'unchanged metadata is not completion');
   advance(14500);
   assert.equal(subject.refreshingId, 'url', 'spinner survives the twenty-second loader timeout');
-  subject.subscriptions = [{ ...urlRecord, updatedAt: 101 }];
-  subject.onSubscriptionsChanged();
-  assert.equal(subject.refreshingId, 'url', 'unrelated metadata cannot acknowledge this operation');
+  for (const delta of [{ updatedAt: 101 }, { nodeCount: 6 }, { updatedAt: 102, nodeCount: 7 }]) {
+    subject.subscriptions = [{ ...urlRecord, ...delta }];
+    subject.onSubscriptionsChanged();
+    assert.equal(subject.refreshingId, 'url', 'unrelated metadata cannot acknowledge this operation');
+    assert.equal(timers.size, 1);
+  }
   pending.shift().resolve();
   await first;
   assert.equal(subject.refreshingId, '', 'completion releases changed and unchanged rows alike');

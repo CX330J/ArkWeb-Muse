@@ -65,8 +65,8 @@ import {
 } from '../main/ets/proxy/config/ConfigBuilder';
 import { MihomoCore, MihomoCoreTestHooks } from '../main/ets/proxy/core/MihomoCore';
 import {
-  didSubscriptionRefreshComplete,
-  isAcceptableSubscriptionUrl
+  isAcceptableSubscriptionUrl,
+  subscriptionRefreshActionLabel
 } from '../main/ets/ui/proxy/SubscriptionSheetLogic';
 
 // ---------------------------------------------------------------------------
@@ -822,13 +822,13 @@ export default function auditPass1SubKernelTest() {
       expect(isAcceptableSubscriptionUrl('')).assertFalse();
     });
 
-    it('detectsRefreshCompletionByNodeCountOrTimestamp', 0, () => {
-      const unchanged: SubscriptionRecord = recordAt(5, 100);
-      expect(didSubscriptionRefreshComplete(5, 100, unchanged)).assertFalse();
-      // Same node count, rotated credentials: updatedAt moved.
-      expect(didSubscriptionRefreshComplete(5, 99, recordAt(5, 100))).assertTrue();
-      // Provider returned a different node count.
-      expect(didSubscriptionRefreshComplete(4, 100, recordAt(5, 100))).assertTrue();
+    it('refreshActionDependsOnSourceNotNodeCountOrTimestamp', 0, () => {
+      const record: SubscriptionRecord = recordAt(5, 100);
+      expect(subscriptionRefreshActionLabel(record)).assertEqual('刷新');
+      expect(subscriptionRefreshActionLabel(recordAt(0, 0), true)).assertEqual('刷新');
+      record.url = '  ';
+      expect(subscriptionRefreshActionLabel(record)).assertEqual('重新导入');
+      expect(subscriptionRefreshActionLabel(record, true)).assertEqual('导入');
     });
   });
 

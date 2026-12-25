@@ -113,17 +113,6 @@ export function isAcceptableSubscriptionUrl(raw: string): boolean {
 }
 
 /**
- * True once the host snapshot proves a per-row refresh finished: the record's
- * node count OR its updatedAt moved. The timestamp covers a provider that
- * returned the same number of nodes with rotated credentials — the spinner
- * used to stay up until the safety timeout in that case.
- */
-export function didSubscriptionRefreshComplete(startNodeCount: number,
-  startUpdatedAt: number, record: SubscriptionRecord): boolean {
-  return record.nodeCount !== startNodeCount || record.updatedAt !== startUpdatedAt;
-}
-
-/**
  * The one header sentence for the saved-subscription section.
  *
  * CHAINED: `链式前置池 · 已启用 X/Y 个订阅 · 共 N 节点`
