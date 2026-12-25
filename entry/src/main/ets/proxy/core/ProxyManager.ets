@@ -8363,7 +8363,7 @@ export class ProxyManagerImpl implements IProxyManager {
           verified = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, netId,
             recoveryBudget, recoveryDeadline);
         } finally { recoveryDeadline.finish(); }
-        if (!current() || recoveryDeadline.isExpired() || Date.now() > handoffDeadlineAt ||
+        if (!current() || recoveryDeadline.isExpired() || Date.now() >= handoffDeadlineAt ||
           !validLatency(verified)) { return false; }
         measured = verified;
         // Only a successful alternative on this network distinguishes a

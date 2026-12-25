@@ -21,7 +21,7 @@ const { DEFAULT_MOBILE_STICKY_POLICY, FAILOVER_MAX_WALL_MS } =
   require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
 const { PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS } =
   require(path.join(root, 'proxy/core/ProxyManager.ets'));
-const { http } = require('@kit.NetworkKit');
+const { connection, http } = require('@kit.NetworkKit');
 http.RequestMethod = { GET: 'GET', PUT: 'PUT', HEAD: 'HEAD' };
 http.HttpDataType = { STRING: 0 };
 const jobs = new Map();
@@ -113,6 +113,52 @@ function handoffPlan(scenario, { sameNetwork = false, foreground = true } = {}) 
   manager.appForeground = foreground;
   manager.rememberedVerifiedNetworkKey = sameNetwork ? NetworkWatcher.queryCurrentEnvironment().networkKey : '';
   return { targetGroup: GROUP_FALLBACK, candidates: scenario.names };
+}
+async function checkRecoveryCutoff(sameNetwork, readMs, queryMs) {
+  const limit = sameNetwork ? 1900 : 1800;
+  const proofMs = sameNetwork ? 399 : 699;
+  const scenario = await fixture(2, false, [8500, 90], [5000, proofMs]);
+  const manager = scenario.m;
+  const reserve = scenario.names[1];
+  manager.bootPlanCache = handoffPlan(scenario, { sameNetwork });
+  manager.bootVerificationDeadlineAt = now + 8500;
+  const started = now;
+  const fetchGroupNow = manager.fetchGroupNow;
+  let readAt, queryAt;
+  manager.fetchGroupNow = async () => {
+    if (scenario.proofs.length === 2) {
+      readAt = now - started;
+      now += readMs;
+    }
+    return fetchGroupNow();
+  };
+  const capabilities = connection.getNetCapabilitiesSync;
+  connection.getNetCapabilitiesSync = (...args) => {
+    if (manager.realProbeWallMs.has(reserve) && queryAt === undefined) {
+      queryAt = now - started;
+      now += queryMs;
+    }
+    return capabilities(...args);
+  };
+  let accepted;
+  try {
+    accepted = await complete(manager.tryPipelinedRememberedBoot(manager.lifecycleGeneration));
+  } finally {
+    connection.getNetCapabilitiesSync = capabilities;
+  }
+  const label = `limit=${limit} read=${readMs} query=${queryMs}`;
+  const timely = readMs === 0 && queryMs === 0;
+  assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names, label);
+  assert.equal(readAt, limit - 1, label);
+  assert.equal(manager.realProbeWallMs.get(reserve), readMs === 0 ? proofMs : undefined,
+    'terminal read must precede the deadline for proof caching: ' + label);
+  assert.equal(queryAt, readMs === 0 ? limit - 1 : undefined, label);
+  assert.equal(now - started, limit - 1 + readMs + queryMs, label);
+  assert.equal(accepted, timely, 'acceptance must precede the deadline: ' + label);
+  assert.deepEqual([...new Set(manager.getMeasuredDelays().values())], timely ? [proofMs] : [], label);
+  assert.equal(manager.snapshot.activeNode, timely ? reserve : '', label);
+  assert.equal(manager.snapshot.verifiedExitReady, false, label);
+  assert.equal(scenario.active(), 0, label);
 }
 process.on('beforeExit', () => {
   if (!finished && !process.exitCode) throw Error('slow-chain regression did not finish');
@@ -313,6 +359,12 @@ process.on('beforeExit', () => {
     assert.equal(manager.getMeasuredDelays().size, 0, late.label + ' late proof is not recorded as a sample');
     assert.equal(manager.snapshot.verifiedExitReady, false);
     assert.equal(scenario.active(), 0);
+  }
+  for (const sameNetwork of [false, true]) {
+    for (const cost of [0, 1, 2]) {
+      await checkRecoveryCutoff(sameNetwork, 0, cost);
+      if (cost > 0) await checkRecoveryCutoff(sameNetwork, cost, 0);
+    }
   }
   console.log('PASS late cross-bearer and same-network recovery cannot extend the absolute handoff cutoff');
   {
