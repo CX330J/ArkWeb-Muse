@@ -225,7 +225,7 @@ assert.match(sources.get('hub/CapsuleBackupPanel'), /Text\('本地诊断日志'\
 assert.match(sources.get('accounts/AccountTabView'), /if \(this\.generalSettingsOpen\) \{\s*CapsuleBackupPanel\(/);
 assert.match(sources.get('shell/EdgeControlPill'), /this\.disposed \|\| epoch !== this\.lifecycleEpoch/);
 assert.match(sources.get(proxy), /ProxyHeroCard\(\{\s*model: this\.heroCardModel\(\)/);
-assert.match(sources.get('proxy/NodeExplorerView'), /this\.nodeRow\(node, this\.rowVisualFor\(node\)\)/);
+assert.match(sources.get('proxy/NodeExplorerView'), /@ObjectLink model: NodeExplorerRowState;[\s\S]*?Text\(this\.model\.display\.visual\.displayName\)/);
 
 const hub = sources.get('hub/ControlHubSheet');
 assert.match(hub, /\.height\(SEGMENT_BAR_HEIGHT\)\s*\.padding\(3\)\s*\.borderRadius\(CONTROL_RADIUS\)/);

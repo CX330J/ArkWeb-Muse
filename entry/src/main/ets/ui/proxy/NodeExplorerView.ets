@@ -27,7 +27,7 @@
  *     region-code memo, not ten full pool scans.
  *   - Row keys exclude the global 地区 / 仅看可用 filter, so surviving rows are
  *     reused (not torn down) on a filter tap.
- *   - `nodes` / `activeNodeName` / `purityEntries` updates coalesce into one
+ *   - `nodes` / `purityEntries` updates coalesce into one
  *     rebuild; large pools yield in bounded slices while preserving the full
  *     filtered result and bucket counts.
  *   - The active ` | ` label is split once per change and the region badge is
@@ -422,9 +422,8 @@ function nodeExplorerSnapshotKey(node: ProxyNode): string {
   const values: Array<NodeKeyValue> = [
     node.name, node.type, node.server, node.port, node.airport, node.regionCode,
     node.regionLabel, node.regionTier, node.multiplier, node.ispTag,
-    node.isNativeTag, node.delayMs, node.alive, node.lines.length
+    node.isNativeTag, node.delayMs, node.alive
   ];
-  for (const line of node.lines) { values.push(line); }
   return nodeExplorerKeyParts(values);
 }
 
@@ -475,24 +474,57 @@ export function nodeExplorerIdentity(node: ProxyNode): string {
   return nodeExplorerKeyParts([node.airport, node.name, node.type, node.server, node.port]);
 }
 
+class NodeExplorerRowDisplay {
+  visual: NodeRowVisual;
+  darkMode: boolean;
+  pinging: boolean;
+  batchTesting: boolean;
+
+  constructor(node: ProxyNode, active: boolean = false, purity: number = -1,
+    darkMode: boolean = false, pinging: boolean = false, batchTesting: boolean = false,
+    regionMemo?: Map<string, string>) {
+    this.visual = buildNodeRowVisualFor(node, active, purity, effectiveRegionCode(node, regionMemo));
+    this.darkMode = darkMode;
+    this.pinging = pinging;
+    this.batchTesting = batchTesting;
+  }
+}
+
 @Observed
 export class NodeExplorerRowState {
   key: string;
   identity: string;
   node: ProxyNode;
   snapshot: string;
+  display: NodeExplorerRowDisplay;
 
-  constructor(key: string, identity: string, node: ProxyNode, snapshot: string) {
+  constructor(key: string, identity: string, node: ProxyNode, snapshot: string,
+    display: NodeExplorerRowDisplay = new NodeExplorerRowDisplay(node)) {
     this.key = key;
     this.identity = identity;
     this.node = node;
     this.snapshot = snapshot;
+    this.display = display;
   }
 }
 
 export class NodeExplorerDataSource implements IDataSource {
   private data: Array<NodeExplorerRowState> = [];
   private listeners: Array<DataChangeListener> = [];
+  private displayFor: (node: ProxyNode) => NodeExplorerRowDisplay;
+
+  constructor(displayFor: (node: ProxyNode) => NodeExplorerRowDisplay =
+    (node: ProxyNode): NodeExplorerRowDisplay => new NodeExplorerRowDisplay(node)) {
+    this.displayFor = displayFor;
+  }
+
+  private updateRow(row: NodeExplorerRowState, node: ProxyNode, snapshot: string): boolean {
+    if (row.snapshot === snapshot && visibleNodeEqual(row.node, node)) { return false; }
+    row.snapshot = snapshot;
+    row.node = snapshotNode(node);
+    row.display = this.displayFor(row.node);
+    return true;
+  }
 
   totalCount(): number { return this.data.length; }
 
@@ -546,19 +578,12 @@ export class NodeExplorerDataSource implements IDataSource {
       let row: NodeExplorerRowState | undefined = retainedRows !== undefined
         ? retainedRows[retainedOrdinal] : undefined;
       if (row === undefined) {
-        row = new NodeExplorerRowState(key, identity, snapshotNode(node), snapshot);
+        row = new NodeExplorerRowState(key, identity, snapshotNode(node), snapshot, this.displayFor(node));
       } else {
         if (row.key !== key) { row.key = key; }
-        let rowChanged: boolean = false;
-        if (row.snapshot !== snapshot) {
-          row.snapshot = snapshot;
-          rowChanged = true;
+        if (this.updateRow(row, node, snapshot)) {
+          changedIndices.push(i);
         }
-        if (!visibleNodeEqual(row.node, node)) {
-          row.node = snapshotNode(node);
-          rowChanged = true;
-        }
-        if (rowChanged) { changedIndices.push(i); }
       }
       rows.push(row);
     }
@@ -572,18 +597,181 @@ export class NodeExplorerDataSource implements IDataSource {
     for (const listener of this.listeners) { listener.onDataReloaded(); }
   }
 
+  refreshPresentation(snapshotFor: (node: ProxyNode) => string): void {
+    for (let index: number = 0; index < this.data.length; index++) {
+      const row: NodeExplorerRowState = this.data[index];
+      const snapshot: string = snapshotFor(row.node);
+      if (this.updateRow(row, row.node, snapshot)) {
+        for (const listener of this.listeners) { listener.onDataChange(index); }
+      }
+    }
+  }
+
   slice(start: number, end: number): Array<ProxyNode> {
     return this.data.slice(start, end).map((row: NodeExplorerRowState): ProxyNode => row.node);
   }
 }
 
+@Reusable
 @Component
 struct NodeExplorerLazyRow {
   @ObjectLink model: NodeExplorerRowState;
-  @BuilderParam content: (node: ProxyNode) => void;
+  select: (node: ProxyNode) => void = () => {};
+  ping: (node: ProxyNode) => void = () => {};
 
   build() {
-    this.content(this.model.node)
+    Row({ space: 8 }) {
+      // Left/centre: region badge + name + sub-tags + right-side chips.
+      // This whole area is the "select node" target. It is a SEPARATE sibling
+      // of the 测 button, so tapping 测 can never bubble into onSelectNode.
+      Row({ space: 10 }) {
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
+            // must not get a second, separate flag badge in front of it.
+            if (this.model.display.visual.flagPrefix.length > 0) {
+              Text(this.model.display.visual.flagPrefix)
+                .fontSize(TITLE_ROW)
+                .fontWeight(WEIGHT_MEDIUM)
+            } else if (this.model.display.visual.badge.text.length > 0) {
+              // Known region: flag emoji. TW always renders as a compact pill
+              // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
+              if (this.model.display.visual.badge.pill) {
+                Text(this.model.display.visual.badge.text)
+                  .fontSize(BADGE)
+                  .fontWeight(WEIGHT_MEDIUM)
+                  .fontColor(ProxyUiColors.textSecondary(this.model.display.darkMode))
+                  .backgroundColor(ProxyUiColors.chipRest(this.model.display.darkMode))
+                  .borderRadius(RADIUS_SM)
+                  .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                  .maxLines(1)
+              } else {
+                Text(this.model.display.visual.badge.text)
+                  .fontSize(TITLE_ROW)
+                  .fontWeight(WEIGHT_MEDIUM)
+                  .maxLines(1)
+              }
+            }
+            Text(this.model.display.visual.displayName)
+              .fontSize(TITLE_ROW)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(ProxyUiColors.text(this.model.display.darkMode))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+
+          Row({ space: 6 }) {
+            if (this.model.display.visual.active) {
+              Text('当前')
+                .fontSize(BADGE)
+                .fontWeight(WEIGHT_MEDIUM)
+                .fontColor(ProxyUiColors.success(this.model.display.darkMode))
+                // The active row itself is successSoft; the badge uses the
+                // card surface so it still reads as a distinct chip.
+                .backgroundColor(ProxyUiColors.card(this.model.display.darkMode))
+                .borderRadius(RADIUS_SM)
+                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                .maxLines(1)
+                .accessibilityText('当前出口节点')
+            }
+            Text(this.model.display.visual.subTag)
+              .fontSize(CAPTION)
+              .fontWeight(WEIGHT_REGULAR)
+              .fontColor(ProxyUiColors.textTertiary(this.model.display.darkMode))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        // Right: score and latency. The active row is
+        // marked by the green frame AND the `当前` badge (no checkmark glyph).
+        Column({ space: 3 }) {
+          if (this.model.display.visual.purity >= 0) {
+            // Honest label: this is the composite score, not a purity figure.
+            Text('评分 ' + this.model.display.visual.purity.toString())
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
+              .maxLines(1)
+              .fontColor(this.model.display.visual.purity >= 70
+                ? ProxyUiColors.success(this.model.display.darkMode) : ProxyUiColors.warn(this.model.display.darkMode))
+              .backgroundColor(ProxyUiColors.chipRest(this.model.display.darkMode))
+              .borderRadius(8)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          }
+
+          // Semantic latency pill: green <250ms, amber 250–600ms, red >600ms,
+          // neutral untested / timeout (never a flat gray "unknown" chip for a
+          // measured fast node).
+          Row({ space: 4 }) {
+            Circle()
+              .width(6)
+              .height(6)
+              .fill(latencyDotColor(this.model.node.delayMs, this.model.display.darkMode))
+            Text(this.model.display.visual.delayText)
+              .fontSize(BADGE)
+              .fontWeight(WEIGHT_MEDIUM)
+              .fontColor(latencyInkColor(this.model.node.delayMs, this.model.display.darkMode))
+              .maxLines(1)
+          }
+          .padding({ left: 7, right: 8, top: 3, bottom: 3 })
+          .borderRadius(8)
+          .backgroundColor(latencyPillBackground(this.model.node.delayMs, this.model.display.darkMode))
+          .alignItems(VerticalAlign.Center)
+          .accessibilityText('延迟 ' + this.model.display.visual.delayText)
+        }
+        .alignItems(HorizontalAlign.End)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
+      // Press feedback lands on touch-down; the green frame follows on the
+      // same tap frame via the observed display.
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
+      .onClick(() => this.select(this.model.node))
+      .accessibilityText('节点 ' + this.model.node.name + '，延迟 ' + this.model.display.visual.delayText
+        + (this.model.display.visual.active ? '，当前出口，点按查看' : '，点按选择'))
+
+      // Right-most: dedicated speed-test button. Always visible — including on
+      // the active node — so the user can re-probe the current exit.
+      Button(this.model.display.pinging ? '…' : '测', { type: ButtonType.Normal })
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+        .fontSize(BUTTON_COMPACT)
+        .fontWeight(WEIGHT_MEDIUM)
+        .fontColor(ProxyUiColors.primary(this.model.display.darkMode))
+        .backgroundColor(ProxyUiColors.primarySoft(this.model.display.darkMode))
+        .width(40)
+        .constraintSize({ minWidth: 40 })
+        // Keep the row compact while the tap target reaches 44vp.
+        .height(BUTTON_COMPACT_HEIGHT)
+        .borderRadius(BUTTON_COMPACT_RADIUS)
+        .padding(COMPACT_INSETS)
+        .responseRegion({ x: -2, y: -6, width: 44, height: 44 })
+        .enabled(!this.model.display.batchTesting && !this.model.display.pinging)
+        .stateEffect(true)
+        .onClick(() => this.ping(this.model.node))
+        .accessibilityText('测速节点 ' + this.model.node.name
+          + (this.model.display.pinging ? '，测速中' : ''))
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 54 })
+    .padding({ left: 12, right: 8, top: 9, bottom: 9 })
+    .alignItems(VerticalAlign.Center)
+    // Active selection is a crisp green frame + soft green tint ONLY — the
+    // old checkmark glyph was redundant and stole horizontal space.
+    .backgroundColor(this.model.display.visual.active
+      ? ProxyUiColors.successSoft(this.model.display.darkMode) : ProxyUiColors.field(this.model.display.darkMode))
+    .border({
+      width: this.model.display.visual.active ? 1 : CARD_BORDER,
+      color: this.model.display.visual.active
+        ? ProxyUiColors.success(this.model.display.darkMode) : ProxyUiColors.divider(this.model.display.darkMode)
+    })
+    .borderRadius(CONTROL_RADIUS)
   }
 }
 
@@ -607,15 +795,13 @@ export struct NodeExplorerView {
   // ---- data ---------------------------------------------------------------
   // Data updates preserve the current paginated window; only filter changes
   // reset it (a live delay refresh must never yank the user back to row 40).
-  // All three feed ONE rebuild: a host publish that flips them together must
-  // coalesce into a single microtask rebuild, not up to three synchronous ones.
   @Prop @Watch('scheduleDataRebuild') nodes: Array<ProxyNode> = [];
-  @Prop @Watch('scheduleDataRebuild') activeNodeName: string = '';
+  @Prop @Watch('onActiveNodeChanged') activeNodeName: string = '';
   @Prop @Watch('scheduleDataRebuild') purityEntries: Array<NodePurityEntry> = [];
   /** Name of the node whose single-node probe is in flight ('' = none). */
-  @Prop @Watch('scheduleDataRebuild') pingingNodeName: string = '';
+  @Prop @Watch('scheduleRowRefresh') pingingNodeName: string = '';
   /** Per-node probes in flight; batch-safe replacement for one shared name. */
-  @Prop @Watch('scheduleDataRebuild') pingingNodeNames: Array<string> = [];
+  @Prop @Watch('scheduleRowRefresh') pingingNodeNames: Array<string> = [];
   /**
    * Live chained-pool membership (exact node names). When non-empty and
    * `isChainedMode` is true, the header summary reports available/total
@@ -629,8 +815,8 @@ export struct NodeExplorerView {
    */
   @Prop landingDisplayName: string = '';
   /** True while a batch speed test runs (gates the recovery CTA label). */
-  @Prop @Watch('scheduleDataRebuild') batchTesting: boolean = false;
-  @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
+  @Prop @Watch('scheduleRowRefresh') batchTesting: boolean = false;
+  @StorageProp(PROXY_UI_DARK_KEY) @Watch('scheduleRowRefresh') darkMode: boolean = isProxyUiDark();
   @StorageProp(APP_FOREGROUND_KEY) @Watch('onAppForegroundChanged')
   private appForeground: boolean = true;
 
@@ -665,8 +851,10 @@ export struct NodeExplorerView {
   @State visibleCount: number = NODE_PAGE_INITIAL;
   /** Window mirror drives viewport sizing; IDataSource owns stable observed rows. */
   @State visibleRows: Array<ProxyNode> = [];
-  private primarySource: NodeExplorerDataSource = new NodeExplorerDataSource();
-  private timeoutSource: NodeExplorerDataSource = new NodeExplorerDataSource();
+  private primarySource: NodeExplorerDataSource = new NodeExplorerDataSource(
+    (node: ProxyNode): NodeExplorerRowDisplay => this.rowDisplay(node));
+  private timeoutSource: NodeExplorerDataSource = new NodeExplorerDataSource(
+    (node: ProxyNode): NodeExplorerRowDisplay => this.rowDisplay(node));
   private primaryScroller: Scroller = new Scroller();
   private timeoutScroller: Scroller = new Scroller();
   private locatePending: boolean = false;
@@ -688,7 +876,7 @@ export struct NodeExplorerView {
    * on the VERY NEXT FRAME (0ms perceived latency) instead of waiting for the
    * host echo; a 2s safety timer retires it if the host rejects/ignores.
    */
-  @State private pendingActiveId: string = '';
+  @State @Watch('scheduleRowRefresh') private pendingActiveId: string = '';
   /** Safety timeout that retires the optimistic selection (ms handle). */
   private pendingActiveTimer: number = -1;
 
@@ -713,7 +901,8 @@ export struct NodeExplorerView {
   private scrollVisibleRatio: number = 1;
   /** Detached input snapshots detect in-place delay / purity updates too. */
   private lastNodesSource: Array<ProxyNode> | null = null;
-  private lastActiveNodeName: string = '';
+  private rowRefreshScheduled: boolean = false;
+  private pingingNames: Set<string> = new Set<string>();
   private lastPuritySource: Array<NodePurityEntry> | null = null;
   private lastCountryKey: string = '';
   private lastSearch: string = '';
@@ -755,6 +944,8 @@ export struct NodeExplorerView {
     this.lifecycleEpoch += 1;
     this.initialRebuildPending = false;
     this.rebuildScheduled = false;
+    this.rowRefreshScheduled = false;
+    this.pingingNames.clear();
     this.rebuildResetWindow = false;
     this.cancelPendingNodeRebuild();
     this.clearSearchDebounce();
@@ -840,21 +1031,38 @@ export struct NodeExplorerView {
     }, SEARCH_DEBOUNCE_MS);
   }
 
-  /** Filter/search/sort changed → rebuild and restart from the first page. */
+  private onActiveNodeChanged(): void {
+    if (this.disposed || !this.dataSourceReady) { return; }
+    this.refreshActiveRow();
+    this.scheduleRowRefresh();
+  }
+
+  private scheduleRowRefresh(): void {
+    if (this.disposed || !this.dataSourceReady || this.rowRefreshScheduled) { return; }
+    this.rowRefreshScheduled = true;
+    const epoch: number = this.lifecycleEpoch;
+    Promise.resolve().then((): void => {
+      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+      this.rowRefreshScheduled = false;
+      this.refreshPingingNames();
+      const snapshotFor = (node: ProxyNode): string => this.rowSnapshot(node);
+      this.primarySource.refreshPresentation(snapshotFor);
+      this.timeoutSource.refreshPresentation(snapshotFor);
+    });
+  }
+
   private onFilterChanged(): void {
     this.rebuildResetWindow = true;
     this.scheduleDataRebuild();
   }
 
   /**
-   * Node data / active node / purity snapshot changed → rebuild but KEEP the
+   * Node data / purity snapshot changed → rebuild but KEEP the
    * user's expanded window (clamped only when the result set shrank below
    * it), so live delay refreshes never collapse the list under the finger.
    *
    * Coalesced through ONE microtask: a single host publish typically flips
-   * `nodes`, `activeNodeName` and `purityEntries` together, and @Watch runs
-   * per prop — queueing the rebuild collapses that burst into one pass
-   * instead of up to three.
+   * `nodes` and `purityEntries` together.
    */
   private scheduleDataRebuild(): void {
     if (this.disposed || this.initialRebuildPending || this.rebuildScheduled) {
@@ -885,7 +1093,6 @@ export struct NodeExplorerView {
     const generation: number = ++this.rebuildGeneration;
     const sourceNodes: Array<ProxyNode> = this.nodes;
     const sourcePurity: Array<NodePurityEntry> = this.purityEntries;
-    const sourceActiveName: string = this.activeNodeName;
     const sourceCountryKey: string = this.countryKey;
     const sourceSearch: string = this.debouncedSearch;
     const sourceAvailableOnly: boolean = this.availableOnly;
@@ -914,7 +1121,7 @@ export struct NodeExplorerView {
         return;
       }
       if (this.nodes !== sourceNodes || this.purityEntries !== sourcePurity
-        || this.activeNodeName !== sourceActiveName || this.countryKey !== sourceCountryKey
+        || this.countryKey !== sourceCountryKey
         || this.debouncedSearch !== sourceSearch || this.availableOnly !== sourceAvailableOnly) {
         this.rebuildResetWindow = this.rebuildResetWindow || resetWindow;
         this.scheduleDataRebuild();
@@ -964,7 +1171,6 @@ export struct NodeExplorerView {
 
       this.lastNodesSource = nextNodes;
       this.lastPuritySource = nextPurity;
-      this.lastActiveNodeName = sourceActiveName;
       this.lastCountryKey = sourceCountryKey;
       this.lastSearch = sourceSearch;
       this.lastAvailableOnly = sourceAvailableOnly;
@@ -972,7 +1178,7 @@ export struct NodeExplorerView {
       this.purityByName = nextPurityByName;
       this.bucketCounts = bucketCounts;
       this.refreshActiveRow();
-      applyNodeSort(rows, NodeSortMode.DELAY, nextPurityByName, sourceActiveName);
+      applyNodeSort(rows, NodeSortMode.DELAY, nextPurityByName, this.activeNodeName);
       const cappedRows: Array<ProxyNode> = rows.length > NODE_LIST_MAX_COUNT
         ? rows.slice(0, NODE_LIST_MAX_COUNT) : rows;
       const partition: NodeRowPartition = partitionNodeRows(cappedRows, sourceAvailableOnly);
@@ -994,7 +1200,6 @@ export struct NodeExplorerView {
       && purityEntriesEqual(this.lastPuritySource, this.purityEntries);
     const sameInputs: boolean = this.hasRebuildSnapshot
       && sameNodes
-      && this.lastActiveNodeName === this.activeNodeName
       && samePurity
       && this.lastCountryKey === this.countryKey
       && this.lastSearch === this.debouncedSearch
@@ -1014,7 +1219,6 @@ export struct NodeExplorerView {
     if (!sameNodes) {
       this.lastNodesSource = snapshotNodeWindow(this.nodes, this.lastNodesSource);
     }
-    this.lastActiveNodeName = this.activeNodeName;
     if (!samePurity) {
       this.lastPuritySource = this.purityEntries.map((entry: NodePurityEntry): NodePurityEntry => {
         const snapshot: NodePurityEntry = { nodeName: entry.nodeName, compositeScore: entry.compositeScore };
@@ -1087,6 +1291,7 @@ export struct NodeExplorerView {
   }
 
   private patchVisibleNodeDataInPlace(): void {
+    this.refreshPingingNames();
     const latestByIdentity: Map<string, Array<ProxyNode>> = new Map<string, Array<ProxyNode>>();
     for (const node of this.nodes) {
       const identity: string = nodeExplorerIdentity(node);
@@ -1117,15 +1322,15 @@ export struct NodeExplorerView {
       const ordinal: number = occurrences.get(identity) ?? 0;
       occurrences.set(identity, ordinal + 1);
       const matchingNodes: Array<ProxyNode> | undefined = latestByIdentity.get(identity);
-      const latest: ProxyNode | undefined = matchingNodes !== undefined
-        ? matchingNodes[Math.min(ordinal, matchingNodes.length - 1)] : undefined;
-      patched.push(latest === undefined ? row : snapshotNode(latest));
+      const latest: ProxyNode | undefined = matchingNodes !== undefined ? matchingNodes[ordinal] : undefined;
+      patched.push(latest === undefined || visibleNodeEqual(row, latest) ? row : snapshotNode(latest));
     }
     return patched;
   }
 
   /** Retain window state and notify LazyForEach even for equal-count replacements. */
   private publishVisibleWindows(): void {
+    this.refreshPingingNames();
     const nextRows: Array<ProxyNode> = sliceVisibleWindow(this.primaryRowsAll, this.visibleCount);
     const nextTimedOut: Array<ProxyNode> = sliceVisibleWindow(this.timedOutRows, this.timedOutVisibleCount);
     if (!visibleWindowEqual(this.visibleRows, nextRows)) { this.visibleRows = nextRows; }
@@ -1134,19 +1339,24 @@ export struct NodeExplorerView {
     this.timeoutSource.replaceAll(nextTimedOut, this.rowSnapshots(nextTimedOut));
   }
 
-  private rowSnapshots(rows: Array<ProxyNode>): Array<string> {
-    return rows.map((node: ProxyNode): string => buildNodeRowKey(node.name, node.delayMs, node.alive,
-      this.isRowActive(node), this.isNodePinging(node.name),
-      this.purityFor(node.name)) + (this.darkMode ? ":dark" : ":light"));
+  private rowSnapshot(node: ProxyNode): string {
+    return buildNodeRowKey(node.name, node.delayMs, node.alive, this.isRowActive(node),
+      this.isNodePinging(node.name), this.purityFor(node.name)) + (this.darkMode ? ':dark' : ':light')
+      + (this.batchTesting ? ':busy' : ':idle');
   }
 
-  /** True while THIS node has a single-row probe in flight. */
+  private rowSnapshots(rows: Array<ProxyNode>): Array<string> {
+    return rows.map((node: ProxyNode): string => this.rowSnapshot(node));
+  }
+
+  private refreshPingingNames(): void {
+    this.pingingNames.clear();
+    if (this.pingingNodeName.length > 0) { this.pingingNames.add(this.pingingNodeName); }
+    for (const name of this.pingingNodeNames) { this.pingingNames.add(name); }
+  }
+
   private isNodePinging(nodeName: string): boolean {
-    if (this.pingingNodeName === nodeName) {
-      return true;
-    }
-    const names: Array<string> = this.pingingNodeNames;
-    return names !== undefined && names.indexOf(nodeName) >= 0;
+    return this.pingingNames.has(nodeName);
   }
 
   private locateActive(): void {
@@ -1360,19 +1570,9 @@ export struct NodeExplorerView {
     this.summaryMembers = null;
   }
 
-  /**
-   * Leading region badge for a row. Raw subscription nodes carry an EMPTY
-   * `regionCode`, so `日本高速1` / `台湾家宽4-Netflix` used to fall back to a
-   * generic 🌍. The badge now derives the region from the node name (flag
-   * emoji, or a compact `TW` pill where the CN ROM font has no glyph).
-   */
-  private rowVisualFor(node: ProxyNode): NodeRowVisual {
-    // Effective code: raw subscription rows often carry '' before parsing /
-    // merge enrichment, and a mis-bucketed row must never fall back to 🌍.
-    // The memo is shared with the bucket tally (cleared on pool shape change).
-    const regionCode: string = effectiveRegionCode(node, this.regionMemo);
-    return buildNodeRowVisualFor(node, this.isRowActive(node),
-      this.purityFor(node.name), regionCode);
+  private rowDisplay(node: ProxyNode): NodeExplorerRowDisplay {
+    return new NodeExplorerRowDisplay(node, this.isRowActive(node), this.purityFor(node.name),
+      this.darkMode, this.isNodePinging(node.name), this.batchTesting, this.regionMemo);
   }
 
   @Builder
@@ -1584,175 +1784,6 @@ export struct NodeExplorerView {
     .width('100%')
     .padding({ left: 8, right: 8, top: 18, bottom: 14 })
     .alignItems(HorizontalAlign.Center)
-  }
-
-  /**
-   * Compact node card (~54vp). Height is driven by padding + minHeight only:
-   * a `.height('100%')` anywhere inside would resolve against the unbounded
-   * parent Scroll viewport and inflate every row to full-screen height.
-   *
-   * Visual hierarchy: node name (14fp) → subtitle badges/tags (11fp) →
-   * semantic latency pill (tinted, never a flat gray chip) + compact 测.
-   */
-  @Builder
-  lazyRowContent(node: ProxyNode) {
-    this.nodeRow(node, this.rowVisualFor(node))
-  }
-
-  @Builder
-  nodeRow(node: ProxyNode, visual: NodeRowVisual) {
-    Row({ space: 8 }) {
-      // Left/centre: region badge + name + sub-tags + right-side chips.
-      // This whole area is the "select node" target. It is a SEPARATE sibling
-      // of the 测 button, so tapping 测 can never bubble into onSelectNode.
-      Row({ space: 10 }) {
-        Column({ space: 3 }) {
-          Row({ space: 6 }) {
-            // A node name that already carries its flag (e.g. `🇯🇵AWS日本09`)
-            // must not get a second, separate flag badge in front of it.
-            if (visual.flagPrefix.length > 0) {
-              Text(visual.flagPrefix)
-                .fontSize(TITLE_ROW)
-                .fontWeight(WEIGHT_MEDIUM)
-            } else if (visual.badge.text.length > 0) {
-              // Known region: flag emoji. TW always renders as a compact pill
-              // because the CN ROM font paints the raw 🇹🇼 pair as a blank.
-              if (visual.badge.pill) {
-                Text(visual.badge.text)
-                  .fontSize(BADGE)
-                  .fontWeight(WEIGHT_MEDIUM)
-                  .fontColor(ProxyUiColors.textSecondary(this.darkMode))
-                  .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-                  .borderRadius(RADIUS_SM)
-                  .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                  .maxLines(1)
-              } else {
-                Text(visual.badge.text)
-                  .fontSize(TITLE_ROW)
-                  .fontWeight(WEIGHT_MEDIUM)
-                  .maxLines(1)
-              }
-            }
-            Text(visual.displayName)
-              .fontSize(TITLE_ROW)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(ProxyUiColors.text(this.darkMode))
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          }
-          .width('100%')
-
-          Row({ space: 6 }) {
-            if (visual.active) {
-              Text('当前')
-                .fontSize(BADGE)
-                .fontWeight(WEIGHT_MEDIUM)
-                .fontColor(ProxyUiColors.success(this.darkMode))
-                // The active row itself is successSoft; the badge uses the
-                // card surface so it still reads as a distinct chip.
-                .backgroundColor(ProxyUiColors.card(this.darkMode))
-                .borderRadius(RADIUS_SM)
-                .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-                .maxLines(1)
-                .accessibilityText('当前出口节点')
-            }
-            Text(visual.subTag)
-              .fontSize(CAPTION)
-              .fontWeight(WEIGHT_REGULAR)
-              .fontColor(ProxyUiColors.textTertiary(this.darkMode))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        // Right: score and latency. The active row is
-        // marked by the green frame AND the `当前` badge (no checkmark glyph).
-        Column({ space: 3 }) {
-          if (visual.purity >= 0) {
-            // Honest label: this is the composite score, not a purity figure.
-            Text('评分 ' + visual.purity.toString())
-              .fontSize(BADGE)
-              .fontWeight(WEIGHT_MEDIUM)
-              .maxLines(1)
-              .fontColor(visual.purity >= 70
-                ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.warn(this.darkMode))
-              .backgroundColor(ProxyUiColors.chipRest(this.darkMode))
-              .borderRadius(8)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          }
-
-          // Semantic latency pill: green <250ms, amber 250–600ms, red >600ms,
-          // neutral untested / timeout (never a flat gray "unknown" chip for a
-          // measured fast node).
-          Row({ space: 4 }) {
-            Circle()
-              .width(6)
-              .height(6)
-              .fill(latencyDotColor(node.delayMs, this.darkMode))
-            Text(visual.delayText)
-              .fontSize(BADGE)
-              .fontWeight(WEIGHT_MEDIUM)
-              .fontColor(latencyInkColor(node.delayMs, this.darkMode))
-              .maxLines(1)
-          }
-          .padding({ left: 7, right: 8, top: 3, bottom: 3 })
-          .borderRadius(8)
-          .backgroundColor(latencyPillBackground(node.delayMs, this.darkMode))
-          .alignItems(VerticalAlign.Center)
-          .accessibilityText('延迟 ' + visual.delayText)
-        }
-        .alignItems(HorizontalAlign.End)
-      }
-      .layoutWeight(1)
-      .alignItems(VerticalAlign.Center)
-      // Press feedback lands on touch-down; the green frame follows on the
-      // same tap frame via the @State active-node rebuild.
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.98 })
-      .onClick(() => this.selectNode(node.name))
-      .accessibilityText('节点 ' + node.name + '，延迟 ' + visual.delayText
-        + (visual.active ? '，当前出口，点按查看' : '，点按选择'))
-
-      // Right-most: dedicated speed-test button. Always visible — including on
-      // the active node — so the user can re-probe the current exit.
-      Button(this.isNodePinging(node.name) ? '…' : '测', { type: ButtonType.Normal })
-        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-        .fontSize(BUTTON_COMPACT)
-        .fontWeight(WEIGHT_MEDIUM)
-        .fontColor(ProxyUiColors.primary(this.darkMode))
-        .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
-        .width(40)
-        .constraintSize({ minWidth: 40 })
-        // Keep the row compact while the tap target reaches 44vp.
-        .height(BUTTON_COMPACT_HEIGHT)
-        .borderRadius(BUTTON_COMPACT_RADIUS)
-        .padding(COMPACT_INSETS)
-        .responseRegion({ x: -2, y: -6, width: 44, height: 44 })
-        .enabled(!this.batchTesting && !this.isNodePinging(node.name))
-        .stateEffect(true)
-        .onClick(() => this.onPingNode(node.name))
-        .accessibilityText('测速节点 ' + node.name
-          + (this.isNodePinging(node.name) ? '，测速中' : ''))
-    }
-    .width('100%')
-    .constraintSize({ minHeight: 54 })
-    .padding({ left: 12, right: 8, top: 9, bottom: 9 })
-    .alignItems(VerticalAlign.Center)
-    // Active selection is a crisp green frame + soft green tint ONLY — the
-    // old checkmark glyph was redundant and stole horizontal space.
-    .backgroundColor(visual.active
-      ? ProxyUiColors.successSoft(this.darkMode) : ProxyUiColors.field(this.darkMode))
-    .border({
-      width: visual.active ? 1 : CARD_BORDER,
-      color: visual.active
-        ? ProxyUiColors.success(this.darkMode) : ProxyUiColors.divider(this.darkMode)
-    })
-    .borderRadius(CONTROL_RADIUS)
   }
 
   build() {
@@ -1989,7 +2020,8 @@ export struct NodeExplorerView {
                 ListItem() {
                   NodeExplorerLazyRow({
                     model: row,
-                    content: (node: ProxyNode): void => { this.lazyRowContent(node); }
+                    select: (node: ProxyNode): void => this.selectNode(node.name),
+                    ping: (node: ProxyNode): void => this.onPingNode(node.name)
                   })
                 }
               }, (row: NodeExplorerRowState) => row.key)
@@ -2060,7 +2092,8 @@ export struct NodeExplorerView {
                     ListItem() {
                       NodeExplorerLazyRow({
                         model: row,
-                        content: (node: ProxyNode): void => { this.lazyRowContent(node); }
+                        select: (node: ProxyNode): void => this.selectNode(node.name),
+                        ping: (node: ProxyNode): void => this.onPingNode(node.name)
                       })
                     }
                   }, (row: NodeExplorerRowState) => row.key)

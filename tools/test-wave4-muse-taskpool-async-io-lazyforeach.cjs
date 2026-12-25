@@ -76,13 +76,19 @@ Module._load = function(name, parent, main) {
     async normalizeSubscriptionAsync(text) { return JSON.stringify(normalize(JSON.parse(text))); }
   } };
   if (name.endsWith('/SafeLogger')) return { appLogger: log };
-  if (name.endsWith('/ProxyUiWidgets') || name.endsWith('/FrameRateHelper') ||
-      name.endsWith('/ProxyUiModels') || name.endsWith('/DesignTokens') || name === '@kit.ArkUI') return {};
+  if (name.endsWith('/FrameRateHelper')) return { DisplaySync120HzBooster: class { stop() {} } };
+  if (name.endsWith('/ProxyUiWidgets') || name.endsWith('/DesignTokens') || name === '@kit.ArkUI') return {};
   return originalLoad.call(this, name, parent, main);
 };
 require.extensions['.ets'] = (module, file) => {
   let text = fs.readFileSync(file, 'utf8').replace(/^@Concurrent\s*$/gm, '').replace(/^@Observed\s*$/gm, '');
-  if (file.endsWith('NodeExplorerView.ets')) text = text.replace(/\r\n/g, '\n').split('@Component\nstruct NodeExplorerLazyRow')[0];
+  if (file.endsWith('NodeExplorerView.ets')) {
+    text = text.replace(/\r\n/g, '\n').replace(/@Reusable\n@Component\nstruct NodeExplorerLazyRow[\s\S]*?\n}/, '')
+      .replace('@Component\nexport struct NodeExplorerView', 'export class NodeExplorerView')
+      .replace(/@(Prop|Watch|StorageProp|State)\b(?:\([^)]*\))?/g, '')
+      .replace(/new Scroller\(\)/g, '{}').replace('= isProxyUiDark();', '= false;')
+      .split('  @Builder')[0] + '\n}';
+  }
   module._compile(ts.transpileModule(text, {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText, file);
@@ -295,6 +301,104 @@ test('short async writes preserve the last-known-good file and release the write
   assert.equal(await subs.writeRawYaml('one', yaml), true);
   assert.equal(disk.get(path), yaml);
   assert.equal(subs.fileWrites.size, 0);
+});
+
+function explorerFixture() {
+  const explorer = new view.NodeExplorerView();
+  explorer.getUIContext = () => ({ postFrameCallback() {} });
+  const base = Loader.parseYaml(yaml).proxies[0];
+  explorer.nodes = [10, 20, 30, 0].map((delayMs, index) => ({ ...base, delayMs,
+    name: 'n' + index, alive: delayMs > 0, lines: ['private fixture'] }));
+  explorer.activeNodeName = 'n0';
+  explorer.rebuildDataSource(true);
+  return explorer;
+}
+
+test('view coalesces transient states across both windows without filtering or replacing rows', async () => {
+  const explorer = explorerFixture();
+  const { primarySource: main, timeoutSource: drawer } = explorer;
+  const before = [main.getData(0), main.getData(1), main.getData(2), drawer.getData(0)];
+  const detached = before.map(row => row.node);
+  const displays = before.map(row => row.display);
+  const changes = [];
+  for (const source of [main, drawer]) {
+    source.replaceAll = () => assert.fail('no membership rebuild');
+    source.registerDataChangeListener({ onDataReloaded() { assert.fail('no reload'); },
+      onDataChange(index) { changes.push(source.getData(index).node.name); } });
+  }
+  explorer.rebuildDataSource = () => assert.fail('no structural rebuild');
+  const window = explorer.visibleRows;
+  const buckets = explorer.bucketRows;
+  explorer.pingingNodeNames = ['n1', 'n3'];
+  explorer.scheduleRowRefresh();
+  explorer.scheduleRowRefresh();
+  await Promise.resolve();
+  assert.deepEqual(changes.splice(0), ['n1', 'n3']);
+  assert.equal(before[1].display.pinging, true);
+  assert.equal(before[3].display.pinging, true);
+  assert.equal(before[0].node, detached[0]);
+  assert.equal(before[2].display, displays[2]);
+  explorer.activeNodeName = 'n1';
+  explorer.onActiveNodeChanged();
+  await Promise.resolve();
+  assert.deepEqual(changes.splice(0), ['n0', 'n1']);
+  assert.equal(before[0].display.visual.active, false);
+  assert.equal(before[1].display.visual.active, true);
+  explorer.pendingActiveId = view.nodeExplorerIdentity(explorer.nodes[3]);
+  explorer.scheduleRowRefresh();
+  await Promise.resolve();
+  assert.deepEqual(changes.splice(0), ['n1', 'n3']);
+  explorer.activeNodeName = 'n3';
+  explorer.onActiveNodeChanged();
+  await Promise.resolve();
+  assert.equal(explorer.pendingActiveId, '');
+  assert.deepEqual(changes, [], 'host echo does not repaint the optimistic state');
+  assert.equal(before[2].node, detached[2]);
+  for (const field of ['batchTesting', 'darkMode']) {
+    explorer[field] = true;
+    explorer.scheduleRowRefresh();
+    await Promise.resolve();
+    assert.deepEqual(changes.splice(0), ['n0', 'n1', 'n2', 'n3']);
+    assert.ok(before.every(row => row.display[field]));
+    explorer.scheduleRowRefresh();
+    await Promise.resolve();
+    assert.deepEqual(changes, []);
+  }
+  assert.equal(window, explorer.visibleRows);
+  assert.equal(buckets, explorer.bucketRows);
+  assert.equal(main.getData(2), before[2]);
+  assert.equal(drawer.getData(0), before[3]);
+  explorer.pingingNodeNames = [];
+  explorer.scheduleRowRefresh();
+  explorer.lifecycleEpoch++;
+  await Promise.resolve();
+  assert.deepEqual(changes, [], 'an unmounted generation never repaints');
+  for (const field of ['pingingNodeName', 'pingingNodeNames', 'batchTesting', 'darkMode', 'pendingActiveId']) {
+    assert.match(read('ui/proxy/NodeExplorerView'), new RegExp(`@Watch\\('scheduleRowRefresh'\\) (?:private )?${field}:`));
+  }
+});
+
+test('presentation-only changes invalidate exactly one observed row and keep keys', () => {
+  const source = new view.NodeExplorerDataSource();
+  const base = Loader.parseYaml(yaml).proxies[0];
+  const nodes = ['a', 'b', 'c'].map(name => ({ ...base, name, lines: ['private fixture'] }));
+  source.replaceAll(nodes, ['a', 'b', 'c']);
+  const before = nodes.map((_, index) => source.getData(index).node);
+  const key = source.getData(1).key;
+  const changes = [];
+  source.registerDataChangeListener({ onDataReloaded() { assert.fail('no reload'); },
+    onDataChange(index) { changes.push(index); } });
+  const ping = node => node.name === 'b' ? 'b:ping' : node.name;
+  source.refreshPresentation(ping);
+  source.refreshPresentation(ping);
+  assert.deepEqual(changes, [1]);
+  assert.equal(source.getData(1).key, key);
+  assert.equal(source.getData(0).node, before[0]);
+  assert.notEqual(source.getData(1).node, before[1]);
+  assert.equal(source.getData(2).node, before[2]);
+  source.replaceAll(nodes);
+  assert.doesNotMatch(source.getData(0).snapshot, /private fixture/);
+  assert.match(read('ui/proxy/NodeExplorerView'), /@Reusable\s+@Component\s+struct NodeExplorerLazyRow/);
 });
 
 test('5000 lazy rows use unique stable identities and observed equal-count updates', () => {

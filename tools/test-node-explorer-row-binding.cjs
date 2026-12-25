@@ -34,14 +34,19 @@ const nodeExplorerIdentity = new Function(
   + transpileFunction(explorer, 'nodeExplorerIdentity') + '\n'
   + 'return nodeExplorerIdentity;')();
 
-assert.doesNotMatch(explorer, /NodeExplorerLazyRow\(\{\s*model:\s*row,\s*content:\s*this\.lazyRowContent\s*\}\)/,
-  'lazy row must not receive an unbound parent Builder method');
-assert.equal((explorer.match(/content:\s*\(node:\s*ProxyNode\):\s*void\s*=>\s*\{\s*this\.lazyRowContent\(node\);\s*\}/g) || []).length, 2,
-  'both primary and timeout rows capture the NodeExplorerView in an arrow closure');
-assert.match(explorer, /\.onClick\(\(\)\s*=>\s*this\.selectNode\(node\.name\)\)/,
-  'row selection callback stays on the NodeExplorerView builder context');
-assert.match(explorer, /\.onClick\(\(\)\s*=>\s*this\.onPingNode\(node\.name\)\)/,
-  'ping callback stays on the NodeExplorerView builder context');
+const row = explorer.match(/@Reusable\s+@Component\s+struct NodeExplorerLazyRow \{[\s\S]*?\n}/)[0];
+assert.doesNotMatch(row, /@BuilderParam|@Prop|@State/);
+assert.match(row, /Text\(this\.model\.display\.visual\.displayName\)/);
+assert.match(row, /\.enabled\(!this\.model\.display\.batchTesting && !this\.model\.display\.pinging\)/);
+assert.equal((explorer.match(/NodeExplorerLazyRow\(\{\s*model: row,\s*select: \(node: ProxyNode\): void => this\.selectNode\(node\.name\),\s*ping: \(node: ProxyNode\): void => this\.onPingNode\(node\.name\)/g) || []).length, 2,
+  'both windows forward actions without closing over the initial row');
+for (const action of ['select', 'ping']) {
+  const handler = row.match(new RegExp(`\\.onClick\\((\\(\\) => this\\.${action}\\(this\\.model\\.node\\))\\)`))[1];
+  const target = { model: { node: { name: 'old' } }, [action]: node => node.name };
+  const click = new Function('return ' + handler).call(target);
+  target.model = { node: { name: 'new' } };
+  assert.equal(click(), 'new', action + ' reads the rebound model at click time');
+}
 assert.match(explorer, /@ObjectLink model: NodeExplorerRowState/,
   'lazy row keeps ObjectLink-backed row updates');
 assert.equal((explorer.match(/LazyForEach\(this\.(?:primarySource|timeoutSource)/g) || []).length, 2,
