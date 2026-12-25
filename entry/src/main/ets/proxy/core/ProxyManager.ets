@@ -10785,7 +10785,7 @@ export class ProxyManagerImpl implements IProxyManager {
     };
     try {
       const summary: BatchRefreshSummary = await subs.refreshAllSubscriptions(TIMED_REFRESH_CONCURRENCY, timed);
-      if (summary.succeeded > 0 && !this.poolTasksStopped) {
+      if ((summary.succeeded > 0 || summary.poolChanged === true) && !this.poolTasksStopped) {
         this.downloadedPoolVersion++;
         this.poolRetryAfter = 0;
       }

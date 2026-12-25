@@ -9,14 +9,30 @@ const harness = new Module(file, module);
 harness.filename = file;
 harness.paths = module.paths;
 harness._compile(fs.readFileSync(file, 'utf8').split('(async () => {')[0] +
-  '\nmodule.exports = { root, kit, log };', file);
-const { root, kit, log } = harness.exports;
+  '\nmodule.exports = { root, kit, log, ts };', file);
+const { root, kit, log, ts } = harness.exports;
 const load = name => require(path.join(root, 'proxy', name + '.ets'));
 kit['@kit.ArkData'] = { preferences: {} };
 const { PreferencesStore } = require(path.join(root, 'core/storage/PreferencesStore.ets'));
 const { Subscriptions, KEY_REGISTRY, KEY_ACTIVE_ID } = load('subscription/Subscriptions');
 const { SubscriptionUpdater, SUBSCRIPTION_CHECK_IDLE_TTL_MS } = load('subscription/SubscriptionUpdater');
 const { SubscriptionLoader } = load('subscription/SubscriptionLoader');
+function coordinator(subs, names, bindings = {}) {
+  const source = fs.readFileSync(path.join(root, 'app/AppCoordinator.ets'), 'utf8');
+  const tree = ts.createSourceFile('AppCoordinator.ts', source, ts.ScriptTarget.Latest, true);
+  const owner = tree.statements.find(item => ts.isClassDeclaration(item) && item.name.text === 'AppCoordinator');
+  const methods = names.map(name => owner.members.find(member => member.name?.getText(tree) === name).getText(tree));
+  const js = ts.transpileModule('class Coordinator {\n' + methods.join('\n') + '\n}', {
+    compilerOptions: { target: ts.ScriptTarget.ES2021 }
+  }).outputText;
+  const Subject = new Function(...Object.keys(bindings), js + '\nreturn Coordinator;')(...Object.values(bindings));
+  return Object.assign(new Subject(), {
+    subs, disposed: false, messages: [], notifications: 0, publications: 0, prewarms: 0,
+    proxyManager: { ensureCoreLoaded: () => true }, refreshProxyData() {},
+    toast(text) { this.messages.push(text); }, notifyPoolChangedSafe() { this.notifications++; },
+    publish() { this.publications++; }, async kickStandbyPoolScreenQuiet() { this.prewarms++; }
+  });
+}
 const disk = new Map();
 const writes = [];
 Object.assign(kit['@kit.CoreFileKit'].fileIo, {
@@ -184,6 +200,117 @@ test('a completed batch slot superseded while waiting for another provider is no
   assert.equal(summary.succeeded, 1);
   assert.deepEqual(summary.failedNames, ['first']);
   assert.equal(subs.dataCache.get('first').proxies[0].name, 'revision3');
+});
+test('a failed manual fallback cannot orphan a published batch YAML, even if the other provider fails', async () => {
+  for (const failFlush of [false, true]) {
+    disk.clear();
+    const { subs, snapshots, persisted, release, failedFlushes } = await heldRegistry('A', 'B');
+    subs.records[0].nodeCount = 1;
+    persisted.set(KEY_REGISTRY, JSON.stringify(subs.list()));
+    if (failFlush) failedFlushes.add(1);
+    release();
+    const waiting = deferred();
+    const fresh = response('first');
+    fresh.rawYaml = 'proxies:\n' + ['first', 'second'].map(name =>
+      node(name).lines.map(line => '  ' + line).join('\n')).join('\n');
+    fresh.data = SubscriptionLoader.parseYaml(fresh.rawYaml);
+    let requests = 0;
+    SubscriptionLoader.fetchAndParse = async url => {
+      if (url.endsWith('/B')) return waiting.promise;
+      return ++requests === 1 ? fresh : { ok: false };
+    };
+    const subject = coordinator(subs, ['publishRefreshedPool', 'refreshSubscription', 'refreshActiveSubscription'], {
+      DEFAULT_REFRESH_CONCURRENCY: 2, ...load('core/ProxyRecoveryPolicy')
+    });
+    const refresh = subs.refreshAllSubscriptions.bind(subs);
+    let summary;
+    subs.refreshAllSubscriptions = async count => (summary = await refresh(count));
+    const batch = subject.refreshActiveSubscription();
+    await settle();
+    assert.equal(subs.records[0].nodeCount, 2);
+    assert.equal(disk.get(subs.cachePath('A')), fresh.rawYaml);
+    await subject.refreshSubscription('A');
+    assert.match(subject.messages[0], /保留本地缓存/);
+    assert.equal(subject.notifications, 0);
+    waiting.resolve({ ok: false });
+    await batch;
+    assert.equal(summary.succeeded, 0);
+    assert.deepEqual(summary.failedNames, ['A', 'B']);
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].get(KEY_ACTIVE_ID), 'A');
+    assert.equal(subs.registrySavePending, failFlush);
+    assert.equal(summary.registrySaveFailed === true, failFlush);
+    assert.equal(subject.messages.at(-1).includes('保存失败'), failFlush);
+    assert.doesNotMatch(subject.messages.at(-1), /已刷新|已更新 0/);
+    assert.deepEqual([subject.notifications, subject.publications, subject.prewarms], [1, 1, 0]);
+    assert.equal(await subs.retryPendingRegistrySave(), true);
+    assert.equal(snapshots.length, failFlush ? 2 : 1);
+    assert.equal(requests, 2);
+    await assertRestored(subs, persisted, ['A', 'B'], 'A');
+    disk.delete(subs.parsedCachePath('A'));
+    const restart = new Subscriptions({ getString: (key, fallback) => persisted.get(key) ?? fallback }, '/offline', log);
+    await restart.init();
+    assert.equal((await restart.getActiveData()).proxies.length, 2);
+    assert.equal(restart.getActive().nodeCount, 2);
+  }
+});
+test('only surviving publications own the batch save and pool notification', async () => {
+  for (const replacement of ['fresh', 'memory', 'removed', 'fallback']) {
+    disk.clear();
+    const { subs, snapshots, persisted, release } = await heldRegistry('A', 'B');
+    release();
+    const waiting = deferred();
+    SubscriptionLoader.fetchAndParse = async url => url.endsWith('/B') ? waiting.promise : response('original');
+    if (replacement === 'fallback') subs.writeRawYaml = async () => false;
+    const batch = subs.refreshAllSubscriptions(1);
+    await settle();
+    assert.equal(subs.dataCache.get('A').proxies[0].name, 'original');
+    if (replacement === 'removed') {
+      await subs.remove('A');
+    } else {
+      if (replacement === 'memory') subs.writeRawYaml = async () => false;
+      SubscriptionLoader.fetchAndParse = async () => replacement === 'fallback' ? { ok: false } : response('later');
+      const manual = await subs.refreshSubscription('A');
+      assert.equal(manual.fromCache === true, replacement === 'fallback');
+      assert.equal(manual.memoryOnly === true, replacement === 'memory');
+    }
+    waiting.resolve({ ok: false });
+    const summary = await batch;
+    assert.equal(summary.succeeded, 0);
+    assert.equal(summary.poolChanged === true, replacement === 'fallback');
+    assert.equal(snapshots.length, replacement === 'fallback' ? 0 : 1);
+    const removed = replacement === 'removed';
+    await assertRestored(subs, persisted, removed ? ['B'] : ['A', 'B'], removed ? 'B' : 'A');
+  }
+});
+test('a manual fallback while a single publication flushes still applies the retained pool once', async () => {
+  const { subs, snapshots, release } = await heldRegistry('A');
+  subs.records[0].updatedAt = 1;
+  let reloads = 0;
+  SubscriptionUpdater.lastCheckAt = 0;
+  const round = SubscriptionUpdater.maybeUpdate(subs, () => false, async () => { reloads++; return true; });
+  await settle();
+  assert.equal(snapshots.length, 1);
+  SubscriptionLoader.fetchAndParse = async () => ({ ok: false });
+  assert.equal((await subs.refreshSubscription('A')).fromCache, true);
+  release();
+  assert.equal((await round).updated, true);
+  assert.equal(reloads, 1);
+  assert.equal(snapshots.length, 1);
+  SubscriptionUpdater.lastCheckAt = 0;
+});
+test('timed refresh consumes retained publications, not failed batches with no new pool', async () => {
+  const { ProxyManagerImpl } = load('core/ProxyManager');
+  const { ProxyRuntimeState } = require(path.join(root, 'contracts/ProxyContracts.ets'));
+  const manager = new ProxyManagerImpl(log);
+  Object.assign(manager, { appForeground: true, state: ProxyRuntimeState.RUNNING, poolTasksStopped: false,
+    isKernelLifecycleBusy: () => false, schedulePendingLifecycleDrain() {} });
+  const version = manager.downloadedPoolVersion;
+  for (const poolChanged of [false, true]) {
+    manager.subs = { refreshAllSubscriptions: async () => ({ succeeded: 0, poolChanged }) };
+    await manager.silentTimedPoolRefresh(manager.lifecycleGeneration);
+    assert.equal(manager.downloadedPoolVersion, version + Number(poolChanged));
+  }
 });
 test('fallback and memory-only refreshes do not rewrite metadata or advance last success', async () => {
   const subs = subscriptions('first');

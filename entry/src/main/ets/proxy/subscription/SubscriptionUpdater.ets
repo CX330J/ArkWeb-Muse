@@ -149,6 +149,7 @@ export class SubscriptionUpdater {
       for (let i = 0; i < due.length; i++) {
         const sub: SubscriptionRecord = due[i];
         const result = await subs.refreshSubscription(sub.id);
+        if (result.poolChanged === true) { updatedAny = true; }
         if (result.ok) {
           // Cache fallback is usable data, but it is not a pool update and
           // must never restart the kernel or report a successful refresh.

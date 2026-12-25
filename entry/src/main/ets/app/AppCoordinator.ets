@@ -5271,9 +5271,10 @@ export class AppCoordinator {
       return;
     }
     if (this.disposed || this.subs !== subs) { return; }
-    if (result.ok && result.fromCache !== true && (result.error === undefined || result.memoryOnly === true ||
-      result.registrySaveFailed === true)) {
-      this.publishRefreshedPool(subs, prewarm);
+    const fresh: boolean = result.ok && result.fromCache !== true && (result.error === undefined ||
+      result.memoryOnly === true || result.registrySaveFailed === true);
+    if (fresh || result.poolChanged === true) {
+      this.publishRefreshedPool(subs, prewarm && fresh);
     }
     if (result.registrySaveFailed === true) {
       this.toast('节点缓存已更新，订阅信息保存失败');
@@ -5316,10 +5317,11 @@ export class AppCoordinator {
       }
       if (this.disposed || this.subs !== subs) { return; }
       const memoryOnly: number = summary.memoryOnly ?? 0;
-      if (summary.succeeded + memoryOnly > 0) {
-        this.publishRefreshedPool(subs, true);
+      const fresh: boolean = summary.succeeded + memoryOnly > 0;
+      if (fresh || summary.poolChanged === true) {
+        this.publishRefreshedPool(subs, fresh);
       }
-      let message: string = memoryOnly > 0 || summary.registrySaveFailed === true
+      let message: string = fresh && (memoryOnly > 0 || summary.registrySaveFailed === true)
         ? '节点缓存已更新 ' + summary.succeeded.toString() + '/' + summary.total.toString()
         : formatBatchRefreshSummary(summary.succeeded, summary.total);
       if (memoryOnly > 0) { message += '，仅本次更新 ' + memoryOnly.toString(); }

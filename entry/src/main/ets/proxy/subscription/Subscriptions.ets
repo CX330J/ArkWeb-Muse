@@ -86,6 +86,7 @@ interface RegistryEntry {
 
 export interface SubscriptionOpResult {
   ok: boolean;
+  poolChanged?: boolean;
   /** True only when a failed refresh returned the unchanged local cache. */
   fromCache?: boolean;
   memoryOnly?: boolean;
@@ -104,6 +105,7 @@ export interface PooledSubscriptionInput {
 /** Fault-isolated batch refresh result (one entry per URL subscription). */
 export interface BatchRefreshSummary {
   total: number;
+  poolChanged?: boolean;
   succeeded: number;
   failed: number;
   failedNames: Array<string>;
@@ -785,6 +787,11 @@ class BatchRefreshState {
   generations: Array<number> = [];
 }
 
+interface RefreshPublication {
+  pool: number;
+  yaml: number;
+}
+
 export class Subscriptions {
   private prefs: IPreferencesStore | null = null;
   private logger: ILogger | null = null;
@@ -800,6 +807,7 @@ export class Subscriptions {
   private registrationSequence: number = 0;
   private requestSequence: number = 0;
   private requestGenerations: Map<string, number> = new Map();
+  private publications: Map<string, RefreshPublication> = new Map();
   private pendingImports: Set<string> = new Set<string>();
   private pendingRemovals: Map<string, Promise<void>> = new Map();
   private registryWrite: Promise<RegistryWrite> | null = null;
@@ -1398,17 +1406,17 @@ export class Subscriptions {
     }
     const generation: number = this.beginRequest(target.id);
     const result: SubscriptionOpResult = await this.fetchInto(target, generation);
-    if (this.requestGenerations.get(id) !== generation) {
-      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
-    }
-    if (result.ok && result.fromCache !== true && result.memoryOnly !== true && result.error === undefined &&
-      await this.persist() !== RegistryWrite.DURABLE) {
+    if (this.publications.get(id)?.yaml === generation && await this.persist() !== RegistryWrite.DURABLE) {
       result.registrySaveFailed = true;
     }
     // Cache may have changed (or fallen back to disk): refresh the pool.
     await this.getPooledData();
     if (this.requestGenerations.get(id) !== generation) {
-      return { ok: false, error: '订阅已删除或刷新请求已被替代' };
+      const published: RefreshPublication | undefined = this.publications.get(id);
+      const stale: SubscriptionOpResult = { ok: false, error: '订阅已删除或刷新请求已被替代' };
+      if (published?.pool === generation) { stale.poolChanged = true; }
+      if (published?.yaml === generation && result.registrySaveFailed === true) { stale.registrySaveFailed = true; }
+      return stale;
     }
     return result;
   }
@@ -1465,23 +1473,21 @@ export class Subscriptions {
       workers.push(this.refreshBatchWorker(targets, results, state, timed));
     }
     await Promise.all(workers);
-    const currentSummary = (): BatchRefreshSummary => {
-      const outcomes: Array<SubscriptionOpResult> = [];
-      for (let index = 0; index < total; index++) {
-        const result: SubscriptionOpResult | null = results[index];
-        const current: boolean = this.requestGenerations.get(targets[index].id) === state.generations[index];
-        outcomes.push(current && result !== null ? result : { ok: false, error: 'refresh did not complete' });
-      }
-      return summarizeBatchResults(names, outcomes);
-    };
-    const summary: BatchRefreshSummary = currentSummary();
-    const saved: boolean = summary.succeeded === 0 || await this.persist() === RegistryWrite.DURABLE;
-    if (summary.succeeded + (summary.memoryOnly ?? 0) === 0) {
-      return summary;
+    const ownsYaml = (): boolean => targets.some((target: SubscriptionRecord, index: number): boolean =>
+      this.publications.get(target.id)?.yaml === state.generations[index]);
+    const ownsPool = (): boolean => targets.some((target: SubscriptionRecord, index: number): boolean =>
+      this.publications.get(target.id)?.pool === state.generations[index]);
+    const saved: boolean = !ownsYaml() || await this.persist() === RegistryWrite.DURABLE;
+    if (ownsPool()) { await this.getPooledData(); }
+    const outcomes: Array<SubscriptionOpResult> = [];
+    for (let index = 0; index < total; index++) {
+      const result: SubscriptionOpResult | null = results[index];
+      const current: boolean = this.requestGenerations.get(targets[index].id) === state.generations[index];
+      outcomes.push(current && result !== null ? result : { ok: false, error: 'refresh did not complete' });
     }
-    await this.getPooledData();
-    const settled: BatchRefreshSummary = currentSummary();
-    if (!saved && settled.succeeded > 0) { settled.registrySaveFailed = true; }
+    const settled: BatchRefreshSummary = summarizeBatchResults(names, outcomes);
+    if (ownsPool()) { settled.poolChanged = true; }
+    if (!saved && ownsYaml()) { settled.registrySaveFailed = true; }
     return settled;
   }
 
@@ -1532,6 +1538,7 @@ export class Subscriptions {
       }
       if (saved === RegistryWrite.FAILED) { return saved; }
       this.requestGenerations.delete(id);
+      this.publications.delete(id);
       this.records = next;
       this.activeId = active;
       this.dataCache.delete(id);
@@ -1761,6 +1768,10 @@ export class Subscriptions {
       return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
     }
     this.dataCache.set(record.id, parsed.data);
+    this.publications.set(record.id, {
+      pool: generation,
+      yaml: cacheWritten ? generation : (this.publications.get(record.id)?.yaml ?? 0)
+    });
     // Fresh node data for this provider: immediately invalidate the merge.
     this.invalidatePoolCache();
     if (!cacheWritten) {
