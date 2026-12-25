@@ -487,6 +487,20 @@ function activationSubject(subs) {
     async applyKernelConfigChange() { this.applies++; return { restarted: true, busy: false }; }
   });
 }
+test('missing activation targets return SKIPPED without a write or a pending retry', async () => {
+  const { subs, snapshots, release } = await heldRegistry('A');
+  const { SubscriptionActivation } = load('subscription/Subscriptions');
+  release();
+  for (const staleId of ['', 'removed', 'a']) {
+    assert.equal(await subs.setActive(staleId), SubscriptionActivation.SKIPPED);
+    await subs.remove(staleId);
+  }
+  assert.equal(subs.getActiveId(), 'A');
+  assert.equal(snapshots.length, 0);
+  assert.equal(subs.registrySavePending, false);
+  assert.equal(subs.registryWrite, null);
+  assert.equal(subs.pendingRemovals.size, 0);
+});
 test('queued activation after confirmed deletion skips cache reads, kernel apply and success toast', async () => {
   const { subs, snapshots, persisted, release } = await heldRegistry('A', 'B');
   const subject = activationSubject(subs);
@@ -900,6 +914,27 @@ test('real preference facade waits for shared flush, rolls back failure and retr
     SubscriptionUpdater.lastCheckAt = 0;
   }
 });
+test('a rejected automatic update releases its owner before a replacement registry starts', async () => {
+  const previousCheckAt = SubscriptionUpdater.lastCheckAt;
+  SubscriptionUpdater.lastCheckAt = 0;
+  const original = subscriptions('A');
+  original.init = async () => { throw Error('fixture'); };
+  const next = subscriptions('B');
+  const begin = subs => SubscriptionUpdater.maybeUpdate(subs, () => false, async () => true);
+  const failed = begin(original);
+  assert.equal(begin(original), failed);
+  assert.equal(SubscriptionUpdater.inFlightOwner, original);
+  const overlapping = begin(next);
+  assert.notEqual(overlapping, failed);
+  assert.equal(await overlapping, null);
+  assert.equal(await failed, null);
+  assert.equal(SubscriptionUpdater.inFlightOwner, null);
+  const again = begin(next);
+  assert.equal(SubscriptionUpdater.inFlightOwner, next);
+  await again;
+  assert.equal(SubscriptionUpdater.inFlightOwner, null);
+  SubscriptionUpdater.lastCheckAt = previousCheckAt;
+});
 test('manual save failure retries locally after ten minutes inside a persisted or in-memory eight-hour window', async () => {
   const originalNow = Date.now;
   const lastCheck = 48 * 3600000;
@@ -1053,6 +1088,36 @@ test('a direct refresh of a pasted record cannot supersede its pending re-import
   assert.equal((await subs.refreshSubscription('paste')).ok, false);
   pending.resolve(response('replacement'));
   assert.equal((await replacing).ok, true);
+});
+test('duplicate deletions without durable storage preserve caches and the original retry deadline', async () => {
+  for (const absent of [false, true]) {
+    for (const pending of [false, true]) {
+      disk.clear();
+      const { subs, release, snapshots, failedFlushes, persisted } = await heldRegistry('A', 'B');
+      if (pending) failedFlushes.add(1);
+      release();
+      await subs.refreshSubscription('A');
+      const initial = new Map(disk);
+      assert.ok(initial.has(subs.cachePath('A')) && initial.has(subs.parsedCachePath('A')));
+      const failedAt = subs.registrySaveFailedAt;
+      const durable = subs.prefs;
+      let staged = 0;
+      subs.prefs = absent ? null : { async putString() { staged++; } };
+      await Promise.all([assert.rejects(subs.remove('A'), /not persisted/),
+        assert.rejects(subs.remove('A'), /not persisted/)]);
+      assert.equal(staged, 0);
+      assert.equal(subs.registrySaveFailedAt, failedAt);
+      assert.equal(subs.registrySavePending, pending);
+      assert.equal(subs.pendingRemovals.size, 0);
+      assert.equal(subs.registryWrite, null);
+      assert.deepEqual(disk, initial);
+      assert.equal(subs.getActiveId(), 'A');
+      assert.equal(snapshots.length, 1);
+      subs.prefs = durable;
+      assert.equal(await subs.retryPendingRegistrySave(), true);
+      await assertRestored(subs, persisted, ['A', 'B'], 'A');
+    }
+  }
 });
 test('a rejected buffered deletion retains both files and any earlier pending save across retry and restart', async () => {
   const { subs, persisted, snapshots, release } = await heldRegistry('A', 'B');

@@ -23,7 +23,7 @@ const faults = [
   ['claim durable switch', subscription, 'return result === RegistryWrite.DURABLE ? SubscriptionActivation.DURABLE',
     'return true ? SubscriptionActivation.DURABLE', 'activation distinguishes session-only'],
   ['allow buffered draft', subscription, 'this.prefs === null || this.prefs.putStringDurable === undefined',
-    'this.prefs === null', 'a rejected buffered deletion'],
+    'this.prefs === null', 'duplicate deletions without durable storage'],
   ['accept split writes', subscription, 'return RegistryWrite.PARTIAL;', 'return RegistryWrite.DURABLE;',
     'registry and active ID settle together']
 ];
