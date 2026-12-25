@@ -347,6 +347,21 @@ async function testSubscriptionSheet() {
   assert.equal(requests, requestsBeforePaste, 'paste action never invokes network refresh');
   assert.equal(subject.addSource, 'paste');
   assert.equal(subject.inputName, pasted.name);
+  assert.equal(subject.reimportId, pasted.id);
+  const Form = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
+    'validateAndSubmit', 'setErrorText', 'clearImportForm'
+  ], { AddSourceKind: { URL: 'url' }, sanitizeSubscriptionErrorText: value => value });
+  const form = Object.assign(new Form(), subject, { inputPaste: '  fixture', onAddSubscription: async (...args) => {
+    assert.deepEqual(args, [pasted.name, '', '  fixture', pasted.id]);
+    return 'failed';
+  } });
+  await form.validateAndSubmit();
+  assert.equal(form.inputPaste, '  fixture');
+  assert.equal(form.reimportId, pasted.id);
+  form.onAddSubscription = async () => '';
+  await form.validateAndSubmit();
+  assert.equal(form.reimportId, '');
+  assert.equal(form.inputPaste, '');
   assert.equal(subject.inputUrl, '');
   assert.equal(subject.errorText, '');
   assert.equal(scrolls, 1, 're-import brings the paste form into view');

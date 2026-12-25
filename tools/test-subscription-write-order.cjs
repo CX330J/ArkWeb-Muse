@@ -197,6 +197,66 @@ test('active fallback remains usable and a late read cannot publish a different 
   gate.resolve(parsed('old'));
   assert.equal(await read, null);
 });
+test('re-import updates only a pasted record, retaining its ID, active selection and pool switch', async () => {
+  const subs = subscriptions('one', 'paste');
+  await subs.init();
+  const target = subs.records[1];
+  Object.assign(target, { url: '', enabled: false, updatedAt: 100, nodeCount: 1 });
+  subs.dataCache.set('one', parsed('untouched'));
+  subs.dataCache.set('paste', parsed('old'));
+  SubscriptionLoader.parsePasted = async () => response('new');
+  const result = await subs.addSubscriptionFromText('fixture', 'different', 'paste');
+  assert.equal(result.ok, true);
+  assert.equal(result.record, target);
+  assert.equal(target.enabled, false);
+  assert.equal(target.name, 'paste');
+  assert.equal(subs.activeId, 'one');
+  assert.equal(subs.records.length, 2);
+  assert.ok(target.updatedAt > 100);
+  assert.equal(subs.dataCache.get('paste').proxies[0].name, 'new');
+  assert.equal(subs.getEnabledLoadedNodes().some(item => item.name === 'new'), false);
+  for (const id of ['missing', 'one']) {
+    assert.equal((await subs.addSubscriptionFromText('fixture', 'paste', id)).ok, false);
+  }
+  subs.encryptedUrls.set('paste', 'fixture');
+  assert.equal((await subs.addSubscriptionFromText('fixture', 'paste', 'paste')).ok, false);
+  assert.equal(subs.records.length, 2);
+});
+test('invalid, info-only and unwritable re-imports retain original metadata and cache', async () => {
+  const subs = subscriptions('paste');
+  await subs.init();
+  const target = subs.records[0];
+  target.url = '';
+  const original = parsed('old');
+  subs.dataCache.set('paste', original);
+  for (const responseData of [{ ok: false, error: 'private input' }, response('剩余流量'), response('new')]) {
+    SubscriptionLoader.parsePasted = async () => responseData;
+    let writes = 0;
+    subs.writeRawYaml = async () => { writes++; return false; };
+    const result = await subs.addSubscriptionFromText('fixture', 'paste', 'paste');
+    assert.equal(result.ok, false);
+    assert.doesNotMatch(result.error, /private input/);
+    assert.equal(writes, responseData.data?.proxies[0].name === 'new' ? 1 : 0);
+    assert.equal(subs.dataCache.get('paste'), original);
+    assert.equal(target.updatedAt, 0);
+  }
+});
+test('a re-import cannot race another import or resurrect a deleted target', async () => {
+  const subs = subscriptions('paste');
+  await subs.init();
+  subs.records[0].url = '';
+  const gate = deferred();
+  SubscriptionLoader.parsePasted = () => gate.promise;
+  const pending = subs.addSubscriptionFromText('fixture', 'paste', 'paste');
+  await settle();
+  assert.equal((await subs.addSubscriptionFromText('repeat', 'paste', 'paste')).ok, false);
+  await subs.remove('paste');
+  gate.resolve(response('late'));
+  assert.equal((await pending).ok, false);
+  assert.equal(subs.records.length, 0);
+  assert.equal(subs.dataCache.size, 0);
+  assert.equal(writes.length, 0);
+});
 let complete = false;
 process.on('beforeExit', () => {
   if (!complete && !process.exitCode) throw Error('subscription race fixture did not settle');

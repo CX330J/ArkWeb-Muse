@@ -678,10 +678,10 @@ export struct SubscriptionSheetHost {
         // Fire-and-forget is safe: AppCoordinator catches and toasts internally.
         this.coordinator?.setSubscriptionEnabled(id, enabled);
       },
-      onAddSubscription: (name: string, url: string, pastePayload: string): Promise<string> => {
+      onAddSubscription: (name: string, url: string, pastePayload: string, replaceId: string): Promise<string> => {
         return this.coordinator !== null
           ? this.coordinator.addSubscription(name, url.length > 0 ? url : pastePayload,
-            url.length === 0)
+            url.length === 0, replaceId)
           : Promise.resolve('服务未初始化');
       },
       onClose: (): void => {

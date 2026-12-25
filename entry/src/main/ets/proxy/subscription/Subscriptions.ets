@@ -790,6 +790,7 @@ export class Subscriptions {
   private registrationSequence: number = 0;
   private requestSequence: number = 0;
   private requestGenerations: Map<string, number> = new Map();
+  private pendingImports: Set<string> = new Set<string>();
   /** Merged view over ALL saved subscriptions (redundant pool). */
   private pooledNodes: Array<ProxyNode> = [];
   private pooledGroups: Array<ProxyGroup> = [];
@@ -1286,46 +1287,63 @@ export class Subscriptions {
   }
 
   /** Add a subscription from directly pasted YAML / URI text (no network). */
-  async addSubscriptionFromText(text: string, name: string): Promise<SubscriptionOpResult> {
+  async addSubscriptionFromText(text: string, name: string, replaceId: string = ''): Promise<SubscriptionOpResult> {
     await this.init();
-    if (text.trim().length === 0) {
-      return { ok: false, error: 'pasted content is empty' };
+    const existing: SubscriptionRecord | undefined = replaceId.length > 0
+      ? this.records.find((row: SubscriptionRecord): boolean => row.id === replaceId) : undefined;
+    if (replaceId.length > 0 && (existing === undefined || existing.url.trim().length > 0 ||
+      this.encryptedUrls.has(replaceId))) {
+      return { ok: false, error: '原粘贴订阅已不存在或来源已更改' };
     }
-    const parsed: SubscriptionParseResult = await SubscriptionLoader.parsePasted(text);
-    if (!parsed.ok) {
-      return { ok: false, error: parsed.error !== undefined ? parsed.error : 'parse failed' };
+    if (this.pendingImports.has(replaceId)) {
+      return { ok: false, error: '此订阅正在导入，请稍候' };
     }
-    const id: string = this.nextRegistrationId();
-    const record: SubscriptionRecord = {
-      id: id,
-      name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
-      url: '',
-      updatedAt: Date.now(),
-      nodeCount: parsed.data.proxies.length,
-      updateIntervalHours: 0,
-      active: true,
-      enabled: true
-    };
+    const id: string = existing !== undefined ? existing.id : this.nextRegistrationId();
+    this.pendingImports.add(id);
     const generation: number = this.beginRequest(id);
-    const cached: boolean = await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
-    if (this.requestGenerations.get(id) !== generation) {
-      return { ok: false, error: '订阅已删除或导入已被替代' };
+    try {
+      const parsed: SubscriptionParseResult = await SubscriptionLoader.parsePasted(text);
+      if (this.requestGenerations.get(id) !== generation) {
+        return { ok: false, error: '订阅已删除或导入已被替代' };
+      }
+      if (!parsed.ok || !hasUsableSubscriptionProxyNodes(parsed.data.proxies)) {
+        return { ok: false, error: '未解析到可用节点，请检查粘贴内容' };
+      }
+      const cached: boolean = await this.writeRawYaml(id, parsed.rawYaml, parsed.data);
+      if (this.requestGenerations.get(id) !== generation) {
+        return { ok: false, error: '订阅已删除或导入已被替代' };
+      }
+      if (!cached) {
+        return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
+      }
+      let record: SubscriptionRecord;
+      if (existing !== undefined) {
+        record = existing;
+        record.updatedAt = Math.max(Date.now(), record.updatedAt + 1);
+        record.nodeCount = parsed.data.proxies.length;
+      } else {
+        record = {
+          id: id, name: name.trim().length > 0 ? name.trim() : 'pasted-' + id.substring(id.length - 4),
+          url: '', updatedAt: Date.now(), nodeCount: parsed.data.proxies.length,
+          updateIntervalHours: 0, active: true, enabled: true
+        };
+        this.records.push(record);
+        if (this.activeId.length === 0) { this.activeId = id; }
+      }
+      this.dataCache.set(id, parsed.data);
+      const saved: boolean = await this.persist(this.records, this.activeId, true);
+      await this.getPooledData();
+      if (this.requestGenerations.get(id) !== generation) {
+        return { ok: false, error: '订阅已删除或导入已被替代' };
+      }
+      return { ok: true, record: record, data: parsed.data,
+        error: saved ? undefined : '配置已导入，但订阅信息未能保存' };
+    } finally {
+      this.pendingImports.delete(id);
+      if (existing === undefined && !this.dataCache.has(id) && this.requestGenerations.get(id) === generation) {
+        this.requestGenerations.delete(id);
+      }
     }
-    if (!cached) {
-      this.requestGenerations.delete(id);
-      return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
-    }
-    this.dataCache.set(id, parsed.data);
-    this.records.push(record);
-    // New provider + fresh node data: invalidate the merged pool cache.
-    this.invalidatePoolCache();
-    if (this.activeId.length === 0) {
-      this.activeId = id;
-    }
-    await this.persist();
-    // Rebuild the merged redundant pool so the new provider is usable.
-    await this.getPooledData();
-    return { ok: true, record: record, data: parsed.data };
   }
 
   /**

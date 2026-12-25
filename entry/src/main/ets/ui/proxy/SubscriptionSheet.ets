@@ -159,7 +159,7 @@ export struct SubscriptionSheet {
   onDeleteSubscription: (id: string) => void = () => {};
   /** Include/exclude one subscription in the chained transit pool. */
   onToggleSubscriptionEnabled: (id: string, enabled: boolean) => void = () => {};
-  onAddSubscription: (name: string, url: string, pastePayload: string) => Promise<string> =
+  onAddSubscription: (name: string, url: string, pastePayload: string, replaceId: string) => Promise<string> =
     async (): Promise<string> => '';
   onClose: () => void = () => {};
 
@@ -168,6 +168,7 @@ export struct SubscriptionSheet {
   @State inputName: string = '';
   @State inputUrl: string = '';
   @State inputPaste: string = '';
+  @State private reimportId: string = '';
   @State submitting: boolean = false;
   @State errorText: string = '';
   /** Subscription id whose refresh spinner is live ('' = none). */
@@ -222,6 +223,7 @@ export struct SubscriptionSheet {
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
+    this.clearImportForm();
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
@@ -294,7 +296,7 @@ export struct SubscriptionSheet {
     }
     if (this.refreshError !== '') { this.refreshError = ''; }
     if (requiresSubscriptionReimport(record)) {
-      // Route local-only entries to the existing import form, never to fetch.
+      this.reimportId = record.id;
       this.addSource = AddSourceKind.PASTE;
       this.inputName = record.name;
       this.inputUrl = '';
@@ -363,6 +365,14 @@ export struct SubscriptionSheet {
     }
   }
 
+  private clearImportForm(): void {
+    if (this.reimportId !== '') { this.reimportId = ''; }
+    if (this.inputName !== '') { this.inputName = ''; }
+    if (this.inputUrl !== '') { this.inputUrl = ''; }
+    if (this.inputPaste !== '') { this.inputPaste = ''; }
+    this.setErrorText('');
+  }
+
   private async validateAndSubmit(): Promise<void> {
     if (this.disposed || this.submitting) { return; }
     const epoch: number = this.lifecycleEpoch;
@@ -385,7 +395,7 @@ export struct SubscriptionSheet {
         return;
       }
     } else {
-      payload = this.inputPaste.trim();
+      payload = this.inputPaste;
       if (payload.length === 0) {
         this.setErrorText('请粘贴 YAML 配置或节点 URI');
         return;
@@ -396,28 +406,18 @@ export struct SubscriptionSheet {
     }
     this.setErrorText('');
     try {
-      const err: string = await this.onAddSubscription(name, url, payload);
+      const err: string = await this.onAddSubscription(name, url, payload, this.reimportId);
       if (this.disposed || epoch !== this.lifecycleEpoch) {
         return;
       }
       if (err.length > 0) {
         this.setErrorText(sanitizeSubscriptionErrorText(err));
       } else {
-        if (this.inputName !== '') {
-          this.inputName = '';
-        }
-        if (this.inputUrl !== '') {
-          this.inputUrl = '';
-        }
-        if (this.inputPaste !== '') {
-          this.inputPaste = '';
-        }
+        this.clearImportForm();
       }
     } catch (e) {
       if (!this.disposed && epoch === this.lifecycleEpoch) {
-        // Code/message only — never JSON.stringify (it can embed the URL).
-        this.setErrorText(sanitizeSubscriptionErrorText(
-          e instanceof Error ? e.message : '添加订阅失败'));
+        this.setErrorText('导入失败，请检查订阅内容后重试');
       }
     } finally {
       if (!this.disposed && epoch === this.lifecycleEpoch && this.submitting) {
@@ -924,7 +924,7 @@ export struct SubscriptionSheet {
 
           // Add form — matching left-aligned elevated card.
           Column({ space: 8 }) {
-            Text('添加订阅')
+            Text(this.reimportId.length > 0 ? '重新导入订阅' : '添加订阅')
               .fontSize(TITLE_SECTION)
               .fontWeight(WEIGHT_SEMI)
               .fontColor(ProxyUiColors.text(this.darkMode))
@@ -932,27 +932,40 @@ export struct SubscriptionSheet {
 
             // Full-width neutral segmented source selector (never a floating
             // pair of chips): solid brand blue stays reserved for the CTA.
-            SegmentedBar({
-              options: SUBSCRIPTION_SOURCE_SEGMENTS,
-              selectedValue: this.addSource,
-              barHeight: SEGMENT_BAR_HEIGHT,
-              segmentFontSize: SEGMENT_LABEL,
-              onSelect: (value: string) => {
-                const nextSource: AddSourceKind = value === AddSourceKind.PASTE
-                  ? AddSourceKind.PASTE : AddSourceKind.URL;
-                if (this.addSource !== nextSource) {
-                  if (this.disposed) { return; }
-                  const epoch: number = this.lifecycleEpoch;
-                  animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
-                    if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
-                    this.addSource = nextSource;
-                  });
+            if (this.reimportId.length > 0) {
+              Button('取消重新导入', { type: ButtonType.Normal })
+                .fontSize(BUTTON_COMPACT)
+                .fontColor(ProxyUiColors.primary(this.darkMode))
+                .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
+                .borderRadius(BUTTON_COMPACT_RADIUS)
+                .height(BUTTON_COMPACT_HEIGHT)
+                .enabled(!this.submitting)
+                .onClick(() => this.clearImportForm())
+            } else {
+              SegmentedBar({
+                options: SUBSCRIPTION_SOURCE_SEGMENTS,
+                selectedValue: this.addSource,
+                barHeight: SEGMENT_BAR_HEIGHT,
+                segmentFontSize: SEGMENT_LABEL,
+                onSelect: (value: string) => {
+                  const nextSource: AddSourceKind = value === AddSourceKind.PASTE
+                    ? AddSourceKind.PASTE : AddSourceKind.URL;
+                  if (this.addSource !== nextSource) {
+                    if (this.disposed) { return; }
+                    const epoch: number = this.lifecycleEpoch;
+                    animateAt120Hz(this.getUIContext(), DROPDOWN_ANIM_MS, dropdownCurve(), (): void => {
+                      if (this.disposed || epoch !== this.lifecycleEpoch) { return; }
+                      this.addSource = nextSource;
+                    });
+                  }
+                  this.setErrorText('');
                 }
-                this.setErrorText('');
-              }
-            })
+              })
+              .enabled(!this.submitting)
+            }
 
             TextInput({ placeholder: '订阅名称', text: this.inputName })
+              .enabled(!this.submitting && this.reimportId.length === 0)
               .fontSize(BODY)
               .fontWeight(WEIGHT_REGULAR)
               .backgroundColor(ProxyUiColors.field(this.darkMode))
@@ -972,6 +985,7 @@ export struct SubscriptionSheet {
 
             if (this.addSource === AddSourceKind.URL) {
               TextInput({ placeholder: 'Clash 订阅链接 (https://…)', text: this.inputUrl })
+                .enabled(!this.submitting)
                 .fontSize(BODY)
                 .fontWeight(WEIGHT_REGULAR)
                 .backgroundColor(ProxyUiColors.field(this.darkMode))
@@ -991,6 +1005,7 @@ export struct SubscriptionSheet {
                 })
             } else {
               TextArea({ placeholder: '粘贴 Clash YAML / Base64 / 节点 URI', text: this.inputPaste })
+                .enabled(!this.submitting)
                 .fontSize(BODY)
                 .fontWeight(WEIGHT_REGULAR)
                 .height(96)
@@ -1020,7 +1035,7 @@ export struct SubscriptionSheet {
                   .width(18)
                   .height(18)
                   .color(ProxyUiColors.primary(this.darkMode))
-                Text('正在添加…')
+                Text(this.reimportId.length > 0 ? '正在重新导入…' : '正在添加…')
                   .fontSize(BODY)
                   .fontWeight(WEIGHT_REGULAR)
                   .fontColor(ProxyUiColors.textSecondary(this.darkMode))
@@ -1030,7 +1045,7 @@ export struct SubscriptionSheet {
             }
 
             PrimaryButton({
-              label: this.submitting ? '添加中…' : '添加订阅',
+              label: this.submitting ? '导入中…' : (this.reimportId.length > 0 ? '替换原订阅' : '添加订阅'),
               isEnabled: !this.submitting,
               onButtonClick: () => this.validateAndSubmit()
             })

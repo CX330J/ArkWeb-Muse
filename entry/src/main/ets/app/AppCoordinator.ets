@@ -5190,32 +5190,35 @@ export class AppCoordinator {
    * kernel is unavailable — requiring a dlopen here only blocked saving a
    * subscription the user already had in hand.
    */
-  async addSubscription(name: string, urlOrRaw: string, isRaw: boolean): Promise<string> {
+  async addSubscription(name: string, urlOrRaw: string, isRaw: boolean, replaceId: string = ''): Promise<string> {
     const subs: Subscriptions | null = this.subs;
     if (subs === null) {
       return '服务未初始化';
     }
+    if (!isRaw && replaceId.length > 0) { return '只可替换粘贴订阅'; }
     if (!isRaw && !this.proxyManager.ensureCoreLoaded()) {
       const loadError: string = '内核加载失败';
       this.toast('添加订阅失败：' + loadError);
       return loadError;
     }
     const result: SubscriptionOpResult = isRaw
-      ? await subs.addSubscriptionFromText(urlOrRaw, name)
+      ? await subs.addSubscriptionFromText(urlOrRaw, name, replaceId)
       : await subs.addSubscriptionFromUrl(urlOrRaw, name);
+    if (this.disposed || this.subs !== subs) { return '服务已关闭'; }
     if (!result.ok) {
       // Provider errors may embed the failing subscription URL: redact before
       // the text reaches a toast or the sheet's inline error label.
       const error: string = redactUrlSecrets(
         result.error !== undefined ? result.error : '未知错误');
-      this.toast('添加订阅失败：' + error);
+      this.toast((replaceId.length > 0 ? '重新导入失败：' : '添加订阅失败：') + error);
       return error;
     }
     await subs.getActiveData();
+    if (this.disposed || this.subs !== subs) { return '服务已关闭'; }
     this.refreshProxyData();
     this.notifyPoolChangedSafe();
-    this.refreshProxyData();
-    this.toast('订阅已添加');
+    this.toast(result.error !== undefined ? redactUrlSecrets(result.error) :
+      (replaceId.length > 0 ? '订阅已重新导入' : '订阅已添加'));
     this.publish();
     return '';
   }
