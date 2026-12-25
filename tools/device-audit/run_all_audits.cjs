@@ -234,7 +234,7 @@ function buildSummaryMarkdown(bundle) {
     lines.push('`aa start` returned `Error Code: 10106102` — the device screen is locked. The suite recorded the structured block and did not bypass the lock, did not clear data and did not interact with the lock screen. Unlock the phone, keep it on the home screen, then rerun:');
     lines.push('');
     lines.push('```');
-    lines.push('node ' + path.join(__dirname, 'run_all_audits.cjs') + ' --target ' + bundle.target);
+    lines.push('node tools/device-audit/run_all_audits.cjs --target <authorized-device>');
     lines.push('```');
     lines.push('');
   }
@@ -278,7 +278,9 @@ function buildSummaryMarkdown(bundle) {
     for (const app of stress.apps) lines.push(summaryRowForApp(app));
     lines.push('');
     for (const app of stress.apps) lines.push('- ' + app.app + ': ' + app.status + '; page=' + (app.pageState || lib.UNAVAILABLE));
-    lines.push('', 'Mixed content, actual scroll travel and rAF intervals are unavailable from this native trace. Review the separate page probe.', '');
+    for (const app of stress.apps) lines.push('- ' + app.app + ': native collection=' + (app.nativeCollectionValid ?? lib.UNAVAILABLE) +
+      '; business load=' + (app.businessLoadValid ?? lib.UNAVAILABLE) + '; stress valid=' + (app.stressValid ?? lib.UNAVAILABLE));
+    lines.push('', 'Mixed structure and travel require separate layout evidence. rAF requires the page probe.', '');
     lines.push('| App | Initial mode | TotalTime ms | Home return mode | TotalTime ms | Same-PID hot return | RSS samples | RSS change kB |');
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const app of stress.apps) {
@@ -333,7 +335,7 @@ function buildSummaryMarkdown(bundle) {
   lines.push('- Native labels: whitelisted only: ' + (privacy.nativeLabelsWhitelistedOnly === false ? 'NO' : 'yes'));
   lines.push('- Diagnostic entry text serialized: ' + (privacy.diagnosticTextSerialized ? 'YES — review required' : 'no'));
   lines.push('- Raw traces retained: ' + (privacy.rawTracesRetained ? 'yes' : 'no'));
-  lines.push('- Screenshots retained: ' + (privacy.screenshotsRetained ? 'yes (explicit --keep-frames)' : 'no'));
+  lines.push('- Screenshots retained: ' + (privacy.screenshotsRetained ? 'yes — review required' : 'no'));
   lines.push('- Privacy pattern violations found: ' + ((privacy.violations || []).length === 0 ? 'none' : (privacy.violations || []).join(', ')));
   lines.push('');
   lines.push('## Limitations');
@@ -345,67 +347,103 @@ function buildSummaryMarkdown(bundle) {
   return lines.join('\n');
 }
 
+function privacyFor(modules, outputDir) {
+  const records = Object.values(modules).map(item => item.privacy || {});
+  const any = key => records.some(record => record[key] === true);
+  const privacy = {
+    sanitizer: 'device-audit-v2', nativeLabelsWhitelistedOnly: !records.some(record => record.nativeLabelsWhitelistedOnly === false),
+    webSubtreeTextSerialized: any('webSubtreeTextSerialized') || any('webTextRecorded'),
+    diagnosticTextSerialized: any('diagnosticTextSerialized'), rawLayoutsRetained: any('rawLayoutsRetained'),
+    screenshotsRetained: any('screenshotsRetained'), rawTracesRetained: any('rawTracesRetained'), violations: []
+  };
+  const inspect = directory => {
+    if (!fs.existsSync(directory)) return;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) throw new lib.AuditError('UNVERIFIED_ARTIFACT_LINK');
+      if (entry.isDirectory()) {
+        if (directory !== outputDir || ['.frames', '.traces'].includes(entry.name)) inspect(path.join(directory, entry.name));
+      } else if (/\.(?:png|jpe?g)$/i.test(entry.name)) privacy.screenshotsRetained = true;
+      else if (/\.trace$/i.test(entry.name)) privacy.rawTracesRetained = true;
+    }
+  };
+  inspect(outputDir);
+  if (privacy.screenshotsRetained || privacy.rawTracesRetained || privacy.rawLayoutsRetained) privacy.violations.push('retained-artifacts');
+  if (privacy.webSubtreeTextSerialized || privacy.diagnosticTextSerialized || !privacy.nativeLabelsWhitelistedOnly) privacy.violations.push('unverified-text');
+  if (records.some(record => record.violations?.length)) privacy.violations.push('module-privacy');
+  return privacy;
+}
+
+function publishBundle(bundle, outputDir, event) {
+  bundle.generatedAt = new Date().toISOString();
+  bundle.privacyAudit = privacyFor(bundle.modules, outputDir);
+  const sanitized = lib.sanitizeDeep(bundle);
+  const privacy = sanitized.privacyAudit;
+  privacy.violations = [...new Set([...privacy.violations, ...lib.findPrivacyViolations(JSON.stringify(bundle)),
+    ...lib.findPrivacyViolations(buildSummaryMarkdown(sanitized))])];
+  privacy.clean = privacy.violations.length === 0;
+  sanitized.status = lib.finalStatus(sanitized);
+  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
+  lib.writeJsonAtomic(path.join(outputDir, 'audit_bundle.json'), sanitized);
+  lib.writeTextAtomic(path.join(outputDir, 'audit_summary.md'), markdown);
+  console.log(JSON.stringify({ event, status: sanitized.status, privacyViolations: privacy.violations }));
+  return sanitized;
+}
+
+function timestamp(value) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) throw new lib.AuditError('INVALID_RUN_TIME');
+  return time;
+}
+
 async function aggregateOnly(args) {
   const outputDir = lib.resolveOutputRoot(args);
   const bundleFile = path.join(outputDir, 'audit_bundle.json');
-  const existing = fs.existsSync(bundleFile) ? JSON.parse(fs.readFileSync(bundleFile, 'utf8')) : {};
-  const bundle = {
-    schemaVersion: 1,
-    generatedAt: null,
-    target: lib.resolveTarget(args),
-    status: 'running',
-    device: existing.device || null,
-    power: existing.power || null,
-    modules: {},
-    privacyAudit: existing.privacyAudit || {
-      sanitizer: 'device-audit-v1',
-      patternsChecked: ['url', 'ipv4', 'ipv6', 'email', 'bearer-token', 'credential-assignment', 'phone', 'hostname', 'long-hex-secret'],
-      webSubtreeTextSerialized: false,
-      nativeLabelsWhitelistedOnly: true,
-      diagnosticTextSerialized: false,
-      screenshotsRetained: false,
-      rawTracesRetained: false,
-      violations: []
-    },
-    limitations: existing.limitations || [
-      'ArkUI dumpLayout exposes a single Web surface; web DOM pane overlap cannot be proven from native layout geometry.',
-      'Frame metrics are main-app-process buffer submissions, not display FPS or renderer FPS.',
-      'droppedFrames, renderer FPS and reliable renderer process attribution are unavailable on this device.',
-      'The suite never unlocks the device, never clears app data, never sends chat messages and never changes Wi-Fi/cellular rules.',
-      'Screenshots are deleted after luma analysis by default to avoid retaining private content.'
-    ],
-    startedAt: existing.startedAt || new Date().toISOString()
-  };
+  if (!fs.existsSync(bundleFile)) throw new lib.AuditError('RUN_MANIFEST_REQUIRED');
+  const existing = JSON.parse(fs.readFileSync(bundleFile, 'utf8'));
+  if (existing.schemaVersion !== 2 || !existing.runId || !existing.power || !existing.device ||
+      existing.target !== lib.runtimeAlias(lib.resolveTarget(args), existing.runId) || existing.device.target !== existing.target) {
+    throw new lib.AuditError('RUN_IDENTITY_MISMATCH');
+  }
+  let previousEnd = timestamp(existing.startedAt);
+  const end = timestamp(existing.finishedAt);
+  if (end < previousEnd || end > Date.now() || end - previousEnd > 86400000) throw new lib.AuditError('INVALID_RUN_TIME');
+  const bundle = { schemaVersion: 2, runId: existing.runId, target: existing.target, startedAt: existing.startedAt,
+    finishedAt: existing.finishedAt, power: existing.power, device: existing.device, modules: {}, limitations: RUN_LIMITATIONS };
   for (const definition of MODULE_DEFINITIONS) {
     const file = path.join(outputDir, definition.output);
-    if (fs.existsSync(file)) {
-      bundle.modules[definition.key] = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } else {
-      bundle.modules[definition.key] = { module: definition.key, status: 'missing', reason: 'module-output-not-found' };
+    if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) throw new lib.AuditError('MODULE_REQUIRED');
+    const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const id = definition.output.slice(0, -5);
+    const original = existing.modules?.[definition.key];
+    if (item.module !== id || item.runId !== bundle.runId || item.target !== bundle.target || !original ||
+        original.module !== id || original.runId !== item.runId || original.target !== item.target ||
+        original.startedAt !== item.startedAt || original.finishedAt !== item.finishedAt) throw new lib.AuditError('MODULE_IDENTITY_MISMATCH');
+    const start = timestamp(item.startedAt);
+    const finish = timestamp(item.finishedAt);
+    if (start < previousEnd || finish < start || finish > end) throw new lib.AuditError('MODULE_TIME_MISMATCH');
+    previousEnd = finish;
+    if (item.status === 'completed' && (!item.privacy || (definition.key === 'museSettings' ?
+        item.app !== 'muse' || item.bundle !== lib.APPS.muse.bundle : !Array.isArray(item.apps) || item.apps.length !== lib.APP_ORDER.length ||
+        lib.APP_ORDER.some((app, index) => item.apps[index]?.app !== app || item.apps[index]?.bundle !== lib.APPS[app].bundle)))) {
+      throw new lib.AuditError('MODULE_CONTENT_MISMATCH');
     }
+    if (definition.key === 'museSettings' && item.status === 'completed') {
+      item.summary = require('./01_muse_settings_audit.cjs').summarizeResult(item);
+      if (!item.summary.visualChecks || item.summary.visualChecksMissing) item.status = 'completed-with-gaps';
+    }
+    if (definition.key === 'scrollStress' && item.status === 'completed' && item.apps.some(app =>
+      app.stressValid !== true || app.nativeCollectionValid !== true || app.businessLoadValid !== true)) item.status = 'completed-with-gaps';
+    item.status = lib.finalStatus(item);
+    bundle.modules[definition.key] = item;
   }
-  bundle.status = overallStatus(bundle.modules);
-  bundle.generatedAt = new Date().toISOString();
-  const sanitized = lib.sanitizeDeep(bundle);
-  const bundleViolations = lib.findPrivacyViolations(JSON.stringify(sanitized));
-  sanitized.privacyAudit.violations = bundleViolations;
-  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
-  const markdownViolations = lib.findPrivacyViolations(markdown);
-  if (markdownViolations.length > 0 && sanitized.privacyAudit.violations.length === 0) {
-    sanitized.privacyAudit.violations = markdownViolations;
-  }
-  sanitized.privacyAudit.clean = sanitized.privacyAudit.violations.length === 0;
-  lib.writeJsonAtomic(bundleFile, sanitized);
-  lib.writeTextAtomic(path.join(outputDir, 'audit_summary.md'), markdown);
-  console.log(JSON.stringify({
-    event: 'audit-aggregated',
-    status: sanitized.status,
-    bundle: bundleFile,
-    summary: path.join(outputDir, 'audit_summary.md'),
-    privacyViolations: sanitized.privacyAudit.violations
-  }));
-  return sanitized;
+  bundle.status = existing.errorCode ? 'failed' : overallStatus(bundle.modules);
+  return publishBundle(bundle, outputDir, 'audit-aggregated');
 }
+
+const RUN_LIMITATIONS = [
+  'Native geometry does not establish Web DOM overlap or renderer FPS.',
+  'Unavailable evidence is not a pass. Inspect screenshot and trace retention before sharing.'
+];
 
 async function liveRun(args) {
   const target = lib.resolveTarget(args);
@@ -413,32 +451,10 @@ async function liveRun(args) {
   const hdc = lib.createHdc(target);
   const keepFrames = lib.hasFlag(args, 'keep-frames');
   const log = message => console.error(message);
+  const runId = require('node:crypto').randomUUID();
   const bundle = {
-    schemaVersion: 1,
-    generatedAt: null,
-    target: target,
-    status: 'running',
-    device: null,
-    power: null,
-    modules: {},
-    privacyAudit: {
-      sanitizer: 'device-audit-v1',
-      patternsChecked: ['url', 'ipv4', 'ipv6', 'email', 'bearer-token', 'credential-assignment', 'phone', 'hostname', 'long-hex-secret'],
-      webSubtreeTextSerialized: false,
-      nativeLabelsWhitelistedOnly: true,
-      diagnosticTextSerialized: false,
-      screenshotsRetained: keepFrames,
-      rawTracesRetained: false,
-      violations: []
-    },
-    limitations: [
-      'ArkUI dumpLayout exposes a single Web surface; web DOM pane overlap cannot be proven from native layout geometry.',
-      'Frame metrics are main-app-process buffer submissions, not display FPS or renderer FPS.',
-      'droppedFrames, renderer FPS and reliable renderer process attribution are unavailable on this device.',
-      'The suite never unlocks the device, never clears app data, never sends chat messages and never changes Wi-Fi/cellular rules.',
-      'Screenshots are deleted after luma analysis by default to avoid retaining private content.'
-    ],
-    startedAt: new Date().toISOString()
+    schemaVersion: 2, runId, target: lib.runtimeAlias(target, runId), status: 'running', device: null, power: null,
+    modules: {}, limitations: RUN_LIMITATIONS, startedAt: new Date().toISOString()
   };
   const power = { setmode602: false, wakeup: false, restored600: false, errors: [] };
   const moduleContext = { target: target, hdc: hdc, outputDir: outputDir, keepFrames: keepFrames, log: log };
@@ -447,12 +463,17 @@ async function liveRun(args) {
   try {
     const wrapped = await lib.withStayAwake(target, async () => {
       bundle.device = await lib.getDeviceInfo(hdc);
+      bundle.device.target = bundle.target;
       bundle.device.lockState = await lib.detectLockState(hdc);
       for (const definition of MODULE_DEFINITIONS) {
+        const startedAt = new Date().toISOString();
         let moduleResult;
         try {
           log('[run_all] starting ' + definition.file);
           moduleResult = await require('./' + definition.file).run(moduleContext);
+          if (moduleResult.module !== definition.output.slice(0, -5) || moduleResult.target !== target) {
+            throw new lib.AuditError('MODULE_IDENTITY_MISMATCH');
+          }
         } catch (error) {
           moduleResult = {
             module: definition.key,
@@ -462,6 +483,8 @@ async function liveRun(args) {
             transitions: []
           };
         }
+        Object.assign(moduleResult, { module: definition.output.slice(0, -5), target: bundle.target, runId, startedAt, finishedAt: new Date().toISOString() });
+        moduleResult.status = lib.finalStatus(moduleResult);
         bundle.modules[definition.key] = moduleResult;
         lib.writeJsonAtomic(path.join(outputDir, definition.output), lib.sanitizeDeep(moduleResult));
         if (moduleIsBlocked(moduleResult)) {
@@ -469,9 +492,10 @@ async function liveRun(args) {
           const remainingIndex = MODULE_DEFINITIONS.indexOf(definition);
           for (const rest of MODULE_DEFINITIONS.slice(remainingIndex + 1)) {
             const skipped = {
-              module: rest.key,
+              module: rest.output.slice(0, -5), runId, target: bundle.target,
+              startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
               status: 'skipped',
-              reason: 'blocked_screen_locked',
+              reason: moduleResult.status,
               apps: [],
               transitions: []
             };
@@ -491,37 +515,8 @@ async function liveRun(args) {
   }
 
   bundle.status = fatal ? 'failed' : overallStatus(bundle.modules);
-  bundle.status = lib.finalStatus(bundle);
-  bundle.generatedAt = new Date().toISOString();
-  if (fatal) {
-    bundle.limitations.push('Fatal orchestrator error: ' + (fatal.code || 'UNEXPECTED_ERROR') + '.');
-  }
-  const sanitized = lib.sanitizeDeep(bundle);
-  const bundleViolations = lib.findPrivacyViolations(JSON.stringify(sanitized));
-  sanitized.privacyAudit.violations = bundleViolations;
-  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
-  const markdownViolations = lib.findPrivacyViolations(markdown);
-  if (markdownViolations.length > 0 && sanitized.privacyAudit.violations.length === 0) {
-    sanitized.privacyAudit.violations = markdownViolations;
-  }
-  sanitized.privacyAudit.clean = sanitized.privacyAudit.violations.length === 0;
-
-  const bundleFile = path.join(outputDir, 'audit_bundle.json');
-  const summaryFile = path.join(outputDir, 'audit_summary.md');
-  lib.writeJsonAtomic(bundleFile, sanitized);
-  lib.writeTextAtomic(summaryFile, markdown);
-  console.log(JSON.stringify({
-    event: 'audit-complete',
-    status: sanitized.status,
-    target: sanitized.target,
-    bundle: bundleFile,
-    summary: summaryFile,
-    privacyViolations: sanitized.privacyAudit.violations
-  }));
-  if (fatal && !moduleIsBlocked({ status: sanitized.status })) {
-    throw fatal;
-  }
-  return sanitized;
+  bundle.finishedAt = new Date().toISOString();
+  return publishBundle(bundle, outputDir, 'audit-complete');
 }
 
 async function main(args) {

@@ -556,6 +556,8 @@ async function main(args) {
     };
   }
   result.power = power;
+  result.runId = require('node:crypto').randomUUID();
+  result.target = lib.runtimeAlias(target, result.runId);
   result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '01_muse_settings.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));

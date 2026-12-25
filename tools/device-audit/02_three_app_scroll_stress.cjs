@@ -420,6 +420,8 @@ async function main(args) {
     result = { module: MODULE_ID, target: target, status: 'failed', errorCode: error && error.code ? error.code : 'UNEXPECTED_ERROR', apps: [] };
   }
   result.power = power;
+  result.runId = randomUUID();
+  result.target = lib.runtimeAlias(target, result.runId);
   result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '02_scroll_stress.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));

@@ -318,3 +318,75 @@ test('exit codes distinguish complete, gaps, failures and nested safety blocks',
     assert.equal(lib.exitCodeFor({ status: 'failed', power: wrapped.power }), 3);
   }
 });
+
+test('offline orchestrator binds run, device, times and module identity; replay recomputes privacy and power', async context => {
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-aggregate-'));
+  const args = ['--target', 'private-fixture-device', '--output', output];
+  const file = name => path.join(output, name);
+  const read = name => JSON.parse(fs.readFileSync(file(name), 'utf8'));
+  const write = (name, data) => fs.writeFileSync(file(name), JSON.stringify(data));
+  const manifest = 'audit_bundle.json';
+  const first = runner.MODULE_DEFINITIONS[0].output;
+  let restore = true;
+  context.mock.method(lib, 'createHdc', target => ({ target, tryShell: async command => {
+    assert.match(command, /^power-shell /);
+    return { ok: restore || !command.endsWith('600') };
+  } }));
+  context.mock.method(lib, 'getDeviceInfo', async hdc => ({ target: hdc.target }));
+  context.mock.method(lib, 'detectLockState', async () => ({ locked: false }));
+  for (const definition of runner.MODULE_DEFINITIONS) {
+    const module = require('./' + definition.file);
+    context.mock.method(module, 'run', async options => ({ module: module.id, target: options.target, status: 'completed',
+      privacy: { screenshotsRetained: false, rawTracesRetained: false },
+      ...(definition.key === 'museSettings' ? { app: 'muse', bundle, transitions: [{ visualFrameCount: 4,
+        visualFrameSamples: [{}, {}, {}, {}], blankOrWhiteFlashFrames: 0 }] } : {
+        apps: lib.APP_ORDER.map(app => ({ app, bundle: lib.APPS[app].bundle, status: 'completed',
+          stressValid: true, nativeCollectionValid: true, businessLoadValid: true })) }) }));
+  }
+  try {
+    await assert.rejects(runner.aggregateOnly(args), { code: 'RUN_MANIFEST_REQUIRED' });
+    const baseline = await runner.liveRun(args);
+    assert.equal(baseline.status, 'completed', JSON.stringify(baseline.privacyAudit));
+    const replay = await runner.aggregateOnly(args);
+    assert.equal(replay.status, 'completed');
+    for (const name of fs.readdirSync(output)) assert.ok(!fs.readFileSync(file(name), 'utf8').includes(args[1]));
+    const original = read(first);
+    const saved = fs.readFileSync(file(manifest), 'utf8');
+    for (const diff of [{ runId: 'stale' }, { target: 'wrong-device' }, { module: '03_ui_sweep' }, { finishedAt: '2020-01-01T00:00:00.000Z' }, { runId: null }]) {
+      write(first, { ...original, ...diff });
+      await assert.rejects(runner.aggregateOnly(args), { code: 'MODULE_IDENTITY_MISMATCH' });
+      assert.equal(fs.readFileSync(file(manifest), 'utf8'), saved);
+    }
+    write(first, original);
+    await assert.rejects(runner.aggregateOnly(['--target', 'wrong-device', '--output', output]), { code: 'RUN_IDENTITY_MISMATCH' });
+    const stale = read(manifest);
+    stale.modules.museSettings.startedAt = '2020-01-01T00:00:00.000Z';
+    write(first, stale.modules.museSettings);
+    write(manifest, stale);
+    await assert.rejects(runner.aggregateOnly(args), { code: 'MODULE_TIME_MISMATCH' });
+    fs.writeFileSync(file(manifest), saved);
+    write(first, { ...original, privacy: { screenshotsRetained: true } });
+    const retained = await runner.aggregateOnly(args);
+    assert.equal(retained.status, 'blocked-privacy');
+    assert.equal(retained.privacyAudit.screenshotsRetained, true);
+    assert.equal(retained.privacyAudit.clean, false);
+    write(first, original);
+    fs.mkdirSync(file('.frames'));
+    fs.writeFileSync(file('.frames/test.jpeg'), 'fixture');
+    assert.equal((await runner.aggregateOnly(args)).privacyAudit.screenshotsRetained, true);
+    fs.unlinkSync(file('.frames/test.jpeg'));
+    fs.rmdirSync(file('.frames'));
+    restore = false;
+    const failed = await runner.liveRun(args);
+    assert.notEqual(failed.target, baseline.target);
+    assert.equal(failed.status, 'blocked-power');
+    assert.equal((await runner.aggregateOnly(args)).status, 'blocked-power');
+    assert.match(fs.readFileSync(file('audit_summary.md'), 'utf8'), /Overall status: \*\*blocked-power/);
+    const cli = spawnSync(process.execPath, [require.resolve('./run_all_audits.cjs'), '--aggregate-only', ...args],
+      { encoding: 'utf8', windowsHide: true, env: { PATH: '' } });
+    assert.equal(cli.status, 3, cli.stderr);
+  } finally {
+    for (const name of [...runner.MODULE_DEFINITIONS.map(item => item.output), manifest, 'audit_summary.md']) fs.rmSync(file(name), { force: true });
+    fs.rmdirSync(output);
+  }
+});
