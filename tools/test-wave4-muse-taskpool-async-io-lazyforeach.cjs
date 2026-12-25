@@ -502,6 +502,30 @@ test('scroll-time measurements never borrow a duplicate endpoint from the other 
   assert.equal(explorer.timeoutSource.getData(0).node.delayMs, 0);
 });
 
+test('row actions reject stale, ambiguous and disposed endpoints without misdirecting a tap', () => {
+  const explorer = explorerFixture();
+  const row = explorer.primarySource.getData(1).node;
+  const actions = [];
+  explorer.onSelectNode = name => actions.push('select ' + name);
+  explorer.onPingNode = name => actions.push('ping ' + name);
+  const act = () => { explorer.selectNode(row); explorer.pingRow(row); };
+  explorer.nodes[1].delayMs++;
+  act();
+  assert.deepEqual(actions.splice(0), ['select n1', 'ping n1']);
+  assert.ok(explorer.pendingActiveId);
+  explorer.nodes.push({ ...explorer.nodes[1], port: 80 });
+  explorer.refreshActiveRow();
+  assert.equal(explorer.pendingActiveId, '');
+  assert.equal(explorer.pendingActiveTimer, -1);
+  act();
+  explorer.nodes[1] = explorer.nodes.pop();
+  act();
+  explorer.nodes[1] = { ...row };
+  explorer.disposed = true;
+  act();
+  assert.deepEqual(actions, []);
+});
+
 test('presentation-only changes invalidate exactly one observed row and keep keys', () => {
   const source = new view.NodeExplorerDataSource();
   const base = Loader.parseYaml(yaml).proxies[0];

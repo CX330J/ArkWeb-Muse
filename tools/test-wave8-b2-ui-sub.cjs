@@ -470,12 +470,15 @@ async function testManualRefreshResults() {
 
 async function testLateNodeProbe() {
   const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['pingSingleNode'], {
+    ...declarations('app/CoordinatorHelpers.ets', ['sameNodeEndpoint', 'uniqueProbeTarget', 'copyProxyNode']),
     PROBE_OFFLINE: -2, STICKY_PROBE_BUDGET_EXHAUSTED: -3
   });
   let current = 'initial';
   let applied = 0;
   let synced = 0;
   const subject = Object.assign(new Subject(), {
+    nodes: [{ name: 'same', airport: 'one', type: 'ss', server: 'server', port: 443 }],
+    proxySnapshot: { activeSubscriptionId: 'initial' },
     pingingNodeNames: new Set(), pingingNodeName: '', ensureProbeAdmission: async () => true,
     publish() {}, toast() {}, applyNodeDelay() { applied++; },
     proxyManager: {
@@ -485,6 +488,30 @@ async function testLateNodeProbe() {
   });
   await subject.pingSingleNode('same');
   assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [0, 0, 0]);
+  await subject.pingSingleNode('same');
+  assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [1, 1, 0]);
+  let dispatched = 0;
+  const initial = { ...subject.nodes[0] };
+  for (const change of [{ airport: 'two' }, { type: 'http' }, { server: 'other' }, { port: 80 }]) {
+    subject.nodes = [{ ...initial }];
+    subject.proxyManager.pingNode = async () => {
+      dispatched++;
+      Object.assign(subject.nodes[0], change);
+      return 100;
+    };
+    await subject.pingSingleNode('same');
+    assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [1, 1, 0]);
+  }
+  subject.nodes = [initial, { ...initial }];
+  await subject.pingSingleNode('same');
+  subject.nodes = [initial];
+  subject.ensureProbeAdmission = async () => { subject.nodes = [{ ...initial, port: 80 }]; return true; };
+  await subject.pingSingleNode('same');
+  assert.equal(dispatched, 4, 'ambiguous targets and changes during admission are not probed');
+  subject.ensureProbeAdmission = async () => true;
+  subject.proxyManager.pingNode = async () => { subject.proxySnapshot.activeSubscriptionId = 'other'; return 10; };
+  await subject.pingSingleNode('same');
+  subject.proxyManager.pingNode = async () => NaN;
   await subject.pingSingleNode('same');
   assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [1, 1, 0]);
   console.log('PASS late probe cannot paint or persist a badge after a run change');

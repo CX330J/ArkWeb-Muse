@@ -305,6 +305,7 @@ import {
   projectDisplayDelays,
   reuseOrRebuildNodeList,
   runBoundedBatch,
+  sameNodeEndpoint,
   shouldFallbackEnableOnRetry,
   shouldPublishWhileHubHidden,
   stabilizeNames,
@@ -313,6 +314,7 @@ import {
   stringArraysEqual,
   subscriptionActivationUsesPoolSignatureGuard,
   transitionKeepsProxyRequired,
+  uniqueProbeTarget,
   ProxyUiPublishSignals
 } from './CoordinatorHelpers';
 
@@ -4531,9 +4533,21 @@ export class AppCoordinator {
       this.toast('正在筛查节点，请稍候再测');
       return;
     }
-    if (this.pingingNodeNames.has(nodeName)) {
+    if (this.disposed || this.pingingNodeNames.has(nodeName)) {
       return;
     }
+    const selected: ProxyNode | undefined = uniqueProbeTarget(this.nodes, nodeName);
+    if (selected === undefined) {
+      this.toast('节点已变更或名称重复，请重新选择');
+      return;
+    }
+    const target: ProxyNode = copyProxyNode(selected);
+    const subscriptionId: string = this.proxySnapshot.activeSubscriptionId;
+    const stillSelected = (): boolean => {
+      const current: ProxyNode | undefined = uniqueProbeTarget(this.nodes, nodeName);
+      return current !== undefined && subscriptionId === this.proxySnapshot.activeSubscriptionId &&
+        sameNodeEndpoint(target, current);
+    };
     if (!await this.ensureProbeAdmission('请先开启代理再测速')) {
       return;
     }
@@ -4542,7 +4556,7 @@ export class AppCoordinator {
     // zero-disconnect config reload, then falls back to the plain 1-hop proxy;
     // a row outside the 60-slot pool is never refused unprobed.
     const runKey: string = this.proxyManager.screeningRunKey();
-    if (this.disposed || runKey.length === 0 || this.pingingNodeNames.has(nodeName)) { return; }
+    if (this.disposed || runKey.length === 0 || this.pingingNodeNames.has(nodeName) || !stillSelected()) { return; }
     this.pingingNodeNames.add(nodeName);
     this.pingingNodeName = nodeName;
     this.publish();
@@ -4561,8 +4575,8 @@ export class AppCoordinator {
       }
       if (!this.disposed) { this.publish(); }
     }
-    if (this.disposed || runKey !== this.proxyManager.screeningRunKey()) { return; }
-    if (threw) {
+    if (this.disposed || runKey !== this.proxyManager.screeningRunKey() || !stillSelected()) { return; }
+    if (threw || !Number.isFinite(delay)) {
       this.toast('测速失败，请稍后重试');
       return;
     }
@@ -5084,7 +5098,7 @@ export class AppCoordinator {
     const delays: Map<string, number> = new Map<string, number>();
     // Probe timeout (-1) is stored as 0 (超时), distinct from 未测速 (-1).
     delays.set(nodeName, delayMs < 0 ? 0 : delayMs);
-    this.nodes = applyDelaysToNodes(this.nodes, delays);
+    this.nodes = applyDelaysToNodes(this.nodes, delays, false, true);
   }
 
   async selectNode(group: string, node: string): Promise<void> {

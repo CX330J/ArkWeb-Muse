@@ -1540,10 +1540,13 @@ export struct NodeExplorerView {
     const active: ProxyNode | undefined = resolveActiveNodeRow(this.nodes, this.activeNodeName);
     const identity: string = active !== undefined ? nodeExplorerIdentity(active) : '';
     if (this.activeRowId !== identity) { this.activeRowId = identity; }
-    if (this.pendingActiveId.length > 0 && (this.pendingActiveId === identity ||
-      !this.nodes.some((node: ProxyNode): boolean => nodeExplorerIdentity(node) === this.pendingActiveId))) {
-      this.clearPendingActiveTimer();
-      this.pendingActiveId = '';
+    if (this.pendingActiveId.length > 0) {
+      const pending: ProxyNode | undefined = this.nodes.find((node: ProxyNode): boolean =>
+        nodeExplorerIdentity(node) === this.pendingActiveId);
+      if (this.pendingActiveId === identity || pending === undefined || !this.isCurrentEndpoint(pending)) {
+        this.clearPendingActiveTimer();
+        this.pendingActiveId = '';
+      }
     }
   }
 
@@ -1564,13 +1567,23 @@ export struct NodeExplorerView {
     }
   }
 
+  private isCurrentEndpoint(node: ProxyNode): boolean {
+    const current: ProxyNode | undefined = resolveActiveNodeRow(this.nodes, node.name);
+    return current !== undefined && current.name === node.name && nodeExplorerIdentity(current) === nodeExplorerIdentity(node);
+  }
+
+  private pingRow(node: ProxyNode): void {
+    if (!this.disposed && !this.batchTesting && !this.isNodePinging(node.name) && this.isCurrentEndpoint(node)) {
+      this.onPingNode(node.name);
+    }
+  }
+
   /**
    * Row tap: paint the optimistic selection FIRST (tap frame), arm the safety
    * revert, then ask the host to switch.
    */
-  private selectNode(nodeName: string): void {
-    const selected: ProxyNode | undefined = resolveActiveNodeRow(this.nodes, nodeName);
-    if (selected === undefined || selected.name !== nodeName) { return; }
+  private selectNode(selected: ProxyNode): void {
+    if (this.disposed || !this.isCurrentEndpoint(selected)) { return; }
     const target: string = nodeExplorerIdentity(selected);
     if (target !== this.activeRowId) {
       if (this.pendingActiveId !== target) { this.pendingActiveId = target; }
@@ -1587,7 +1600,7 @@ export struct NodeExplorerView {
       this.clearPendingActiveTimer();
       this.pendingActiveId = '';
     }
-    this.onSelectNode(nodeName);
+    this.onSelectNode(selected.name);
   }
 
   private isRowActive(node: ProxyNode): boolean {
@@ -2065,8 +2078,8 @@ export struct NodeExplorerView {
                 ListItem() {
                   NodeExplorerLazyRow({
                     model: row,
-                    select: (node: ProxyNode): void => this.selectNode(node.name),
-                    ping: (node: ProxyNode): void => this.onPingNode(node.name)
+                    select: (node: ProxyNode): void => this.selectNode(node),
+                    ping: (node: ProxyNode): void => this.pingRow(node)
                   })
                 }
               }, (row: NodeExplorerRowState) => row.key)
@@ -2137,8 +2150,8 @@ export struct NodeExplorerView {
                     ListItem() {
                       NodeExplorerLazyRow({
                         model: row,
-                        select: (node: ProxyNode): void => this.selectNode(node.name),
-                        ping: (node: ProxyNode): void => this.onPingNode(node.name)
+                        select: (node: ProxyNode): void => this.selectNode(node),
+                        ping: (node: ProxyNode): void => this.pingRow(node)
                       })
                     }
                   }, (row: NodeExplorerRowState) => row.key)

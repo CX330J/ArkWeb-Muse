@@ -65,7 +65,7 @@ test('switching keeps an honest transitional gate while historical node badges r
   assert.match(ui.formatHubProxyStatusText(snapshot, false), /切网验证中/);
 
   const project = declarations(helpers, ['stringNumberMapsEqual', 'shouldRebuildNodeList',
-    'applyDelaysToNodes', 'reuseOrRebuildNodeList', 'projectDisplayDelays'], {
+    'applyDelaysToNodes', 'reuseOrRebuildNodeList', 'projectDisplayDelays', 'sameNodeEndpoint'], {
     copyProxyNode: node => ({ ...node })
   });
   const loaded = [{ name: 'node-a', delayMs: -1 }, { name: 'node-b', delayMs: -1 }];
@@ -118,6 +118,15 @@ test('switching keeps an honest transitional gate while historical node badges r
   }
   assert.equal(projectBadge([oldNode, oldNode]).size, 0, 'duplicate destination names are ambiguous');
   assert.equal(projectBadge([oldNode], [oldNode, oldNode]).size, 0, 'duplicate sources cannot donate badges');
+  for (const delayMs of [0, -1, NaN, Infinity]) {
+    assert.equal(projectBadge([oldNode], [{ ...oldNode, delayMs }]).size, 0);
+  }
+  assert.equal(project.projectDisplayDelays([oldNode, oldNode], new Map([['shared', 0]]), []).size, 0);
+  const signals = declarations(helpers, ['stringArraysEqual', 'shouldPublishWhileHubHidden']);
+  assert.equal(signals.shouldPublishWhileHubHidden({ pingingNodeNames: ['a|b', 'c'] },
+    { pingingNodeNames: ['a', 'b|c'] }), true, 'embedded delimiters cannot hide a probe set change');
+  assert.equal(signals.shouldPublishWhileHubHidden({ pingingNodeNames: ['a|b'] },
+    { pingingNodeNames: ['a|b'] }), false);
   snapshot.activeSubscriptionId = 'other';
   coordinator.refreshProxyData();
   assert.equal(coordinator.nodes[1].delayMs, -1, 'never carry a badge to another subscription');

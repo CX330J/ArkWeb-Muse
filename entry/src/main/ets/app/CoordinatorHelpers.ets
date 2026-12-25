@@ -556,6 +556,21 @@ export function shouldRebuildNodeList(previousLoaded: Array<ProxyNode> | null,
   return !stringNumberMapsEqual(previousDelays, delays);
 }
 
+export function sameNodeEndpoint(left: ProxyNode, right: ProxyNode): boolean {
+  return left.name === right.name && left.airport === right.airport && left.type === right.type &&
+    left.server === right.server && left.port === right.port;
+}
+
+export function uniqueProbeTarget(nodes: Array<ProxyNode>, name: string): ProxyNode | undefined {
+  let target: ProxyNode | undefined = undefined;
+  for (const node of nodes) {
+    if (node.name !== name) { continue; }
+    if (target !== undefined) { return undefined; }
+    target = node;
+  }
+  return target;
+}
+
 export function projectDisplayDelays(loaded: Array<ProxyNode>, measured: Map<string, number>,
   previous: Array<ProxyNode>): Map<string, number> {
   const history: Map<string, ProxyNode | null> = new Map<string, ProxyNode | null>();
@@ -576,9 +591,8 @@ export function projectDisplayDelays(loaded: Array<ProxyNode>, measured: Map<str
       continue;
     }
     const prior: ProxyNode | null | undefined = history.get(node.name);
-    if (prior !== undefined && prior !== null && prior.delayMs > 0 &&
-      prior.airport === node.airport && prior.server === node.server && prior.port === node.port &&
-      prior.type === node.type) {
+    if (prior !== undefined && prior !== null && Number.isFinite(prior.delayMs) && prior.delayMs > 0 &&
+      sameNodeEndpoint(prior, node)) {
       shown.set(node.name, prior.delayMs);
     }
   }
@@ -692,7 +706,7 @@ export function shouldPublishWhileHubHidden(previous: ProxyUiPublishSignals,
     || previous.autoSelecting !== next.autoSelecting
     || previous.batchTesting !== next.batchTesting
     || previous.pingingNodeName !== next.pingingNodeName
-    || (previous.pingingNodeNames ?? []).join('|') !== (next.pingingNodeNames ?? []).join('|');
+    || !stringArraysEqual(previous.pingingNodeNames ?? [], next.pingingNodeNames ?? []);
 }
 
 /**

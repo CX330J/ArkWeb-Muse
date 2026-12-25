@@ -38,7 +38,7 @@ const row = explorer.match(/@Reusable\s+@Component\s+struct NodeExplorerLazyRow 
 assert.doesNotMatch(row, /@BuilderParam|@Prop|@State/);
 assert.match(row, /Text\(this\.model\.display\.visual\.displayName\)/);
 assert.match(row, /\.enabled\(!this\.model\.display\.batchTesting && !this\.model\.display\.pinging\)/);
-assert.equal((explorer.match(/NodeExplorerLazyRow\(\{\s*model: row,\s*select: \(node: ProxyNode\): void => this\.selectNode\(node\.name\),\s*ping: \(node: ProxyNode\): void => this\.onPingNode\(node\.name\)/g) || []).length, 2,
+assert.equal((explorer.match(/NodeExplorerLazyRow\(\{\s*model: row,\s*select: \(node: ProxyNode\): void => this\.selectNode\(node\),\s*ping: \(node: ProxyNode\): void => this\.pingRow\(node\)/g) || []).length, 2,
   'both windows forward actions without closing over the initial row');
 for (const action of ['select', 'ping']) {
   const handler = row.match(new RegExp(`\\.onClick\\((\\(\\) => this\\.${action}\\(this\\.model\\.node\\))\\)`))[1];
