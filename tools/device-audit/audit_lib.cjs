@@ -432,19 +432,17 @@ function createHdc(target, dependencies) {
     if (result.timedOut) {
       throw new AuditError('HDC_TIMEOUT', 'Device shell command timed out');
     }
-    if (!settings.allowFailure) {
-      if (result.failed || /\[Fail\]|error: failed to start ability|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(text)) {
-        throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed: ' + sanitizeText(text.split(/\r?\n/)[0] || 'unknown'));
-      }
+    if (settings.allowFailure && parseLockError(text)) return text;
+    if (result.failed || (!settings.allowFailure && /\[Fail\]|^\s*error:|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/im.test(text))) {
+      throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed');
     }
     return text;
   }
 
   async function tryShell(command, options) {
     try {
-      const text = await shell(command, Object.assign({ allowFailure: true }, options || {}));
-      const failed = /\[Fail\]|^error:|error: failed|Permission denied|No such file or directory|command not found/i.test(text);
-      return { ok: !failed, text: text, errorCode: failed ? 'SHELL_REPORTED_FAILURE' : null };
+      const text = await shell(command, options);
+      return { ok: true, text, errorCode: null };
     } catch (error) {
       return { ok: false, text: '', errorCode: error && error.code ? error.code : 'SHELL_ERROR' };
     }
@@ -1013,7 +1011,7 @@ async function safeDumpLayout(hdc, bundle) {
   } catch (error) {
     return { root: null, errorCode: 'DUMP_LAYOUT_PARSE_FAILED' };
   } finally {
-    await hdc.tryShell('rm -f ' + remote);
+    if (!(await hdc.tryShell('rm -f ' + remote)).ok) throw new AuditError('REMOTE_LAYOUT_CLEANUP_FAILED');
   }
 }
 
@@ -1325,7 +1323,7 @@ async function captureSnapshot(hdc, remoteName, localFile) {
   } catch (error) {
     return { ok: false, errorCode: error && error.code ? error.code : 'SNAPSHOT_RECV_FAILED' };
   } finally {
-    await hdc.tryShell('rm -f ' + remote);
+    if (!(await hdc.tryShell('rm -f ' + remote)).ok) throw new AuditError('REMOTE_FRAME_CLEANUP_FAILED');
   }
 }
 
@@ -1439,10 +1437,12 @@ function evaluateTransitionFrames(frames, analysis) {
   return output;
 }
 
-function deleteFilesQuietly(files) {
+function cleanupFrames(files) {
+  let failed = false;
   for (const file of files || []) {
-    try { fs.unlinkSync(file); } catch (error) { /* ignore */ }
+    try { fs.rmSync(file, { force: true }); } catch { failed = true; }
   }
+  if (failed) throw new AuditError('LOCAL_FRAME_CLEANUP_FAILED');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1470,7 +1470,7 @@ async function captureVisualTransition(hdc, options) {
     }
     return evaluateTransitionFrames(frameRecords, await analyzeImages(files));
   } finally {
-    if (!settings.keepFrames) deleteFilesQuietly(files);
+    if (!settings.keepFrames) cleanupFrames(files);
   }
 }
 
@@ -1552,6 +1552,5 @@ module.exports = {
   captureSnapshot,
   analyzeImages,
   evaluateTransitionFrames,
-  deleteFilesQuietly,
   captureVisualTransition
 };

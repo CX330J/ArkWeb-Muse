@@ -127,19 +127,24 @@ function dryRun(args) {
   checks.push(checkResult('safety:default-target', () => {
     const target = lib.assertSafeTarget(lib.DEFAULT_TARGET);
     if (target !== lib.DEFAULT_TARGET) throw new lib.AuditError('TARGET_GUARD_FAILED', 'Default target rejected');
-    return target;
+    return 'default target accepted';
   }));
 
-  checks.push(checkResult('safety:requested-target', () => lib.resolveTarget(args)));
+  checks.push(checkResult('safety:requested-target', () => {
+    lib.resolveTarget(args);
+    return 'requested target accepted';
+  }));
 
   checks.push(checkResult('safety:output-outside-repo', () => {
-    const chosen = lib.resolveOutputRoot(args);
-    const repo = path.resolve(lib.REPO_ROOT);
-    if (chosen === repo || chosen.startsWith(repo + path.sep)) {
-      throw new lib.AuditError('OUTPUT_INSIDE_REPO', 'Output root is inside the Git repository');
-    }
-    if (!fs.existsSync(chosen)) throw new lib.AuditError('OUTPUT_MISSING', 'Output root was not created');
-    return chosen;
+    lib.assertExternalOutput(lib.option(args, 'output', lib.OUTPUT_ROOT));
+    return 'external output path validated without writing';
+  }));
+
+  checks.push(checkResult('offline:raf-probe', () => {
+    const raf = require('./muse-raf.cjs');
+    new (require('node:vm').Script)(raf.probeExpression());
+    if (raf.summarizeRaf(null).p95Ms !== lib.UNAVAILABLE) throw new lib.AuditError('RAF_MISSING_DATA');
+    return 'expression compiled only; runtime unavailable';
   }));
 
   checks.push(checkResult('safety:destructive-policy', () => {
@@ -169,14 +174,14 @@ function moduleIsBlocked(moduleResult) {
 }
 
 function moduleIsFailed(moduleResult) {
-  return Boolean(moduleResult && ['failed', 'launch_failed', 'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(moduleResult.status));
+  return Boolean(moduleResult && ['failed', 'launch_failed', 'ambiguous_launch', 'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(moduleResult.status));
 }
 
 function overallStatus(modules) {
   const values = Object.values(modules);
   if (values.some(moduleIsBlocked)) return 'blocked_screen_locked';
   if (values.some(moduleIsFailed)) return 'completed-with-failures';
-  if (values.some(item => item && ['completed-with-gaps', 'completed-with-findings', 'partial', 'blocked_proxy_gate', 'blocked_page_unverified'].includes(item.status))) {
+  if (!values.length || values.some(item => item?.status !== 'completed')) {
     return 'completed-with-gaps';
   }
   return 'completed';

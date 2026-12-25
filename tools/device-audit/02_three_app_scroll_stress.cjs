@@ -219,7 +219,7 @@ async function runOneApp(app, context) {
         } catch (error) {
           record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
         } finally {
-          try { fs.unlinkSync(localTrace); } catch (error) { /* ignore */ }
+          fs.rmSync(localTrace, { force: true });
         }
       }
     }
@@ -228,7 +228,7 @@ async function runOneApp(app, context) {
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
     if (tracing) await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
   } finally {
-    await hdc.tryShell('rm -f ' + traceRemote);
+    if (!(await hdc.tryShell('rm -f ' + traceRemote)).ok) throw new lib.AuditError('REMOTE_TRACE_CLEANUP_FAILED');
   }
 
   // One background/foreground round-trip.
@@ -341,7 +341,8 @@ async function run(context) {
         }
         moduleResult.status = 'blocked_screen_locked';
         break;
-      }    } catch (error) {
+      }
+    } catch (error) {
       results.push({
         app: appId,
         bundle: lib.APPS[appId].bundle,

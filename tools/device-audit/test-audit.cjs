@@ -46,7 +46,7 @@ test('partial frame transfer cleans this run only and does not report zero flash
 
 test('failed remote dump is cleaned, bad image analysis stays unavailable', async () => {
   const commands = [];
-  const hdc = { tryShell: async command => { commands.push(command); return { ok: false }; } };
+  const hdc = { tryShell: async command => { commands.push(command); return { ok: command.startsWith('rm -f ') }; } };
   assert.equal((await lib.safeDumpLayout(hdc, bundle)).root, null);
   assert.equal(commands[1], 'rm -f ' + commands[0].split(' ').at(-1));
   for (const frames of [[], [{ error: 'invalid-image' }]]) {
@@ -150,7 +150,7 @@ function mockScroll(context, pages, pids) {
   stub('sampleFrameMetrics', async () => ({ hitchCounts: lib.UNAVAILABLE }));
   stub('safeDumpLayout', async () => ({ root: pages.length > 1 ? pages.shift() : pages[0] }));
   const hdc = {
-    tryShell: async command => { commands.push(command); return { ok: false, text: '' }; },
+    tryShell: async command => { commands.push(command); return { ok: command.startsWith('rm -f '), text: '' }; },
     shell: async command => { commands.push(command); }
   };
   return { commands, hdc, activeSeconds: 5 };
@@ -184,4 +184,16 @@ test('PID change stops gestures, never issues Home and never merges restarted RS
   assert.equal(record.memoryKb.rssPeak, 91);
   assert.equal(record.memoryKb.rssEnd, lib.UNAVAILABLE);
   assert.ok(!JSON.stringify(record).includes('private fixture'));
+});
+
+test('nonzero shell exits, cleanup failures and missing modules cannot silently pass', async () => {
+  const failure = stdout => lib.createHdc('fixture', { execute: async () => {
+    throw Object.assign(Error('fake failure'), { code: 1, stdout });
+  } });
+  assert.equal((await failure('').tryShell('fixture')).ok, false);
+  assert.equal((await lib.startApp(failure('Error Code: 10106102'), bundle, ability)).status, 'blocked_screen_locked');
+  await assert.rejects(lib.safeDumpLayout(failure(''), bundle), { code: 'REMOTE_LAYOUT_CLEANUP_FAILED' });
+  assert.equal(runner.overallStatus({}), 'completed-with-gaps');
+  assert.equal(runner.overallStatus({ museSettings: { status: 'ambiguous_launch' } }), 'completed-with-failures');
+  assert.equal(runner.overallStatus({ scrollStress: { status: 'missing' } }), 'completed-with-gaps');
 });
