@@ -152,6 +152,11 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       assert.deepEqual(fs.readdirSync(folder), ['checkpoint.json']);
     }
     assert.equal(attempts, 0);
+    const retainedState = { ...state, results: [{ ...result,
+      screenshot: 'healthy-acceptance-failure-12345678-1234-1234-1234-123456789abc.png' }] };
+    assert.doesNotThrow(() => validateResume(retainedState, config, manifestHash,
+      [{ id: 'healthy', bundle: 'test.healthy', ability: 'EntryAbility' }]));
+    assert.equal(attempts, 0);
     const missing = path.join(directory, 'missing-resume');
     await assert.rejects(main([...args.slice(0, -1), missing], { execute: async () => { attempts++; } }), /does not exist/);
     assert.equal(fs.existsSync(missing), false);
