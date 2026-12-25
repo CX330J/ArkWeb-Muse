@@ -91,7 +91,7 @@ function summarize(samples) {
   const fps = numericValues(samples.map(sample => sample.frames?.fps));
   const rss = numericValues(samples.map(sample => sample.rssKb));
   const hotTimes = numericValues(samples.filter(sample => sample.backgroundForegroundScenario === true &&
-    sample.relaunch?.mode === 'Hot').map(sample => sample.relaunch.totalTimeMs));
+    sample.relaunch?.timingValid === true && sample.relaunch.mode === 'Hot').map(sample => sample.relaunch.totalTimeMs));
   const renderCounts = numericValues(samples.map(sample => sample.renderExits));
   return {
     samples: samples.length, frameSamples: intervals.length, frameTraceSamples: samples.filter(sample => sample.frames?.available).length,
@@ -131,7 +131,7 @@ function writeReports(output, state) {
   const rows = state.results.map(result => ({ app: result.app, phase: result.phase, round: result.round, status: result.status,
     elapsedSeconds: Math.round(result.elapsedMs / 1000), overshootSeconds: Math.max(0, Math.round((result.elapsedMs - result.budgetMs) / 1000)),
     failures: result.failures.length,
-    medianColdTotalMs: percentile(numericValues((result.launches || []).filter(item => item.mode === 'Cold').map(item => item.totalTimeMs)), 0.5),
+    medianColdTotalMs: percentile(numericValues((result.launches || []).filter(item => item.timingValid === true && item.mode === 'Cold').map(item => item.totalTimeMs)), 0.5),
     ...(result.summary || summarize(result.samples)) }));
   const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
   const csvCell = value => {
@@ -208,7 +208,7 @@ async function main(args, dependencies = {}) {
   };
   const launch = async app => {
     const receipt = await audit.startApp({ shell }, app.bundle, app.ability);
-    if (!receipt.ok) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
+    if (!receipt.ok && !receipt.commandOk) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
     return receipt;
   };
   const artifacts = async (app, suffix) => {

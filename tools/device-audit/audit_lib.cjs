@@ -558,34 +558,38 @@ function parseLockError(text) {
 
 function parseLaunch(text, bundle, ability) {
   const source = String(text || '');
+  const rejected = { ok: false, commandOk: false, timingValid: false, mode: UNAVAILABLE, totalTimeMs: UNAVAILABLE, waitTimeMs: UNAVAILABLE };
   const locked = parseLockError(text);
   if (locked) {
-    return { ok: false, status: locked.status, errorCode: locked.errorCode };
+    return { ...rejected, ...locked };
   }
   const fields = new Map();
   for (const line of source.split(/\r?\n/)) {
     const match = line.trim().match(/^(StartMode|BundleName|AbilityName|TotalTime|WaitTime)\s*:\s*(.*)$/);
     if (!match) continue;
-    if (fields.has(match[1])) return { ok: false, status: 'ambiguous_launch' };
+    if (fields.has(match[1])) return { ...rejected, status: 'ambiguous_launch' };
     fields.set(match[1], match[2]);
   }
   const mode = fields.get('StartMode');
   const known = mode === 'Cold' || mode === 'Hot';
+  const acknowledged = /^\s*start ability successfully\.?\s*$/im.test(source);
   if (/error\s*(?:code)?\s*:|\[fail\]|\bfail(?:ed|ure)?\b|does not support/i.test(source) ||
-      (!known && !/start ability successfully/i.test(source)) ||
+      (!known && !acknowledged) ||
       (fields.has('BundleName') && fields.get('BundleName') !== bundle) ||
       (fields.has('AbilityName') && fields.get('AbilityName') !== ability)) {
     const code = source.match(/Error Code:\s*(\d+)/i);
-    return { ok: false, status: 'launch_failed', errorCode: code ? Number(code[1]) : null };
+    return { ...rejected, status: 'launch_failed', errorCode: code ? Number(code[1]) : null };
   }
   function duration(key) {
     const match = fields.get(key)?.match(/^(\d+)\s*(?:ms)?$/i);
     return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : UNAVAILABLE;
   }
-  return {
-    ok: true, status: 'launched', mode: known ? mode : UNAVAILABLE,
-    totalTimeMs: known ? duration('TotalTime') : UNAVAILABLE, waitTimeMs: duration('WaitTime')
-  };
+  const identified = Boolean(bundle && ability && fields.get('BundleName') === bundle && fields.get('AbilityName') === ability);
+  const totalTimeMs = duration('TotalTime');
+  if (!identified || !known || !Number.isFinite(totalTimeMs)) {
+    return { ...rejected, commandOk: acknowledged || (identified && known), status: 'launch_unverified' };
+  }
+  return { ok: true, commandOk: true, timingValid: true, status: 'launched', mode, totalTimeMs, waitTimeMs: duration('WaitTime') };
 }
 
 async function startApp(hdc, bundle, ability) {

@@ -81,12 +81,30 @@ test('aa -W records the reported mode and TotalTime, never WaitTime or host slee
       return `StartMode: ${mode}\r\nBundleName: ${bundle}\r\nAbilityName: ${ability}\r\nTotalTime: 0 ms\r\nWaitTime: 327`;
     } };
     const receipt = await lib.startApp(hdc, bundle, ability);
+    assert.equal(receipt.timingValid, true);
     assert.equal(receipt.mode, mode);
     assert.equal(receipt.totalTimeMs, 0);
     assert.equal(receipt.waitTimeMs, 327);
   }
   assert.equal(parse('start ability successfully.\nWaitTime: 50').totalTimeMs, lib.UNAVAILABLE);
   assert.equal(parse('StartMode: Cold\nTotalTime: -4').totalTimeMs, lib.UNAVAILABLE);
+});
+
+test('command acknowledgement cannot replace launch identity or timing', () => {
+  for (const mode of ['Cold', 'Hot']) {
+    const fields = [`StartMode: ${mode}`, `BundleName: ${bundle}`, `AbilityName: ${ability}`, 'TotalTime: 57'];
+    for (const omitted of fields) {
+      const partial = fields.filter(field => field !== omitted).join('\n');
+      for (const prefix of ['', 'start ability successfully.\n']) {
+        const reply = parse(prefix + partial);
+        assert.equal(reply.ok, false);
+        assert.equal(reply.timingValid, false);
+        assert.equal(reply.totalTimeMs, lib.UNAVAILABLE);
+        assert.equal(reply.mode, lib.UNAVAILABLE);
+        if (prefix) assert.equal(reply.commandOk, true);
+      }
+    }
+  }
 });
 
 test('ambiguous, locked, rejected and unrelated launch replies never pass', () => {

@@ -119,7 +119,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       if (command.startsWith('aa start')) {
         assert.match(command, / -W$/);
         const hot = calls.at(-2)?.args[3] === 'uitest uiInput keyEvent Home';
-        return { stdout: 'StartMode: ' + (hot ? 'Hot' : 'Cold') + '\nTotalTime: ' + (hot ? 88 : 453) + '\nWaitTime: 987' };
+        return { stdout: 'StartMode: ' + (hot ? 'Hot' : 'Cold') + '\nBundleName: test.healthy\nAbilityName: EntryAbility\nTotalTime: ' + (hot ? 88 : 453) + '\nWaitTime: 987' };
       }
       if (command.startsWith('pidof')) return { stdout: (++pidReads === 1 ? '200' : '201') };
       if (command === 'uname -m') return { stdout: 'x86_64' };
