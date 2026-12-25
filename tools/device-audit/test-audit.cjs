@@ -172,6 +172,20 @@ test('short traces never turn a partial bucket count into FPS; empty seconds sta
   assert.equal(lib.summarizeIntervals([5.3, 55.3000000001, 105.301]).longFrameCountOver50ms, 1);
 });
 
+test('integer microsecond buckets exclude endpoints, impostor suffixes and sub-ms rates', () => {
+  const event = stamp => ` worker ${stamp}: tracing_mark_write: B|42|H:NativeWindowFlushBuffer`;
+  const lines = ['1000000.000001', '1000001.000000', '1000001.000001'].map(event);
+  for (const suffix of ['.other', '-end', ':x', '|2', '()', ' extra', '/x', '#7']) {
+    assert.equal(lib.bufferTimestamp(event('1000000.001') + suffix, '42'), null);
+  }
+  assert.equal(lib.bufferTimestampUs(event('1000000.000001') + ' ', '42'), 1000000000001);
+  assert.equal(lib.parseFrameTraceText(lines.slice(0, 2).join('\n'), 42).medianFps, lib.UNAVAILABLE);
+  const stats = lib.parseFrameTraceText(lines.join('\n'), 42);
+  assert.deepEqual([stats.durationMs, stats.fullBucketCount, stats.medianFps, stats.overallFps], [1000, 1, 2, 2]);
+  assert.equal(lib.summarizeIntervals([0, 0.999]).overallFps, lib.UNAVAILABLE);
+  assert.equal(lib.summarizeIntervals([0, 1]).overallFps, 1000);
+});
+
 function conversation(position = 0, session = 'private-session', mixed = true) {
   const root = visiblePage();
   const web = root.children[0];

@@ -91,18 +91,17 @@ async function parseFrameTrace(filename, pid, range = {}) {
   if (!/^[1-9]\d*$/.test(targetPid)) throw Error('Invalid frame process id');
   const lines = readline.createInterface({ input: fs.createReadStream(filename), crlfDelay: Infinity });
   for await (const line of lines) {
-    const stamp = audit.bufferTimestamp(line, targetPid);
+    const stamp = audit.bufferTimestampUs(line, targetPid);
     if (stamp === null) continue;
-    if (Number.isFinite(range.start) && stamp < range.start) continue;
-    if (Number.isFinite(range.end) && stamp > range.end) continue;
-    stamps.push(stamp * 1000);
+    if (Number.isFinite(range.start) && stamp < Math.round(range.start * 1000000)) continue;
+    if (Number.isFinite(range.end) && stamp > Math.round(range.end * 1000000)) continue;
+    stamps.push(stamp);
   }
-  const unique = [...new Set(stamps)].sort((a, b) => a - b);
-  const intervals = unique.slice(1).map((value, index) => Math.round((value - unique[index]) * 1000) / 1000);
+  const { unique, intervals, durationUs, rate } = audit.frameSeries(stamps);
   return {
     source: 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS',
-    pid: targetPid, frames: unique.length, available: unique.length >= 2,
-    fps: unique.length > 1 ? (unique.length - 1) * 1000 / (unique.at(-1) - unique[0]) : null,
+    pid: targetPid, frames: unique.length, available: rate !== null, durationMs: durationUs / 1000,
+    fps: rate,
     frameIntervalP50Ms: percentile(intervals, 0.5), frameIntervalP95Ms: percentile(intervals, 0.95),
     frameIntervalP99Ms: percentile(intervals, 0.99), longestIntervalMs: peak(intervals),
     over33Ms: intervals.length ? intervals.filter(value => value > 33.34).length : null,

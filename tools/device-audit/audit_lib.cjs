@@ -850,15 +850,33 @@ async function sampleFrameMetrics(targetOrHdc, bundle, options) {
   return result;
 }
 
-function bufferTimestamp(line, targetPid) {
+function bufferTimestampUs(line, targetPid) {
   if (!line.includes('H:NativeWindowFlushBuffer')) return null;
-  const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):\s*B\|([1-9]\d*)\|H:NativeWindowFlushBuffer\b/);
-  return match && match[2] === targetPid && Number.isFinite(Number(match[1])) ? Number(match[1]) : null;
+  const match = line.match(/(?:^|\s)(\d+)\.(\d{1,6}):\s+(?:tracing_mark_write|print):\s*B\|([1-9]\d*)\|H:NativeWindowFlushBuffer[ \t]*$/);
+  if (!match || match[3] !== targetPid) return null;
+  const stamp = Number(match[1]) * 1000000 + Number(match[2].padEnd(6, '0'));
+  return Number.isSafeInteger(stamp) ? stamp : null;
+}
+
+function bufferTimestamp(line, targetPid) {
+  const stamp = bufferTimestampUs(line, targetPid);
+  return stamp === null ? null : stamp / 1000000;
+}
+
+function frameSeries(stampsUs) {
+  const unique = [...new Set(stampsUs.filter(value => Number.isSafeInteger(value) && value >= 0))].sort((left, right) => left - right);
+  const intervals = unique.slice(1).map((value, index) => (value - unique[index]) / 1000);
+  const durationUs = unique.length > 1 ? unique.at(-1) - unique[0] : 0;
+  const rate = durationUs >= 1000 ? intervals.length * 1000000 / durationUs : null;
+  return { unique, intervals, durationUs, rate };
 }
 
 function summarizeIntervals(stampsMs, sourceDescription) {
-  const unique = [...new Set(numericValues(stampsMs).filter(value => value >= 0))].sort((a, b) => a - b);
-  const intervals = unique.slice(1).map((value, index) => Math.round((value - unique[index]) * 1000) / 1000);
+  return summarizeMicroseconds(numericValues(stampsMs).map(value => Math.round(value * 1000)), sourceDescription);
+}
+
+function summarizeMicroseconds(stampsUs, sourceDescription) {
+  const { unique, intervals, durationUs, rate } = frameSeries(stampsUs);
   if (unique.length < 2 || intervals.length === 0) {
     return {
       available: false,
@@ -873,14 +891,13 @@ function summarizeIntervals(stampsMs, sourceDescription) {
     };
   }
   const start = unique[0];
-  const end = unique[unique.length - 1];
   // One-second buckets give a genuine median FPS rather than a single average.
   const buckets = new Map();
   for (const stamp of unique) {
-    const bucket = Math.floor((stamp - start) / 1000);
+    const bucket = Math.floor((stamp - start) / 1000000);
     buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
   }
-  const fullBucketCount = Math.floor((end - start) / 1000);
+  const fullBucketCount = Math.floor(durationUs / 1000000);
   const bucketFps = [];
   if (fullBucketCount <= 86400) {
     for (let index = 0; index < fullBucketCount; index++) bucketFps.push(buckets.get(index) || 0);
@@ -889,9 +906,10 @@ function summarizeIntervals(stampsMs, sourceDescription) {
     available: true,
     source: sourceDescription,
     frames: unique.length,
-    durationMs: Math.round(end - start),
+    durationMs: durationUs / 1000,
+    fullBucketCount,
     medianFps: bucketFps.length > 0 ? median(bucketFps) : UNAVAILABLE,
-    overallFps: Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
+    overallFps: rate === null ? UNAVAILABLE : Math.round(rate * 100) / 100,
     p95FrameMs: Math.round(percentile(intervals, 0.95) * 100) / 100,
     p99FrameMs: Math.round(percentile(intervals, 0.99) * 100) / 100,
     maxFrameMs: Math.round(intervals.reduce((peak, value) => Math.max(peak, value), 0) * 100) / 100,
@@ -909,10 +927,10 @@ function parseFrameTraceText(text, pid, sourceDescription) {
   }
   const stamps = [];
   for (const line of String(text || '').split(/\r?\n/)) {
-    const stamp = bufferTimestamp(line, targetPid);
-    if (stamp !== null) stamps.push(stamp * 1000);
+    const stamp = bufferTimestampUs(line, targetPid);
+    if (stamp !== null) stamps.push(stamp);
   }
-  return summarizeIntervals(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
+  return summarizeMicroseconds(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
 }
 
 function parseFrameTraceFile(file, pid) {
@@ -1594,6 +1612,8 @@ module.exports = {
   sampleFrameMetrics,
   parseFrameTraceText,
   bufferTimestamp,
+  bufferTimestampUs,
+  frameSeries,
   parseFrameTraceFile,
   summarizeIntervals,
   snapshotFaultlogs,

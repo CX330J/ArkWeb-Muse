@@ -26,7 +26,8 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const file = path.join(directory, 'trace.txt');
     fs.writeFileSync(file, [traceLine(1, '42'), traceLine(2, '42'), traceLine(2, '42'), traceLine(2.016, '42'), traceLine(2.066, '42'),
       traceLine(2.008, '142'), traceLine(2.03, '777'), traceLine(2.04, '42', 'H:OnVSync'), traceLine(4, '42'),
-      traceLine(2.03, '42', 'H:NativeWindowFlushBufferOther'), traceLine(2.01, '42', 'H:other H:NativeWindowFlushBuffer')].join('\n'));
+      traceLine(2.03, '42', 'H:NativeWindowFlushBufferOther'), traceLine(2.01, '42', 'H:other H:NativeWindowFlushBuffer'),
+      traceLine(2.05, '42') + '.extra', traceLine(2.06, '42') + '-fake'].join('\n'));
     const result = await parseFrameTrace(file, '42', { start: 2, end: 3 });
     assert.equal(result.frames, 3);
     assert.deepEqual(result.intervalsMs, [16, 50]);
@@ -34,6 +35,10 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(result.over33Ms, 1);
     assert.equal(result.over66Ms, 0);
     assert.match(result.source, /not display FPS/);
+    fs.writeFileSync(file, [traceLine(1, '42'), traceLine(1.000999, '42')].join('\n'));
+    const short = await parseFrameTrace(file, '42');
+    assert.equal(short.fps, null);
+    assert.equal(short.available, false);
     await assert.rejects(parseFrameTrace(file, ''), /Invalid frame/);
   });
   await test('large captures retain long-frame counts without spreading arrays onto the stack', () => {
