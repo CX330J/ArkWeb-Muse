@@ -150,4 +150,6 @@ Codex-C 在原工作树用 `git status -sb`、`git log --oneline 03be27d..HEAD`�
 
 `03be27d` 定稿前检查点：77 个不同 `response_id`、89 次工具返回、1 个 `turn_id`，最大单次输入 130707 tokens。本轮修订中途独立检查点为 52 个不同 `response_id`、53 次工具返回、1 个 `turn_id`，最大单次输入 98965 tokens。记录仅见 `gpt-6.3-astra`，未见回退事件；无法独立验证路由层禁回退配置。
 
+本次二审修复后重跑 `python -B tools/muse_port_matrix.py`、`--recent` 和 `--self-test`，三者均在 `verify_snapshots` 停止：ChatGPT 当前本地 `refs/remotes/origin/main=638d44955b5e64d297aa8d391b736faa4be2ee1f`，而本报告固定证据为 `a1f2a2f13a3d423e0045095f8b959312b6a35e0e`。未刷新固定目标、未修改外仓、未放宽快照门控；因此本轮矩阵复算状态是“受外部引用漂移阻断”，不是通过。
+
 **未验证范围：** 两份 ArkTS 文件本次 TypeScript 转译语法诊断数为 0，不等于通过 ArkTS 编译。没有执行 Hvigor、HAP 打包、原生编译、安装、真机或模拟器测试；未测真实代理出口、切网耗时、页面表现、功耗及设备内存。ChatGPT、Gemini、Omni 只读核对 Git 对象和入口，没有执行目标脚本、移植、合并或推送。
