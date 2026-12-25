@@ -62,6 +62,7 @@ export function subscriptionDue(updatedAt: number, intervalHours: number, now: n
 export class SubscriptionUpdater {
   /** Single-flight guard: concurrent triggers share one round. */
   private static inFlight: Promise<UpdateOutcome | null> | null = null;
+  private static inFlightOwner: Subscriptions | null = null;
   private static lastCheckAt: number = 0;
 
   /**
@@ -72,7 +73,7 @@ export class SubscriptionUpdater {
     onActiveUpdated: () => Promise<boolean>, hooks?: UpdateHooks,
     prefs?: IPreferencesStore): Promise<UpdateOutcome | null> {
     if (SubscriptionUpdater.inFlight !== null) {
-      return SubscriptionUpdater.inFlight;
+      return SubscriptionUpdater.inFlightOwner === subs ? SubscriptionUpdater.inFlight : Promise.resolve(null);
     }
     const now: number = Date.now();
     const persistedCheckAt: number = prefs !== undefined
@@ -89,12 +90,14 @@ export class SubscriptionUpdater {
       round.then(
         (value: UpdateOutcome | null): UpdateOutcome | null => {
           SubscriptionUpdater.inFlight = null;
+          SubscriptionUpdater.inFlightOwner = null;
           return value;
         },
         (err: Object): null => {
           // Release the single-flight guard BEFORE logging: a throwing logger
           // or a non-serialisable error must never wedge future rounds.
           SubscriptionUpdater.inFlight = null;
+          SubscriptionUpdater.inFlightOwner = null;
           try {
             // Redacted: exception text may embed the failing subscription URL.
             appLogger.warn('SubscriptionUpdater', redactUrlSecrets(
@@ -105,6 +108,7 @@ export class SubscriptionUpdater {
           return null;
         });
     SubscriptionUpdater.inFlight = task;
+    SubscriptionUpdater.inFlightOwner = subs;
     return task;
   }
 

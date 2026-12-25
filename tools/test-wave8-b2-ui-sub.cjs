@@ -144,7 +144,7 @@ async function testAutoRefreshPool() {
     ProxyTransitionPriority: { BACKGROUND: 'background' }, proxyTransitionDone: () => ({}),
     CoreServices: { prefs: { getNumber: () => 0, async putNumber() {} }, logger: { warn() {} } }, TAG: 'test'
   });
-  async function round(result, state = 'running', changed = true, disposeDuringFetch = false) {
+  async function round(result, state = 'running', changed = true, invalidateAt = '') {
     SubscriptionUpdater.lastCheckAt = 0;
     let digest = 'old';
     let reloads = 0;
@@ -158,21 +158,33 @@ async function testAutoRefreshPool() {
         hasRefreshableSource: () => true, getActiveId: () => 'sub',
         async refreshSubscription() {
           if (result.ok && result.fromCache !== true && changed) digest = 'new';
-          if (disposeDuringFetch) subject.disposed = true;
+          if (invalidateAt === 'dispose-fetch') subject.disposed = true;
+          if (invalidateAt === 'replace-fetch' || invalidateAt === 'replace-reenter') {
+            subject.subs = { async init() {}, list: () => [] };
+            if (invalidateAt === 'replace-reenter') subject.maybeAutoUpdateSubscriptions();
+          }
           return result;
         }
       },
       proxyManager: {
         getLoadedConfigDigest: () => digest,
-        async notifyPoolChanged() { reloads++; return true; }
+        async notifyPoolChanged() {
+          reloads++;
+          if (invalidateAt === 'dispose-reload') subject.disposed = true;
+          if (invalidateAt === 'replace-reload') subject.subs = null;
+          return true;
+        }
       },
-      lifecycleQueue: { async enqueue(lane, label, callback) { await callback(1); } },
+      lifecycleQueue: { async enqueue(lane, label, callback) {
+        if (invalidateAt === 'replace-queued') subject.subs = null;
+        await callback(1);
+      } },
       isKernelBusy: () => false, refreshProxyData() {}, publish() { publishes++; },
       toast: text => toasts.push(text)
     });
     subject.maybeAutoUpdateSubscriptions();
     await SubscriptionUpdater.inFlight;
-    await Promise.resolve();
+    assert.equal(SubscriptionUpdater.inFlightOwner, null);
     return { reloads, publishes, toasts };
   }
   const pending = await round({ ok: true });
@@ -185,9 +197,15 @@ async function testAutoRefreshPool() {
   const same = await round({ ok: true }, 'running', false);
   assert.equal(same.reloads, 0);
   assert.equal(same.toasts.length, 0, 'identical pools do not claim pending changes');
-  assert.equal((await round({ ok: true }, 'idle')).reloads, 1, 'other runtimes use queued pool sync');
-  assert.deepEqual(await round({ ok: true }, 'running', true, true),
-    { reloads: 0, publishes: 0, toasts: [] }, 'disposed coordinator cannot publish stale updates');
+  assert.deepEqual(await round({ ok: true }, 'idle'), { reloads: 1, publishes: 1, toasts: [] });
+  for (const stage of ['dispose-fetch', 'replace-fetch', 'replace-reenter', 'replace-queued']) {
+    assert.deepEqual(await round({ ok: true }, stage === 'replace-queued' ? 'idle' : 'running', true, stage),
+      { reloads: 0, publishes: 0, toasts: [] }, stage);
+  }
+  for (const stage of ['dispose-reload', 'replace-reload']) {
+    assert.deepEqual(await round({ ok: true }, 'idle', true, stage),
+      { reloads: 1, publishes: 0, toasts: [] }, stage);
+  }
   console.log('PASS B2 fresh/cache/unchanged auto-refresh, queued sync and pending-apply notification');
 }
 

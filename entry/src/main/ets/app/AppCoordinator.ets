@@ -8157,8 +8157,8 @@ export class AppCoordinator {
   }
 
   /** Kernel reload hook for SubscriptionUpdater after an active-provider refresh. */
-  private async reloadKernelAfterSubscriptionUpdate(): Promise<boolean> {
-    if (this.disposed) { return false; }
+  private async reloadKernelAfterSubscriptionUpdate(subs: Subscriptions): Promise<boolean> {
+    if (this.disposed || this.subs !== subs) { return false; }
     // Automatic refreshes may replace the local node cache, but must not
     // interrupt a verified tunnel. Tell the user the new pool is pending;
     // the next explicit proxy restart builds from the refreshed local data.
@@ -8170,12 +8170,10 @@ export class AppCoordinator {
     let restarted: boolean = false;
     await this.lifecycleQueue.enqueue(PROXY_LANE_POOL, 'subscription-reload',
       async (seq: number): Promise<ProxyTransitionResult> => {
-        if (this.disposed) {
+        if (this.disposed || this.subs !== subs) {
           return proxyTransitionDone();
         }
         restarted = await this.proxyManager.notifyPoolChanged();
-        this.refreshProxyData();
-        this.publish();
         return proxyTransitionDone();
       }, ProxyBusyPolicy.QUEUE_RETRY, ProxyTransitionPriority.BACKGROUND);
     return restarted;
@@ -8189,18 +8187,19 @@ export class AppCoordinator {
    */
   private maybeAutoUpdateSubscriptions(): void {
     const subs: Subscriptions | null = this.subs;
-    if (!this.initialized || subs === null) {
+    if (this.disposed || !this.initialized || subs === null) {
       return;
     }
+    const reload = (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(subs);
     SubscriptionUpdater.maybeUpdate(subs,
-      (): boolean => this.isKernelBusy(),
-      (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate(),
+      (): boolean => this.disposed || this.subs !== subs || this.isKernelBusy(),
+      reload,
       {
         computeSignature: (): string => this.proxyManager.getLoadedConfigDigest(),
-        onPoolReload: (): Promise<boolean> => this.reloadKernelAfterSubscriptionUpdate()
+        onPoolReload: reload
       }, CoreServices.prefs)
       .then((outcome: UpdateOutcome | null): void => {
-        if (this.disposed || outcome === null || !outcome.updated) {
+        if (this.disposed || this.subs !== subs || outcome === null || !outcome.updated) {
           return;
         }
         // Provider node caches changed: refresh the visible list even when the
