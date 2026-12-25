@@ -82,6 +82,16 @@ function validateResume(state, config, manifestHash) {
     if (state[key] !== expected) throw Error('Resume parameter changed: ' + key);
   }
   if (JSON.stringify(state.apps) !== JSON.stringify(config.apps) || state.manifestHash !== manifestHash) throw Error('Resume workload changed');
+  const digests = new Set(['manifestHash', 'localDiffHash', 'localHapSha256', 'commit']);
+  JSON.stringify(state, (key, value) => {
+    if (digests.has(key) && typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)) return value;
+    if (key === 'system' && /^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/.test(value)) return value;
+    if (/^(?:raw.*|.*(?:text|header|cookie|credential|secret|token|email|phone|ssid|accountName|profileName|nodeName|userName|deviceId|reasonText))$/i.test(key) ||
+        audit.findPrivacyViolations(key).length || (typeof value === 'string' && (audit.findPrivacyViolations(value).length ||
+        (config.device.length >= 6 && value.includes(config.device)))) ||
+        (key === 'fault' && !/^fault-[0-9a-f]{16}$/.test(value))) throw Error('Unsafe checkpoint content');
+    return value;
+  });
 }
 
 async function parseFrameTrace(filename, pid, range = {}) {
@@ -357,7 +367,7 @@ async function main(args, dependencies = {}) {
   };
   state.environment.cpu = (await optional('cpu', 'uname -m')).trim().match(/^(?:aarch64|arm64|x86_64|armv7l)$/)?.[0] || null;
   state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim().match(/^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/)?.[0] || null;
-  state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d+/g) || null;
+  state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d{1,3}\b/g) || null;
   const faultList = async () => {
     const text = await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger && echo ARKWEB_LIST_OK');
     const names = text.trim().split(/\s+/);
@@ -482,7 +492,7 @@ async function main(args, dependencies = {}) {
             }
             const hitch = windowName && /^[A-Za-z0-9_.-]+$/.test(windowName)
               ? await optional('window-hitches', 'hidumper -s RenderService -a "' + windowName + ' hitchs"') : '';
-            const hitchCounts = [...hitch.matchAll(/more than ([\d.]+) ms\s+(\d+)/g)];
+            const hitchCounts = [...hitch.matchAll(/more than (\d{1,4}(?:\.\d{1,4})?) ms[ \t]+(\d{1,10})\b/g)];
             sample.hitches = hitchCounts.length ? Object.fromEntries(hitchCounts.map(match => [match[1], Number(match[2])])) : null;
             const currentFaults = await faultList();
             sample.faultsObserved = Boolean(originalFaults && currentFaults);

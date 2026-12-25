@@ -116,6 +116,32 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     await publishCheckpoint(file, {cycle: 4});
     assert.equal(read(), 4);
   });
+  await test('resume rejects private checkpoint fields before commands or publication', async () => {
+    const folder = path.join(directory, 'unsafe-resume');
+    const manifest = path.join(directory, 'private-fixture.json');
+    const apps = [{ id: 'healthy', bundle: 'test.healthy', ability: 'EntryAbility', repo: '.' }];
+    fs.mkdirSync(folder);
+    fs.writeFileSync(manifest, JSON.stringify({ apps }));
+    const args = ['--apps', 'healthy', '--device', 'private-device', '--manifest', manifest, '--resume', folder];
+    const config = configuration(args);
+    const crypto = require('node:crypto');
+    const runId = crypto.randomUUID();
+    const manifestHash = crypto.createHash('sha256').update(JSON.stringify(apps)).digest('hex');
+    const state = { ...config, schema: 3, runId, device: runtimeAlias(config.device, runId), manifestHash,
+      cleanup: { failures: [] }, environment: { system: 'HarmonyOS-6.0.0.123' }, results: [], events: [] };
+    validateResume(state, config, manifestHash);
+    let attempts = 0;
+    for (const payload of [{ rawHeader: 'fixture' }, { accountName: 'fixture' }, { detail: 'test@example.org' },
+      { fault: 'jscrash-test.healthy-private-marker.log' }, { source: 'private-device' }, { '203.0.113.7': 5 }]) {
+      const text = JSON.stringify({ ...state, events: [payload] });
+      const checkpoint = path.join(folder, 'checkpoint.json');
+      fs.writeFileSync(checkpoint, text);
+      await assert.rejects(main(args, { execute: async () => { attempts++; throw Error(); } }), /Unsafe checkpoint content/);
+      assert.equal(fs.readFileSync(checkpoint, 'utf8'), text);
+      assert.deepEqual(fs.readdirSync(folder), ['checkpoint.json']);
+    }
+    assert.equal(attempts, 0);
+  });
   await test('mocked serial run continues after missing app and launch failure, tracks recovery and relative HDC transfers', async () => {
     const output = path.join(directory, 'run');
     const manifest = path.join(directory, 'apps.json');
