@@ -27,7 +27,9 @@ async function probe() {
         bottom = Math.min(bottom, rect.bottom);
       }
     }
-    return right > left && bottom > top;
+    if (!(right - left >= innerWidth / 2 && bottom - top >= innerHeight / 2)) return false;
+    const hit = document.elementFromPoint?.((left + right) / 2, (top + bottom) / 2);
+    return hit === log || (hit && log.contains(hit));
   };
   if (!visible()) return unavailable('log-not-visible');
   const busy = () => document.querySelector('dialog[open],[aria-modal=true],[data-is-streaming=true],[data-streaming=true],[data-message-status=streaming]');
@@ -37,7 +39,8 @@ async function probe() {
     .map(key => `[${key}=user],[${key}=assistant]`).find(key => count(key));
   const messages = selector ? Array.from(log.querySelectorAll(selector)) : [];
   const turns = messages.length;
-  const content = { turns, textBlocks: count('p,pre'), images: count('img'), videos: count('video'), listItems: count('li') };
+  const structure = () => ({ turns, textBlocks: count('p,pre'), images: count('img'), videos: count('video'), listItems: count('li') });
+  const content = structure();
   if (turns < 20 || !content.textBlocks) return unavailable('short-log');
   const owner = () => {
     let node = log;
@@ -61,18 +64,21 @@ async function probe() {
   };
   if (!belongs()) return unavailable('unowned-range');
   const route = location.href;
-  const identity = () => log.getAttribute?.('data-conversation-id') || log.getAttribute?.('data-session-id');
+  const identity = () => [log.getAttribute('data-conversation-id'), log.getAttribute('data-session-id')].map(value => value?.trim() || '');
   const session = identity();
-  const ids = messages.map(node => node.getAttribute?.('data-message-id'));
-  if (!session && (ids.some(value => !value) || new Set(ids).size !== turns)) return unavailable('session-unverified');
+  const messageId = node => node.getAttribute?.('data-message-id')?.trim();
+  const ids = messages.map(messageId);
+  if (!session.some(Boolean) && (ids.some(value => !value) || new Set(ids).size !== turns)) return unavailable('session-unverified');
   const sameSession = () => {
-    if (!log.isConnected || !scroller.isConnected || route !== location.href || identity() !== session) return false;
+    if (!log.isConnected || !scroller.isConnected || route !== location.href || identity().some((value, index) => value !== session[index])) return false;
     const active = document.querySelectorAll('[role=log]');
     if (active.length !== 1 || active[0] !== log) return false;
     const current = log.querySelectorAll(selector);
-    return current.length === turns && messages.every((node, index) => node === current[index] && node.getAttribute?.('data-message-id') === ids[index]);
+    return current.length === turns && messages.every((node, index) => node === current[index] && messageId(node) === ids[index]);
   };
   const original = scroller.scrollTop;
+  if (!Number.isFinite(original) || original < 0 || original > height - viewport) return unavailable('invalid-position');
+  let requested = original;
   const intervalsMs = [];
   let topHits = 0;
   let bottomHits = 0;
@@ -95,7 +101,7 @@ async function probe() {
       try {
         if (sameSession() && belongs()) {
           move(original);
-          if (Math.abs(scroller.scrollTop - original) > 1) return resolve(unavailable('restore-failed'));
+          if (!Number.isFinite(scroller.scrollTop) || Math.abs(scroller.scrollTop - original) > 1) return resolve(unavailable('restore-failed'));
         } else if (result.status === 'sampled') return resolve(unavailable('page-changed'));
       } catch {
         return resolve(unavailable('restore-failed'));
@@ -106,25 +112,30 @@ async function probe() {
       if (finished) return;
       try {
         if (document.hidden || !sameSession()) return finish(unavailable('page-changed'));
+        const position = scroller.scrollTop;
+        const limit = scroller.scrollHeight - scroller.clientHeight;
+        if (!Number.isFinite(position) || position < 0 || position > limit) return finish(unavailable('invalid-position'));
         if (!visible()) return finish(unavailable('log-not-visible'));
         if (!belongs()) return finish(unavailable('unowned-range'));
         if (busy()) return finish(unavailable('busy'));
         if (!Number.isFinite(stamp) || stamp < 0 || stamp <= previousTime) return finish(unavailable('bad-clock'));
-        const position = scroller.scrollTop;
-        const limit = scroller.scrollHeight - scroller.clientHeight;
         if (previousTime !== undefined) {
           if ((position - previousPosition) * direction <= 0) return finish(unavailable('no-travel'));
+          if (Math.abs(position - requested) > 1) return finish(unavailable('unowned-motion'));
           intervalsMs.push((Math.round(stamp * 1000) - Math.round(previousTime * 1000)) / 1000);
           if (direction < 0 && position <= 1) { topHits++; direction = 1; }
           if (direction > 0 && position >= limit - 1) { bottomHits++; direction = -1; }
         }
         if (stamp - start >= 30000) {
+          const finalContent = structure();
+          if (Object.keys(content).some(key => content[key] !== finalContent[key])) return finish(unavailable('content-changed'));
           return finish({ status: 'sampled', continuityVerified: true, content, intervalsMs, topHits, bottomHits });
         }
         if (intervalsMs.length >= 12000) return finish(unavailable('sample-limit'));
         previousTime = stamp;
         previousPosition = position;
-        move(Math.max(0, Math.min(limit, position + direction * Math.max(2, Math.round(scroller.clientHeight * 0.12)))));
+        requested = Math.max(0, Math.min(limit, position + direction * Math.max(2, Math.round(scroller.clientHeight * 0.12))));
+        move(requested);
         frame = requestAnimationFrame(step);
       } catch {
         finish(unavailable('probe-error'));

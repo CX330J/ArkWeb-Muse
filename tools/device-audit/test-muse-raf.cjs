@@ -10,7 +10,7 @@ const { spawnSync } = require('node:child_process');
 const { probeExpression, summarizeRaf } = require('./muse-raf.cjs');
 
 async function simulate(options = {}) {
-  const initial = 440;
+  const initial = options.short ? 0 : 440;
   let pending;
   let watchdog;
   let visibility;
@@ -25,19 +25,25 @@ async function simulate(options = {}) {
   const messages = Array.from({ length: options.turns ?? 60 }, () => ({}));
   const log = {
     isConnected: true, parentElement: scroll,
-    getAttribute: key => key === 'data-conversation-id' && !options.noId ? (options.reuse && ticks >= 4 ? 'changed' : 'fixture') : null,
+    getAttribute(key) {
+      if (key === 'data-session-id' && options.secondId && ticks >= 4) return 'changed';
+      if (key !== 'data-conversation-id' || options.noId) return null;
+      return options.blankId ? '  ' : options.reuse && ticks >= 4 ? 'changed' : 'fixture';
+    },
+    contains: () => false,
     getBoundingClientRect: () => {
-      const left = options.offscreen || (options.leave && ticks >= 4) ? -500 : 0;
+      const left = options.offscreen || (options.leave && ticks >= 4) ? -500 : options.sliver ? -399 : 0;
       const height = options.short ? 700 : scroll.scrollHeight;
       return { top: -scroll.scrollTop, bottom: height - scroll.scrollTop, height, width: 400, left, right: left + 400 };
     },
     querySelectorAll(selector) {
-      const counts = { 'p,pre': 100, img: 8, video: options.videos ?? 2, li: 18 };
+      const counts = { 'p,pre': 100, img: 8, video: options.removeMedia && ticks >= 4 ? 0 : options.videos ?? 2, li: 18 };
       return selector in counts ? { length: counts[selector] } : messages;
     }
   };
   const document = {
     hidden: false, scrollingElement: scroll,
+    elementFromPoint: () => options.covered && ticks >= 4 ? {} : log,
     querySelectorAll: selector => selector === '[role=log]' ? [log] : [],
     querySelector: () => options.busy ? {} : null,
     addEventListener(name, listener) { visibility = listener; },
@@ -60,6 +66,8 @@ async function simulate(options = {}) {
     if (ticks === 4 && options.route) context.location.href = 'changed';
     if (ticks === 4 && options.replace) messages[0] = {};
     if (ticks === 4 && options.range) scroll.scrollHeight += 900;
+    if (ticks === 4 && options.interference) scroll.scrollTop -= 5;
+    if (ticks === 4 && options.invalid) scroll.scrollTop = NaN;
     const callback = pending;
     pending = null;
     callback(stamp);
@@ -67,8 +75,10 @@ async function simulate(options = {}) {
   }
   const result = JSON.parse(await output);
   assert.ok(!pending && !watchdog && !visibility);
-  if (log.isConnected && !(options.route || options.replace || options.reuse || options.range)) assert.equal(scroll.scrollTop, initial);
-  if (options.route || options.replace || options.reuse || options.range) assert.equal(ticks, 4);
+  const changed = options.route || options.replace || options.reuse || options.range || options.secondId;
+  if (options.invalid) assert.ok(Number.isNaN(scroll.scrollTop));
+  else if (log.isConnected && !changed) assert.equal(scroll.scrollTop, initial);
+  if (changed) assert.equal(ticks, 4);
   return result;
 }
 
@@ -127,6 +137,9 @@ test('nearest-rank P95/P99, strict >50 and no echo of raw data', () => {
 for (const [reason, options] of [
   ['wrong-context', { hostname: 'notmuse.ai' }], ['short-log', { turns: 19 }], ['short-scroll-range', { height: 4100 }],
   ['busy', { busy: true }], ['bad-clock', { frozen: true }], ['timeout', { timeout: true }],
+  ['log-not-visible', { sliver: true }], ['log-not-visible', { covered: true }], ['content-changed', { removeMedia: true }],
+  ['session-unverified', { blankId: true }], ['page-changed', { secondId: true }],
+  ['unowned-motion', { interference: true }], ['invalid-position', { invalid: true }],
   ['log-not-visible', { offscreen: true }], ['log-not-visible', { transparent: true }], ['log-not-visible', { hide: true }],
   ['log-not-visible', { leave: true }], ['unowned-range', { short: true }], ['unowned-range', { range: true }],
   ['page-changed', { reuse: true }], ['page-changed', { replace: true }], ['page-changed', { route: true }], ['session-unverified', { noId: true }],
