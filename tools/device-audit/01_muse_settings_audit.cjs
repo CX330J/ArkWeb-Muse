@@ -136,6 +136,7 @@ async function run(context) {
   }
 
   function plainFailure(stage, error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     result.failures.push({
       stage: stage,
       code: error && error.code ? error.code : 'UNEXPECTED_ERROR'

@@ -86,6 +86,9 @@ async function replay(context, problem = '') {
   context.mock.method(lib, 'safeDumpLayout', async () => ({ root: layout() }));
   context.mock.method(lib, 'captureVisualTransition', async () => ({ blankOrWhiteFlashFrames: 0, frameCount: 4,
     frameSamples: measuredFrames(), visualSettleMs: lib.UNAVAILABLE }));
+  if (problem === 'cleanup') lib.captureVisualTransition.mock.mockImplementationOnce(async () => {
+    throw new lib.AuditError('REMOTE_FRAME_CLEANUP_FAILED');
+  });
   context.mock.method(lib, 'doubleTapCapsule', async () => { page = 'accounts'; return { ok: true, tapAt: clock }; });
   context.mock.method(lib, 'inputKey', async () => { backs++; if (problem !== 'back') depth--; });
   context.mock.method(lib, 'clickNode', async (hdc, entry) => {
@@ -111,6 +114,11 @@ async function replay(context, problem = '') {
   assert.equal(JSON.stringify(result).includes('正文不应序列化'), false);
   return { result, backs };
 }
+
+test('frame cleanup failure stops settings before the next track', async context => {
+  await assert.rejects(replay(context, 'cleanup'), { code: 'REMOTE_FRAME_CLEANUP_FAILED' });
+  assert.equal(lib.doubleTapCapsule.mock.callCount(), 0);
+});
 
 test('the Muse slice of the three-app sweep shares safe selectors and restores drawers', async context => {
   const { result } = await replay(context, 'sweep');

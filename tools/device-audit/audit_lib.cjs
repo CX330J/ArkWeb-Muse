@@ -1082,6 +1082,16 @@ function textOf(attributes) {
   return values;
 }
 
+async function removeRemote(hdc, remote, code) {
+  try {
+    const response = await hdc.tryShell('rm -f ' + remote);
+    if (response?.ok === true && /^(?:OK)?$/i.test((response.text ?? '').trim())) return;
+  } catch {
+    throw new AuditError(code);
+  }
+  throw new AuditError(code);
+}
+
 async function safeDumpLayout(hdc, bundle) {
   const remote = '/data/local/tmp/muse-audit-' + crypto.randomUUID() + '.json';
   const command = bundle && /^[A-Za-z0-9_.]+$/.test(bundle)
@@ -1096,7 +1106,7 @@ async function safeDumpLayout(hdc, bundle) {
   } catch (error) {
     return { root: null, errorCode: 'DUMP_LAYOUT_PARSE_FAILED' };
   } finally {
-    if (!(await hdc.tryShell('rm -f ' + remote)).ok) throw new AuditError('REMOTE_LAYOUT_CLEANUP_FAILED');
+    await removeRemote(hdc, remote, 'REMOTE_LAYOUT_CLEANUP_FAILED');
   }
 }
 
@@ -1458,7 +1468,7 @@ async function captureSnapshot(hdc, remoteName, localFile) {
   } catch (error) {
     return { ok: false, errorCode: error && error.code ? error.code : 'SNAPSHOT_RECV_FAILED' };
   } finally {
-    if (!(await hdc.tryShell('rm -f ' + remote)).ok) throw new AuditError('REMOTE_FRAME_CLEANUP_FAILED');
+    await removeRemote(hdc, remote, 'REMOTE_FRAME_CLEANUP_FAILED');
   }
 }
 
@@ -1682,6 +1692,7 @@ module.exports = {
   isVisible,
   textOf,
   safeDumpLayout,
+  removeRemote,
   scrollSurface,
   conversationSurface,
   walkLayout,

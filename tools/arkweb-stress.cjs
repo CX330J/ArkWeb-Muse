@@ -235,6 +235,9 @@ async function main(args, dependencies = {}) {
     catch (error) { cleanupFailure(label, error); return false; }
   };
   const hdc = async (command, options = {}) => {
+    if (state.cleanup.failures.length && !command[1]?.startsWith('rm -f ')) {
+      throw Object.assign(Error(), { code: 'REQUIRED_CLEANUP_FAILED' });
+    }
     const result = await executeCommand('hdc', ['-t', config.device, ...command], { windowsHide: true, timeout: 30000, maxBuffer: 12 * 1024 * 1024, encoding: 'utf8', ...options });
     if (/\[Fail\]|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(result.stdout + '\n' + (result.stderr || '')) ||
         (command[1]?.startsWith('rm -f ') && result.stderr?.trim())) {
@@ -253,7 +256,7 @@ async function main(args, dependencies = {}) {
       if (!fs.statSync(local).size) throw Error('Empty artifact');
       return local;
     } catch (error) {
-      fs.rmSync(local, { force: true });
+      try { fs.rmSync(local, { force: true }); } catch (failure) { cleanupFailure('local-transfer-cleanup', failure); }
       throw error;
     }
   };
@@ -418,7 +421,8 @@ async function main(args, dependencies = {}) {
                   const remote = '/data/local/tmp/' + name;
                   let trace;
                   try {
-                    await shell('hitrace --trace_finish -o ' + remote);
+                    try { await shell('hitrace --trace_finish -o ' + remote); }
+                    catch (error) { cleanupFailure('trace-session-cleanup', error); throw error; }
                     trace = await receive(remote, name);
                     sample.frames = await parseFrameTrace(trace, sample.pid);
                   } finally {

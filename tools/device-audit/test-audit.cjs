@@ -271,7 +271,8 @@ for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'sa
     const fake = mockScroll(context, pages, []);
     if (scenario === 'faults-denied') lib.snapshotFaultlogs.mock.mockImplementation(async () => ({ supported: false }));
     fake.outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-test-'));
-    fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '), text: 'OpenRecording done' });
+    fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '),
+      text: command.startsWith('rm -f ') ? '' : 'OpenRecording done' });
     fake.hdc.receive = async () => {};
     context.mock.method(lib, 'parseFrameTraceFile', () => ({ available: true, frames: 301, medianFps: 60, durationMs: 5000 }));
     try {
@@ -314,6 +315,40 @@ test('nonzero shell exits, cleanup failures and missing modules cannot silently 
   assert.equal(runner.overallStatus({}), 'completed-with-gaps');
   assert.equal(runner.overallStatus({ museSettings: { status: 'ambiguous_launch' } }), 'completed-with-failures');
   assert.equal(runner.overallStatus({ scrollStress: { status: 'missing' } }), 'completed-with-gaps');
+});
+
+test('throwing or ambiguous cleanup is fatal; a failed layout stops later apps and closes the open trace', async context => {
+  for (const tryShell of [async () => { throw Error('offline'); }, async () => ({ ok: true, text: 'rm: denied' })]) {
+    await assert.rejects(lib.safeDumpLayout({ tryShell }, bundle), { code: 'REMOTE_LAYOUT_CLEANUP_FAILED' });
+    await assert.rejects(lib.captureSnapshot({ tryShell }, 'fixture.jpeg', 'unused'), { code: 'REMOTE_FRAME_CLEANUP_FAILED' });
+  }
+  const fake = mockScroll(context, [conversation()], []);
+  fake.outputDir = os.tmpdir();
+  fake.hdc.tryShell = async command => {
+    fake.commands.push(command);
+    return { ok: true, text: command.includes('trace_begin') ? 'OpenRecording done' : '' };
+  };
+  lib.safeDumpLayout.mock.mockImplementationOnce(async () => { throw new lib.AuditError('REMOTE_LAYOUT_CLEANUP_FAILED'); }, 1);
+  const result = await scroll.run(fake);
+  assert.deepEqual(result.apps.map(app => app.status), ['blocked-cleanup', 'skipped', 'skipped']);
+  assert.equal(lib.exitCodeFor(result), 3);
+  assert.equal(lib.startApp.mock.callCount(), 1);
+  assert.match(fake.commands.at(-2), /trace_finish/);
+  assert.match(fake.commands.at(-1), /^rm -f .*\.trace$/);
+  lib.safeDumpLayout.mock.mockImplementation(async () => { throw new lib.AuditError('REMOTE_LAYOUT_CLEANUP_FAILED'); });
+  const sweep = await require('./03_three_app_ui_sweep.cjs').run(fake);
+  assert.deepEqual(sweep.apps.map(app => app.status), ['blocked-cleanup', 'skipped', 'skipped']);
+  assert.equal(lib.startApp.mock.callCount(), 2);
+});
+
+test('an unconfirmed trace stop is a cleanup block even when deleting the trace succeeds', async context => {
+  const fake = mockScroll(context, [conversation()], []);
+  fake.hdc.tryShell = async command => {
+    fake.commands.push(command);
+    return { ok: !command.includes('trace_finish'), text: command.includes('trace_begin') ? 'OpenRecording done' : '' };
+  };
+  await assert.rejects(scroll.runOneApp(lib.APPS.muse, fake), { code: 'TRACE_SESSION_CLEANUP_FAILED' });
+  assert.match(fake.commands.at(-1), /^rm -f .*\.trace$/);
 });
 
 test('exit codes distinguish complete, gaps, failures and nested safety blocks', async () => {

@@ -357,6 +357,7 @@ async function runOneApp(app, context) {
         (lib.findCapsuleNode(state.root) || lib.findNodeByText(state.root, /^(?:打开)?代理设置$/)));
     }
   } catch (error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     record.status = 'failed';
     record.errorCode = error && error.code ? error.code : 'UNEXPECTED_ERROR';
     log('[' + MODULE_ID + '] ' + app.id + ' failed: ' + record.errorCode +
@@ -408,13 +409,6 @@ async function run(context) {
         log: settings.log
       });
       moduleResult.apps.push(appResult);
-      if (appResult.status === 'blocked_screen_locked') {
-        for (const remaining of lib.APP_ORDER.slice(lib.APP_ORDER.indexOf(appId) + 1)) {
-          moduleResult.apps.push({ app: remaining, bundle: lib.APPS[remaining].bundle, status: 'skipped', reason: 'blocked_screen_locked' });
-        }
-        moduleResult.status = 'blocked_screen_locked';
-        break;
-      }
     } catch (error) {
       moduleResult.apps.push({
         app: appId,
@@ -422,6 +416,15 @@ async function run(context) {
         status: 'failed',
         errorCode: error && error.code ? error.code : 'UNEXPECTED_ERROR'
       });
+    }
+    const current = moduleResult.apps.at(-1);
+    const reason = lib.finalStatus(current);
+    if (reason === 'blocked_screen_locked' || reason === 'blocked-cleanup') {
+      current.status = reason;
+      for (const remaining of lib.APP_ORDER.slice(moduleResult.apps.length)) {
+        moduleResult.apps.push({ app: remaining, bundle: lib.APPS[remaining].bundle, status: 'skipped', reason });
+      }
+      break;
     }
   }
   moduleResult.status = lib.combinedStatus(moduleResult.apps);

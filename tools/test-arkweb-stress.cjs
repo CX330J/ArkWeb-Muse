@@ -205,21 +205,31 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.ok(finished.results[1].elapsedMs >= 60000 && finished.results[1].elapsedMs < 75000);
     assert.equal(finished.results[1].samples.filter(sample => sample.cycle === 4).length, 1, 'resume must continue the sample sequence');
   });
-  for (const kind of ['layout', 'trace', 'screenshot', 'all', 'none']) {
+  for (const kind of ['layout', 'trace', 'trace-session', 'screenshot', 'all', 'none']) {
     await test('required cleanup and private fault injection: ' + kind, async () => {
       const output = path.join(directory, 'fault-' + kind);
       const manifest = path.join(directory, 'apps.json');
       const args = ['--manifest', manifest, '--apps', 'healthy', '--minutes', '0.1', '--device', 'private-device', '--keep-failure-screenshots'];
       let clock = 0;
       let lists = 0;
+      const afterBlock = [];
+      let blocked = false;
       const execute = async (program, values, options) => {
         const command = values[3];
+        if (blocked && !command.startsWith('rm -f ')) afterBlock.push(values[2]);
+        if (kind === 'trace-session' && command.includes('trace_finish')) {
+          blocked = true;
+          throw Error('stop failed');
+        }
         if (values[2] === 'file') {
           fs.writeFileSync(path.join(options.cwd, values[5]), 'fixture');
         }
         if (command.startsWith('rm -f ')) {
           const type = command.endsWith('.json') ? 'layout' : command.endsWith('.trace') ? 'trace' : 'screenshot';
-          if (kind === 'all' || kind === type) return { stdout: 'rm: operation not permitted' };
+          if (kind === 'all' || kind === type) {
+            blocked = true;
+            return { stdout: 'rm: operation not permitted' };
+          }
         }
         if (command.startsWith('ls ')) return { stdout: lists++ ? 'jscrash-test.healthy-private-marker.log' : '' };
         if (command.startsWith('head ')) return { stdout: 'Reason: private-marker\nModule name: private-marker\nPid: 321\nVersionCode: 2private-marker' };
@@ -237,6 +247,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       const phase = state.results[0];
       if (kind !== 'none') {
         assert.equal(phase.status, 'blocked-cleanup');
+        assert.deepEqual(afterBlock, []);
         assert.equal(state.status, 'blocked-cleanup');
         assert.match(fs.readFileSync(path.join(output, 'report.html'), 'utf8'), /Status: blocked-cleanup/);
         assert.equal(phase.complete, false);

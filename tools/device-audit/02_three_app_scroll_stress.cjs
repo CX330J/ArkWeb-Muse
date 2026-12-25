@@ -141,6 +141,16 @@ async function runOneApp(app, context) {
   let tracing = false;
   const traceName = 'muse-audit-scroll-' + app.id + '-' + randomUUID() + '.trace';
   const traceRemote = '/data/local/tmp/' + traceName;
+  async function finishTrace() {
+    tracing = false;
+    try {
+      const response = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
+      if (response?.ok === true) return;
+    } catch {
+      throw new lib.AuditError('TRACE_SESSION_CLEANUP_FAILED');
+    }
+    throw new lib.AuditError('TRACE_SESSION_CLEANUP_FAILED');
+  }
   try {
     const began = await hdc.tryShell('hitrace --trace_begin -b 8192 graphic ace app', { timeout: 30000 });
     tracing = began.ok && /OpenRecording done/i.test(began.text);
@@ -197,54 +207,52 @@ async function runOneApp(app, context) {
     }
     record.activeScrollMs = Date.now() - startedAt;
     if (tracing) {
-      const finished = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
-      tracing = false;
-      if (!finished.ok) {
-        record.frameMetrics = emptyFrameMetrics('hitrace-finish-failed');
-      } else {
-        const localTraceDir = path.join(outputDir, '.traces');
-        lib.assertExternalOutput(localTraceDir);
-        const localTrace = path.join(lib.ensureDir(localTraceDir), traceName);
-        try {
-          await hdc.receive(traceRemote, localTrace, { timeout: 180000 });
-          const summary = lib.parseFrameTraceFile(localTrace, pidStart);
-          record.frameMetrics = {
-            source: summary.source,
-            medianFps: summary.medianFps,
-            p95FrameMs: summary.p95FrameMs,
-            p99FrameMs: summary.p99FrameMs,
-            maxFrameMs: summary.maxFrameMs,
-            longFrameCountOver50ms: summary.longFrameCountOver50ms,
-            droppedFrames: summary.droppedFrames,
-            frames: summary.frames,
-            durationMs: summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs,
-            overallFps: summary.overallFps === undefined ? lib.UNAVAILABLE : summary.overallFps,
-            longFrameCountOver33ms: summary.longFrameCountOver33ms === undefined ? lib.UNAVAILABLE : summary.longFrameCountOver33ms,
-            rendererFps: lib.UNAVAILABLE
-          };
-          if (!summary.available) {
-            record.frameMetrics.reason = 'no NativeWindowFlushBuffer events for app pid';
-          }
-          record.frameMetrics.capturedWindowMs = summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs;
-          record.frameMetrics.activeScrollMs = record.activeScrollMs;
-          if (typeof record.frameMetrics.capturedWindowMs === 'number' && record.activeScrollMs > 0 &&
-              record.frameMetrics.capturedWindowMs < record.activeScrollMs * 0.5) {
-            record.frameMetrics.traceWindowNote = 'hitrace ring buffer retained only the tail of the active scroll window; frame statistics describe that captured window.';
-          }
-        } catch (error) {
-          record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
-        } finally {
-          try { fs.rmSync(localTrace, { force: true }); } catch { throw new lib.AuditError('LOCAL_TRACE_CLEANUP_FAILED'); }
+      await finishTrace();
+      const localTraceDir = path.join(outputDir, '.traces');
+      lib.assertExternalOutput(localTraceDir);
+      const localTrace = path.join(lib.ensureDir(localTraceDir), traceName);
+      try {
+        await hdc.receive(traceRemote, localTrace, { timeout: 180000 });
+        const summary = lib.parseFrameTraceFile(localTrace, pidStart);
+        record.frameMetrics = {
+          source: summary.source,
+          medianFps: summary.medianFps,
+          p95FrameMs: summary.p95FrameMs,
+          p99FrameMs: summary.p99FrameMs,
+          maxFrameMs: summary.maxFrameMs,
+          longFrameCountOver50ms: summary.longFrameCountOver50ms,
+          droppedFrames: summary.droppedFrames,
+          frames: summary.frames,
+          durationMs: summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs,
+          overallFps: summary.overallFps === undefined ? lib.UNAVAILABLE : summary.overallFps,
+          longFrameCountOver33ms: summary.longFrameCountOver33ms === undefined ? lib.UNAVAILABLE : summary.longFrameCountOver33ms,
+          rendererFps: lib.UNAVAILABLE
+        };
+        if (!summary.available) {
+          record.frameMetrics.reason = 'no NativeWindowFlushBuffer events for app pid';
         }
+        record.frameMetrics.capturedWindowMs = summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs;
+        record.frameMetrics.activeScrollMs = record.activeScrollMs;
+        if (typeof record.frameMetrics.capturedWindowMs === 'number' && record.activeScrollMs > 0 &&
+            record.frameMetrics.capturedWindowMs < record.activeScrollMs * 0.5) {
+          record.frameMetrics.traceWindowNote = 'hitrace ring buffer retained only the tail of the active scroll window; frame statistics describe that captured window.';
+        }
+      } catch (error) {
+        record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
+      } finally {
+        try { fs.rmSync(localTrace, { force: true }); } catch { throw new lib.AuditError('LOCAL_TRACE_CLEANUP_FAILED'); }
       }
     }
   } catch (error) {
     if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     record.stressValid = false;
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
-    if (tracing) await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
   } finally {
-    if (!(await hdc.tryShell('rm -f ' + traceRemote)).ok) throw new lib.AuditError('REMOTE_TRACE_CLEANUP_FAILED');
+    try {
+      if (tracing) await finishTrace();
+    } finally {
+      await lib.removeRemote(hdc, traceRemote, 'REMOTE_TRACE_CLEANUP_FAILED');
+    }
   }
 
   record.businessLoadValid = record.activeScrollMs >= activeSeconds * 1000 &&
@@ -353,22 +361,6 @@ async function run(context) {
         log: settings.log
       });
       results.push(appResult);
-      if (appResult.status === 'blocked_screen_locked') {
-        // No later app can launch while the screen stays locked.
-        for (const remaining of lib.APP_ORDER.slice(lib.APP_ORDER.indexOf(appId) + 1)) {
-          results.push({
-            app: remaining,
-            bundle: lib.APPS[remaining].bundle,
-            status: 'skipped',
-            reason: 'blocked_screen_locked',
-            frameMetrics: emptyFrameMetrics('blocked-screen-locked'),
-            memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
-            newFaultlogs: []
-          });
-        }
-        moduleResult.status = 'blocked_screen_locked';
-        break;
-      }
     } catch (error) {
       results.push({
         app: appId,
@@ -379,6 +371,16 @@ async function run(context) {
         memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
         newFaultlogs: []
       });
+    }
+    const current = results.at(-1);
+    const reason = lib.finalStatus(current);
+    if (reason === 'blocked_screen_locked' || reason === 'blocked-cleanup') {
+      current.status = reason;
+      for (const remaining of lib.APP_ORDER.slice(results.length)) {
+        results.push({ app: remaining, bundle: lib.APPS[remaining].bundle, status: 'skipped', reason,
+          frameMetrics: emptyFrameMetrics(reason) });
+      }
+      break;
     }
   }
   moduleResult.status = lib.combinedStatus(results);
