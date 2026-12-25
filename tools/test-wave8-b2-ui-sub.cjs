@@ -638,6 +638,11 @@ async function testLateNodeProbe() {
   console.log('PASS late probe cannot paint or persist a badge after a run change');
 }
 
+let complete = false;
+process.once('beforeExit', () => {
+  if (!complete && !process.exitCode) throw Error('subscription UI fixtures did not settle');
+});
 Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults(),
   testQuietPrewarmLifecycle(), testLateNodeProbe()])
+  .then(() => { complete = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });
