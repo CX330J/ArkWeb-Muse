@@ -544,6 +544,37 @@ async function testManualRefreshResults() {
   console.log('PASS explicit cache fallback, memory-only, batch and paste-only outcomes');
 }
 
+async function testSubscriptionDeletion() {
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['deleteSubscription']);
+  for (const state of ['current', 'disposed', 'replaced']) {
+    for (const fail of [false, true]) {
+      const events = [];
+      const subject = Object.assign(new Subject(), {
+        subs: { async remove(id) {
+          events.push('remove:' + id);
+          if (state === 'disposed') subject.disposed = true;
+          if (state === 'replaced') subject.subs = {};
+          if (fail) throw Error('private');
+        } },
+        refreshProxyData() { events.push('refresh'); },
+        notifyPoolChangedSafe() { events.push('notify'); },
+        publish() { events.push('publish'); },
+        toast(message) { events.push(message); }
+      });
+      await subject.deleteSubscription('one');
+      if (state !== 'current') {
+        assert.deepEqual(events, ['remove:one']);
+      } else if (fail) {
+        assert.deepEqual(events, ['remove:one', '订阅删除失败，请重试']);
+      } else {
+        assert.deepEqual(events.filter(event => event !== 'refresh'), ['remove:one', 'notify', '订阅已删除', 'publish']);
+        assert.ok(events.includes('refresh'));
+      }
+    }
+  }
+  console.log('PASS rejected deletions stay local and stale completions never update the replacement UI');
+}
+
 async function testQuietPrewarmLifecycle() {
   const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['kickStandbyPoolScreenQuiet'], {
     ProxyRuntimeState: { IDLE: 'idle' }
@@ -643,6 +674,6 @@ process.once('beforeExit', () => {
   if (!complete && !process.exitCode) throw Error('subscription UI fixtures did not settle');
 });
 Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults(),
-  testQuietPrewarmLifecycle(), testLateNodeProbe()])
+  testSubscriptionDeletion(), testQuietPrewarmLifecycle(), testLateNodeProbe()])
   .then(() => { complete = true; })
   .catch(error => { console.error(error); process.exitCode = 1; });

@@ -5421,10 +5421,14 @@ export class AppCoordinator {
 
   async deleteSubscription(id: string): Promise<void> {
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
+    if (this.disposed || subs === null) { return; }
+    try {
+      await subs.remove(id);
+    } catch (err) {
+      if (!this.disposed && this.subs === subs) { this.toast('订阅删除失败，请重试'); }
       return;
     }
-    await subs.remove(id);
+    if (this.disposed || this.subs !== subs) { return; }
     this.refreshProxyData();
     this.notifyPoolChangedSafe();
     this.refreshProxyData();
