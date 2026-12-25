@@ -193,6 +193,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       if (command.startsWith('cat /proc/') && command.endsWith('/status')) return { stdout: 'VmRSS: 4242 kB' };
       if (command === 'cat /proc/uptime') return { stdout: clock / 1000 + ' 0' };
       if (command.startsWith('hitrace --trace_begin')) return { stdout: 'OpenRecording done' };
+      if (command.startsWith('hitrace --trace_finish')) return { stdout: '2025/06/04 16:24:52 trace read done, output: ' + command.split(' ').at(-1) + '\n2025/06/04 16:24:52 Trace Closed.' };
       if (command.startsWith('cat /data/local/tmp/arkweb-stress-layout')) {
         if (calls.at(-3)?.args[3]?.endsWith('/status') || calls.at(-3)?.args[3]?.endsWith('keyEvent Back')) {
           return { stdout: JSON.stringify({ attributes: { bounds: '[0,0][1200,2600]' }, children: [{
@@ -277,7 +278,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       }
     }
   });
-  for (const kind of ['layout', 'trace', 'trace-session', 'screenshot', 'all', 'none']) {
+  for (const kind of ['layout', 'trace', 'trace-session', 'trace-ambiguous', 'screenshot', 'all', 'none']) {
     await test('required cleanup and private fault injection: ' + kind, async () => {
       const output = path.join(directory, 'fault-' + kind);
       const manifest = path.join(directory, 'apps.json');
@@ -292,6 +293,10 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
         if (kind === 'trace-session' && command.includes('trace_finish')) {
           blocked = true;
           throw Error('stop failed');
+        }
+        if (command.includes('trace_finish')) {
+          blocked = kind === 'trace-ambiguous';
+          return { stdout: blocked ? 'close failed' : 'Trace Closed.' };
         }
         if (values[2] === 'file') {
           fs.writeFileSync(path.join(options.cwd, values[5]), 'fixture');
@@ -324,7 +329,8 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
         assert.match(fs.readFileSync(path.join(output, 'report.html'), 'utf8'), /Status: blocked-cleanup/);
         assert.equal(phase.complete, false);
         assert.equal(state.finishedAt, null);
-        assert.equal(state.cleanup.failures[0].label, (kind === 'all' ? 'layout' : kind) + '-cleanup');
+        const label = kind === 'all' ? 'layout' : kind === 'trace-ambiguous' ? 'trace-session' : kind;
+        assert.equal(state.cleanup.failures[0].label, label + '-cleanup');
         assert.ok(phase.failures.some(value => value.startsWith('REQUIRED_CLEANUP_FAILED:')));
         await assert.rejects(main([...args, '--resume', output], { execute }), /Unresolved cleanup/);
       } else {

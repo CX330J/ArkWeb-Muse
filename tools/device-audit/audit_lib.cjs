@@ -895,6 +895,14 @@ async function sampleFrameMetrics(targetOrHdc, bundle, options) {
   return result;
 }
 
+function traceClosed(text, remote) {
+  if (typeof text !== 'string' || /\b(?:fail(?:ed|ure)?|errors?|denied|unable|invalid)\b/i.test(text)) return false;
+  const lines = text.split(/\r?\n/).map(line => line.trim().replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d\s+/, ''));
+  const outputs = lines.filter(line => /\boutput\s*:/i.test(line));
+  return lines.filter(line => /^Trace Closed\.?$/i.test(line)).length === 1 &&
+    (!outputs.length || (outputs.length === 1 && outputs[0].replace(/^trace read done,\s*output:\s*/i, '') === remote));
+}
+
 function bufferTimestampUs(line, targetPid) {
   if (!line.includes('H:NativeWindowFlushBuffer')) return null;
   const match = line.match(/(?:^|\s)(\d+)\.(\d{1,6}):\s+(?:tracing_mark_write|print):\s*B\|([1-9]\d*)\|H:NativeWindowFlushBuffer[ \t]*$/);
@@ -1693,6 +1701,7 @@ module.exports = {
   parseFrameTraceText,
   bufferTimestamp,
   bufferTimestampUs,
+  traceClosed,
   frameSeries,
   parseFrameTraceFile,
   summarizeIntervals,

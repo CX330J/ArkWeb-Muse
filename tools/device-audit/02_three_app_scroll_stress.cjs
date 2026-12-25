@@ -173,7 +173,7 @@ async function runOneApp(app, context) {
     tracing = false;
     try {
       const response = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
-      if (response?.ok === true) return;
+      if (response?.ok === true && lib.traceClosed(response.text, traceRemote)) return;
     } catch {
       throw new lib.AuditError('TRACE_SESSION_CLEANUP_FAILED');
     }

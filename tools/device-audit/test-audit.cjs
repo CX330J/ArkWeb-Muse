@@ -295,7 +295,7 @@ for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'sa
     if (scenario === 'faults-denied') lib.snapshotFaultlogs.mock.mockImplementation(async () => ({ supported: false }));
     fake.outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-test-'));
     fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '),
-      text: command.startsWith('rm -f ') ? '' : 'OpenRecording done' });
+      text: command.startsWith('rm -f ') ? '' : command.includes('trace_finish') ? 'Trace Closed.' : 'OpenRecording done' });
     fake.hdc.receive = async () => {};
     context.mock.method(lib, 'parseFrameTraceFile', () => ({ available: true, frames: 301, medianFps: 60,
       durationMs: scenario === 'short-window' ? 1500 : 5000, p95FrameMs: 18, p99FrameMs: scenario === 'missing-p99' ? undefined : 24,
@@ -352,7 +352,7 @@ test('throwing or ambiguous cleanup is fatal; a failed layout stops later apps a
   fake.outputDir = os.tmpdir();
   fake.hdc.tryShell = async command => {
     fake.commands.push(command);
-    return { ok: true, text: command.includes('trace_begin') ? 'OpenRecording done' : '' };
+    return { ok: true, text: command.includes('trace_begin') ? 'OpenRecording done' : command.includes('trace_finish') ? 'Trace Closed.' : '' };
   };
   lib.safeDumpLayout.mock.mockImplementationOnce(async () => { throw new lib.AuditError('REMOTE_LAYOUT_CLEANUP_FAILED'); }, 1);
   const result = await scroll.run(fake);
@@ -367,15 +367,20 @@ test('throwing or ambiguous cleanup is fatal; a failed layout stops later apps a
   assert.equal(lib.startApp.mock.callCount(), 2);
 });
 
-test('an unconfirmed trace stop is a cleanup block even when deleting the trace succeeds', async context => {
-  const fake = mockScroll(context, [conversation()], []);
-  fake.hdc.tryShell = async command => {
-    fake.commands.push(command);
-    return { ok: !command.includes('trace_finish'), text: command.includes('trace_begin') ? 'OpenRecording done' : '' };
-  };
-  await assert.rejects(scroll.runOneApp(lib.APPS.muse, fake), { code: 'TRACE_SESSION_CLEANUP_FAILED' });
-  assert.match(fake.commands.at(-1), /^rm -f .*\.trace$/);
-});
+for (const [label, response] of [['exit', { ok: false, text: 'Trace Closed.' }], ['empty', { ok: true, text: '' }],
+  ['error', { ok: true, text: 'close failed\nTrace Closed.' }], ['wrong file', { ok: true, text: 'trace read done, output: other.trace\nTrace Closed.' }]]) {
+  test('unconfirmed trace stop blocks before transfer or Home: ' + label, async context => {
+    const fake = mockScroll(context, [conversation()], []);
+    fake.hdc.tryShell = async command => {
+      fake.commands.push(command);
+      if (command.includes('trace_finish')) return response;
+      return { ok: true, text: command.includes('trace_begin') ? 'OpenRecording done' : '' };
+    };
+    await assert.rejects(scroll.runOneApp(lib.APPS.muse, fake), { code: 'TRACE_SESSION_CLEANUP_FAILED' });
+    assert.match(fake.commands.at(-1), /^rm -f .*\.trace$/);
+    assert.ok(!fake.commands.some(command => command.includes('Home')));
+  });
+}
 
 test('exit codes distinguish complete, gaps, failures and nested safety blocks', async () => {
   const success = { status: 'completed' };

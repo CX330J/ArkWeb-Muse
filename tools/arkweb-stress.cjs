@@ -520,7 +520,10 @@ async function main(args, dependencies = {}) {
                   const remote = '/data/local/tmp/' + name;
                   let trace;
                   try {
-                    try { await shell('hitrace --trace_finish -o ' + remote); }
+                    try {
+                      const response = await shell('hitrace --trace_finish -o ' + remote);
+                      if (!audit.traceClosed(response, remote)) throw Error('Unconfirmed trace stop');
+                    }
                     catch (error) { cleanupFailure('trace-session-cleanup', error); throw error; }
                     trace = await receive(remote, name);
                     sample.frames = await parseFrameTrace(trace, sample.pid);
