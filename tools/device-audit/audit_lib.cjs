@@ -843,8 +843,8 @@ function parseTraceTimestamp(line) {
 }
 
 function summarizeIntervals(stampsMs, sourceDescription) {
-  const unique = [...new Set(stampsMs)].sort((a, b) => a - b);
-  const intervals = unique.slice(1).map((value, index) => value - unique[index]);
+  const unique = [...new Set(numericValues(stampsMs).filter(value => value >= 0))].sort((a, b) => a - b);
+  const intervals = unique.slice(1).map((value, index) => Math.round((value - unique[index]) * 1000) / 1000);
   if (unique.length < 2 || intervals.length === 0) {
     return {
       available: false,
@@ -866,23 +866,21 @@ function summarizeIntervals(stampsMs, sourceDescription) {
     const bucket = Math.floor((stamp - start) / 1000);
     buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
   }
-  const fullBucketCount = Math.max(0, Math.floor((end - start) / 1000) - 1);
+  const fullBucketCount = Math.floor((end - start) / 1000);
   const bucketFps = [];
-  for (const [bucket, count] of buckets.entries()) {
-    if (bucket === 0 && fullBucketCount > 0) continue;
-    if (bucket >= fullBucketCount + 1) continue;
-    bucketFps.push(count);
+  if (fullBucketCount <= 86400) {
+    for (let index = 0; index < fullBucketCount; index++) bucketFps.push(buckets.get(index) || 0);
   }
   return {
     available: true,
     source: sourceDescription,
     frames: unique.length,
     durationMs: Math.round(end - start),
-    medianFps: bucketFps.length > 0 ? median(bucketFps) : Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
+    medianFps: bucketFps.length > 0 ? median(bucketFps) : UNAVAILABLE,
     overallFps: Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
     p95FrameMs: Math.round(percentile(intervals, 0.95) * 100) / 100,
     p99FrameMs: Math.round(percentile(intervals, 0.99) * 100) / 100,
-    maxFrameMs: Math.round(Math.max(...intervals) * 100) / 100,
+    maxFrameMs: Math.round(intervals.reduce((peak, value) => Math.max(peak, value), 0) * 100) / 100,
     longFrameCountOver50ms: intervals.filter(value => value > 50).length,
     longFrameCountOver33ms: intervals.filter(value => value > 33.34).length,
     droppedFrames: UNAVAILABLE,
@@ -1041,6 +1039,25 @@ function walkLayout(root) {
   }
   visit(root, 0, false, true);
   return entries;
+}
+
+function scrollSurface(root) {
+  if (!root) return { state: 'layout-unavailable' };
+  const visible = findNodes(root, () => true);
+  const native = visible.filter(entry => !entry.inWeb);
+  const hasLabel = pattern => native.some(entry => textOf(entry.attributes).some(label => pattern.test(label)));
+  if (hasLabel(/^(正在连接代理|代理不可用|重试连接代理|打开代理设置|代理设置)/)) return { state: 'proxy-gate' };
+  if (hasLabel(/^(正在加载网页|网页加载失败|多开账号|代理网络|高级代理|返回多开账号)/)) return { state: 'native-overlay' };
+  const surfaces = visible.filter(entry => entry.isWebRoot);
+  if (surfaces.length !== 1) return { state: 'web-surface-unconfirmed' };
+  const web = visible.filter(entry => entry.inWeb);
+  if (!web.some(entry => String(entry.attributes.scrollable) === 'true') ||
+      web.filter(entry => !entry.isWebRoot && textOf(entry.attributes).length).length < 2) return { state: 'scrollability-unconfirmed' };
+  const [left, top, right, bottom] = boundsOf(surfaces[0].attributes);
+  const viewport = boundsOf(root.attributes);
+  if (!viewport || left < 0 || top < 0 || left < viewport[0] || top < viewport[1] ||
+      right > viewport[2] || bottom > viewport[3] || bottom - top < 320) return { state: 'web-bounds-invalid' };
+  return { state: 'scrollable-web', centerX: (left + right) / 2, top, height: bottom - top };
 }
 
 function webSubtreeStats(node) {
@@ -1515,6 +1532,7 @@ module.exports = {
   isVisible,
   textOf,
   safeDumpLayout,
+  scrollSurface,
   walkLayout,
   summarizeLayout,
   layoutContainsLabel,

@@ -7,6 +7,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const lib = require('./audit_lib.cjs');
 const scroll = require('./02_three_app_scroll_stress.cjs');
+const runner = require('./run_all_audits.cjs');
 const { bundle, ability } = lib.APPS.muse;
 const parse = text => lib.parseLaunch(text, bundle, ability);
 
@@ -98,4 +99,89 @@ test('RSS peak and signed change stay scoped to the initial PID', () => {
   assert.equal(changed.rssPeak, 170);
   assert.equal(changed.rssDelta, lib.UNAVAILABLE);
   assert.equal(changed.rssEnd, lib.UNAVAILABLE);
+});
+
+function visiblePage() {
+  return {
+    attributes: { bounds: '[0,0][1200,2600]' },
+    children: [{ attributes: { type: 'Web', scrollable: 'true', bounds: '[100,200][1100,2200]' }, children: [
+      { attributes: { text: '代理设置', bounds: '[100,300][800,400]' } },
+      { attributes: { text: 'private fixture', bounds: '[100,500][700,600]' } }
+    ] }]
+  };
+}
+
+test('only one visible, bounded, populated scrollable Web surface is eligible', () => {
+  const root = visiblePage();
+  assert.deepEqual(lib.scrollSurface(root), { state: 'scrollable-web', centerX: 600, top: 200, height: 2000 });
+  const web = root.children[0];
+  root.children.push(web);
+  assert.equal(lib.scrollSurface(root).state, 'web-surface-unconfirmed');
+  root.children.pop();
+  web.attributes.bounds = '[0,0][1200,2800]';
+  assert.equal(lib.scrollSurface(root).state, 'web-bounds-invalid');
+  web.attributes.visible = false;
+  assert.equal(lib.scrollSurface(root).state, 'web-surface-unconfirmed');
+  assert.equal(lib.scrollSurface(null).state, 'layout-unavailable');
+});
+
+test('short traces never turn a partial bucket count into FPS; empty seconds stay in median', () => {
+  const short = lib.summarizeIntervals([0, 16, 32, NaN, null, 32]);
+  assert.equal(short.frames, 3);
+  assert.equal(short.medianFps, lib.UNAVAILABLE);
+  assert.equal(short.overallFps, 62.5);
+  assert.equal(lib.summarizeIntervals([0, 100, 3100]).medianFps, 0);
+  assert.equal(lib.summarizeIntervals([5.3, 55.3000000001, 105.301]).longFrameCountOver50ms, 1);
+});
+
+function mockScroll(context, pages, pids) {
+  let clock = 0;
+  const commands = [];
+  const stub = (name, method) => context.mock.method(lib, name, method);
+  context.mock.method(Date, 'now', () => clock);
+  stub('wait', async delay => { clock += delay; });
+  stub('startApp', async () => ({ ok: true, mode: 'Cold', totalTimeMs: 123 }));
+  stub('getDisplaySize', async () => ({ width: 1200, height: 2600 }));
+  stub('waitForPid', async () => '42');
+  stub('pidFor', async () => pids.shift() ?? '42');
+  stub('snapshotFaultlogs', async () => ({}));
+  stub('newFaultlogs', () => []);
+  stub('sampleMemory', async (hdc, pid) => ({ pid, rssKb: pid === '42' ? 91 : 170 }));
+  stub('sampleFrameMetrics', async () => ({ hitchCounts: lib.UNAVAILABLE }));
+  stub('safeDumpLayout', async () => ({ root: pages.length > 1 ? pages.shift() : pages[0] }));
+  const hdc = {
+    tryShell: async command => { commands.push(command); return { ok: false, text: '' }; },
+    shell: async command => { commands.push(command); }
+  };
+  return { commands, hdc, activeSeconds: 5 };
+}
+
+for (const reason of ['代理不可用', '正在加载网页…', 'opaque', 'missing']) {
+  test('no gestures, trace or successful status on ' + reason, async context => {
+    const root = visiblePage();
+    if (reason === 'opaque') root.children[0].children = [];
+    else root.children.push({ attributes: { text: reason, bounds: '[0,0][500,100]' } });
+    const fake = mockScroll(context, [reason === 'missing' ? null : root], []);
+    const record = await scroll.runOneApp(lib.APPS.muse, fake);
+    assert.deepEqual(fake.commands, []);
+    assert.equal(record.stressValid, false);
+    assert.equal(record.rafMetrics, lib.UNAVAILABLE);
+    assert.equal(record.status, reason === '代理不可用' ? 'blocked_proxy_gate' : 'blocked_page_unverified');
+    assert.equal(runner.overallStatus({ scrollStress: record }), 'completed-with-gaps');
+  });
+}
+
+test('PID change stops gestures, never issues Home and never merges restarted RSS', async context => {
+  const fake = mockScroll(context, [visiblePage()], ['43', '43', '43']);
+  const record = await scroll.runOneApp(lib.APPS.muse, fake);
+  const flings = fake.commands.filter(command => command.includes('fling'));
+  assert.equal(flings.length, record.scrollActions.flings);
+  assert.ok(flings.length >= 18);
+  assert.equal(flings[0], 'uitest uiInput fling 600 1680 600 720 5000 140');
+  assert.equal(fake.commands.some(command => /Home|trace_finish/.test(command)), false);
+  assert.equal(record.status, 'completed-with-findings');
+  assert.equal(record.processSurvived, false);
+  assert.equal(record.memoryKb.rssPeak, 91);
+  assert.equal(record.memoryKb.rssEnd, lib.UNAVAILABLE);
+  assert.ok(!JSON.stringify(record).includes('private fixture'));
 });

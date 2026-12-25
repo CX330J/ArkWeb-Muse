@@ -176,7 +176,7 @@ function overallStatus(modules) {
   const values = Object.values(modules);
   if (values.some(moduleIsBlocked)) return 'blocked_screen_locked';
   if (values.some(moduleIsFailed)) return 'completed-with-failures';
-  if (values.some(item => item && ['completed-with-gaps', 'completed-with-findings', 'partial', 'blocked_proxy_gate'].includes(item.status))) {
+  if (values.some(item => item && ['completed-with-gaps', 'completed-with-findings', 'partial', 'blocked_proxy_gate', 'blocked_page_unverified'].includes(item.status))) {
     return 'completed-with-gaps';
   }
   return 'completed';
@@ -268,6 +268,8 @@ function buildSummaryMarkdown(bundle) {
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const app of stress.apps) lines.push(summaryRowForApp(app));
     lines.push('');
+    for (const app of stress.apps) lines.push('- ' + app.app + ': ' + app.status + '; page=' + (app.pageState || lib.UNAVAILABLE));
+    lines.push('', 'Mixed content, actual scroll travel and rAF intervals are unavailable from this native trace. Review the separate page probe.', '');
     lines.push('| App | Initial mode | TotalTime ms | Home return mode | TotalTime ms | Same-PID hot return | RSS samples | RSS change kB |');
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const app of stress.apps) {

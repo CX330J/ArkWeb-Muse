@@ -51,13 +51,12 @@ function summarizeMemory(samples) {
   };
 }
 
-async function scrollBurst(hdc, screen, direction, count, velocity) {
-  const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
-  const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
-  const fromY = direction === 'down' ? height * 0.78 : height * 0.24;
-  const toY = direction === 'down' ? height * 0.22 : height * 0.76;
+async function scrollBurst(hdc, surface, direction, count, velocity, actions) {
+  const fromY = surface.top + surface.height * (direction === 'down' ? 0.74 : 0.26);
+  const toY = surface.top + surface.height * (direction === 'down' ? 0.26 : 0.74);
   for (let index = 0; index < count; index += 1) {
-    await lib.fling(hdc, width * 0.5, fromY, width * 0.5, toY, velocity || 5200, 150);
+    await lib.fling(hdc, surface.centerX, fromY, surface.centerX, toY, velocity, 140);
+    actions.flings += 1;
     await lib.wait(90);
   }
 }
@@ -77,6 +76,8 @@ async function runOneApp(app, context) {
     processSurvived: lib.UNAVAILABLE,
     memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
     frameMetrics: emptyFrameMetrics('not-collected'),
+    rafMetrics: lib.UNAVAILABLE,
+    stressValid: lib.UNAVAILABLE,
     newFaultlogs: [],
     scrollActions: { flings: 0, topCycles: 0, bottomCycles: 0, backgroundForegroundRoundTrips: 0 },
     backgroundForeground: null,
@@ -100,32 +101,23 @@ async function runOneApp(app, context) {
   }
   const screen = await lib.getDisplaySize(hdc);
   record.screen = screen;
-  const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
-  const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
   const faultsBefore = await lib.snapshotFaultlogs(hdc);
   const memorySamples = [];
   const startMemory = await lib.sampleMemory(hdc, pidStart);
   memorySamples.push(startMemory);
   const frameBefore = await lib.sampleFrameMetrics(hdc, app.bundle, { pid: pidStart, windowHint: app.windowHint });
 
-  async function proxyGatePresent() {
-    const dump = await lib.safeDumpLayout(hdc, app.bundle);
-    if (!dump.root) return false;
-    return Boolean(lib.findNodeByText(dump.root, /正在连接代理/));
+  const inspect = async () => lib.scrollSurface((await lib.safeDumpLayout(hdc, app.bundle)).root);
+  let surface = await inspect();
+  for (let attempt = 0; attempt < 4 && surface.state !== 'scrollable-web'; attempt++) {
+    await lib.wait(2000);
+    surface = await inspect();
   }
-  let proxyGate = await proxyGatePresent();
-  if (proxyGate) {
-    // Allow a normal proxy handshake to finish before judging the page.
-    for (let attempt = 0; attempt < 4 && proxyGate; attempt += 1) {
-      await lib.wait(2000);
-      proxyGate = await proxyGatePresent();
-    }
-  }
-  if (proxyGate) {
-    record.pageState = 'proxy-gate';
+  record.pageState = surface.state;
+  if (surface.state !== 'scrollable-web') {
     record.stressValid = false;
-    record.status = 'blocked_proxy_gate';
-    record.frameMetrics = emptyFrameMetrics('proxy-gate-blocks-web-conversation');
+    record.status = surface.state === 'proxy-gate' ? 'blocked_proxy_gate' : 'blocked_page_unverified';
+    record.frameMetrics = emptyFrameMetrics(surface.state);
     const endPid = await lib.pidFor(hdc, app.bundle);
     record.pidEnd = endPid || lib.UNAVAILABLE;
     record.processSurvived = Boolean(pidStart && endPid && pidStart === endPid);
@@ -135,10 +127,9 @@ async function runOneApp(app, context) {
     record.faults = { before: faultsBefore, after: faultsAfter };
     record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
     record.finishedAt = new Date().toISOString();
-    log('[' + MODULE_ID + '] ' + app.id + ' blocked_proxy_gate (no web conversation exposed)');
+    log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ': ' + surface.state);
     return record;
   }
-  record.pageState = 'web-content';
 
   let tracing = false;
   const traceName = 'muse-audit-scroll-' + app.id + '-' + randomUUID() + '.trace';
@@ -158,17 +149,14 @@ async function runOneApp(app, context) {
       // Alternate short up/down flings; every third cycle runs a full
       // top/bottom traversal burst.
       if (cycle % 3 === 0) {
-        await scrollBurst(hdc, screen, 'down', 7, 6000);
+        await scrollBurst(hdc, surface, 'down', 7, 6000, record.scrollActions);
         record.scrollActions.bottomCycles += 1;
         await lib.wait(120);
-        await scrollBurst(hdc, screen, 'up', 7, 6000);
+        await scrollBurst(hdc, surface, 'up', 7, 6000, record.scrollActions);
         record.scrollActions.topCycles += 1;
       } else {
-        await lib.fling(hdc, width * 0.5, height * 0.74, width * 0.5, height * 0.26, 5000, 140);
-        record.scrollActions.flings += 1;
-        await lib.wait(110);
-        await lib.fling(hdc, width * 0.5, height * 0.28, width * 0.5, height * 0.72, 5000, 140);
-        record.scrollActions.flings += 1;
+        await scrollBurst(hdc, surface, 'down', 1, 5000, record.scrollActions);
+        await scrollBurst(hdc, surface, 'up', 1, 5000, record.scrollActions);
       }
       if (Date.now() >= nextMemoryAt) {
         const pidNow = await lib.pidFor(hdc, app.bundle);
@@ -183,6 +171,12 @@ async function runOneApp(app, context) {
         }
         const sample = await lib.sampleMemory(hdc, pidStart);
         memorySamples.push(sample);
+        surface = await inspect();
+        if (surface.state !== 'scrollable-web') {
+          record.pageState = surface.state;
+          record.stressValid = false;
+          break;
+        }
         nextMemoryAt = Date.now() + 3000;
       }
     }
@@ -230,6 +224,7 @@ async function runOneApp(app, context) {
       }
     }
   } catch (error) {
+    record.stressValid = false;
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
     if (tracing) await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
   } finally {
@@ -239,6 +234,9 @@ async function runOneApp(app, context) {
   // One background/foreground round-trip.
   try {
     const beforePid = await lib.pidFor(hdc, app.bundle);
+    if (beforePid !== pidStart || record.stressValid === false || record.unexpectedProcessExit || record.unexpectedProcessChange) {
+      throw new lib.AuditError('ROUND_TRIP_SKIPPED', 'No stable scroll target');
+    }
     await lib.inputKey(hdc, 'Home');
     await lib.wait(2500);
     const backgroundPid = await lib.pidFor(hdc, app.bundle);
@@ -291,7 +289,7 @@ async function runOneApp(app, context) {
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
   record.status = record.newFaultlogs.length > 0 || !record.processSurvived
     ? 'completed-with-findings'
-    : (Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(launch.totalTimeMs) &&
+    : (!record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(launch.totalTimeMs) &&
        record.backgroundForeground.roundTrips && Number.isFinite(record.backgroundForeground.relaunch.totalTimeMs) &&
        Number.isFinite(record.memoryKb.rssDelta) ? 'completed' : 'completed-with-gaps');
   record.finishedAt = new Date().toISOString();
@@ -315,6 +313,7 @@ async function run(context) {
     limitations: [
       'medianFps/p95/p99/max are main-app-process buffer submission intervals during scripted scroll; they are not display or renderer FPS.',
       'droppedFrames is unavailable because the device does not expose a reliable vsync-to-app-buffer drop mapping.',
+      'A scrollable Web surface does not prove mixed content or movement. Top/bottom cycles are attempts. rAF requires a separate authorized page probe.',
       'Screenshots are intentionally not captured in this module; the loaded conversation may contain private content.'
     ]
   };
@@ -356,10 +355,10 @@ async function run(context) {
   }
   if (moduleResult.status === 'running') {
     const finished = results.filter(item => ['completed', 'completed-with-findings', 'completed-with-gaps'].includes(item.status)).length;
-    const gated = results.filter(item => item.status === 'blocked_proxy_gate').length;
+    const gated = results.filter(item => item.status === 'blocked_proxy_gate' || item.status === 'blocked_page_unverified').length;
     const withGaps = results.filter(item => item.status === 'completed-with-gaps' || item.status === 'completed-with-findings').length;
     if (gated === results.length) {
-      moduleResult.status = 'blocked_proxy_gate';
+      moduleResult.status = results.every(item => item.status === 'blocked_proxy_gate') ? 'blocked_proxy_gate' : 'blocked_page_unverified';
     } else if (finished + gated === results.length) {
       moduleResult.status = (gated > 0 || withGaps > 0) ? 'completed-with-gaps' : 'completed';
     } else {
@@ -409,7 +408,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run, summarizeMemory };
+module.exports = { id: MODULE_ID, run, runOneApp, summarizeMemory };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

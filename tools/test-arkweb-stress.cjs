@@ -116,6 +116,12 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       if (command === 'cat /proc/uptime') return { stdout: clock / 1000 + ' 0' };
       if (command.startsWith('hitrace --trace_begin')) return { stdout: 'OpenRecording done' };
       if (command.startsWith('cat /data/local/tmp/arkweb-stress-layout')) {
+        if (calls.at(-3)?.args[3]?.endsWith('/status')) {
+          return { stdout: JSON.stringify({ attributes: { bounds: '[0,0][1200,2600]' }, children: [{
+            attributes: { type: 'Web', bounds: '[0,100][1200,2500]', scrollable: true },
+            children: [200, 800].map(top => ({ attributes: { text: 'fixture', bounds: '[0,' + top + '][100,1000]' } }))
+          }] }) };
+        }
         layoutReads++;
         const nodes = layoutReads % 4 === 1 ? [{ description: '控制悬浮条，当前 M2，点击展开', bounds: '[1100,1400][1240,1530]' }] :
           layoutReads % 4 === 2 ? [{ description: '控制悬浮条已展开，再次点击打开控制中枢', bounds: '[720,1400][1240,1530]' }] :
@@ -135,6 +141,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(state.results[1].launches[0].totalTimeMs, 453);
     assert.equal(state.results[1].summary.medianHotTotalMs, 88);
     assert.equal(state.results[1].summary.peakRssKb, 4242);
+    assert.ok(calls.some(call => call.args[3] === 'uitest uiInput swipe 600 1780 600 820 900'));
     assert.equal(state.results[2].status, 'failed'); assert.equal(state.results[2].failures[0], 'LAUNCH_REJECTED');
     assert.equal(state.events.filter(event => event.type === 'intentional-cold-start').length, 2);
     assert.ok(state.events.some(event => event.type === 'scenario-complete' && event.scenario === 'capsule-proxy-panel'));

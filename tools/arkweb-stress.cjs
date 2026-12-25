@@ -223,16 +223,16 @@ async function main(args, dependencies = {}) {
       await optional('screenshot-cleanup', 'rm -f ' + remote);
     }
   };
-  const layoutNodes = async bundle => {
+  const layoutRoot = async bundle => {
     const remote = '/data/local/tmp/arkweb-stress-layout-' + crypto.randomUUID() + '.json';
     try {
       await shell('uitest dumpLayout -b ' + bundle + ' -p ' + remote);
-      const root = JSON.parse(await shell('cat ' + remote));
-      return audit.findNodes(root, entry => !entry.inWeb).map(entry => entry.attributes);
+      return JSON.parse(await shell('cat ' + remote));
     } finally {
       await optional('layout-cleanup', 'rm -f ' + remote);
     }
   };
+  const layoutNodes = async bundle => audit.findNodes(await layoutRoot(bundle), entry => !entry.inWeb).map(entry => entry.attributes);
   const clickNode = async node => {
     const center = boundsCenter(node);
     if (!center) return false;
@@ -258,7 +258,7 @@ async function main(args, dependencies = {}) {
     if (proxy && await clickNode(proxy)) {
       await pause(400);
       const panel = await layoutNodes(app.bundle);
-      success = panel.some(node => /代理网络|代理开关|代理状态/.test(nodeLabel(node)));
+      success = panel.some(node => /代理开关|代理状态|网络切换|节点列表/.test(nodeLabel(node)));
     }
     event(app, success ? 'scenario-complete' : 'scenario-unavailable', { scenario: 'capsule-proxy-panel' });
     await input('keyEvent', 'Back');
@@ -333,40 +333,48 @@ async function main(args, dependencies = {}) {
             }
             const memory = await optional('rss', 'cat /proc/' + sample.pid + '/status');
             sample.rssKb = audit.parseProcStatus(memory).rssKb;
-            const useTrace = cycle % config.traceEvery === 1 || config.traceEvery === 1;
-            let tracing = false;
-            try {
-              if (useTrace) {
-                const begin = await shell('hitrace --trace_begin -b 8192 graphic ace app');
-                tracing = /OpenRecording done/.test(begin);
-                if (!tracing) event(app, 'metric-unavailable', { metric: 'trace-start', cycle });
-              }
-              const width = app.width || 1256, height = app.height || 2760;
-              await input('swipe', Math.round(width * .7), Math.round(height * .7), Math.round(width * .7), Math.round(height * .3), 900);
-              await input('swipe', Math.round(width * .7), Math.round(height * .3), Math.round(width * .7), Math.round(height * .7), 900);
-              // Each cycle owns a fresh hitrace recording, so the trace file
-              // already bounds the motion sample. HarmonyOS simulator images
-              // deny /proc/uptime to application shells; relying on it made
-              // every otherwise-valid cycle fail with HDC_COMMAND_FAILED.
-              sample.motionRange = { start: null, end: null };
-            } finally {
-              if (tracing) {
-                const name = app.id + '-' + phase + '-' + cycle + '-' + crypto.randomUUID() + '.trace';
-                const remote = '/data/local/tmp/' + name;
-                let trace;
-                try {
-                  await shell('hitrace --trace_finish -o ' + remote);
-                  trace = await receive(remote, name);
-                  sample.frames = await parseFrameTrace(trace, sample.pid);
-                } finally {
-                  await optional('trace-cleanup', 'rm -f ' + remote);
-                  if (trace && !args.includes('--keep-traces')) fs.unlinkSync(trace);
+            const surface = audit.scrollSurface(await layoutRoot(app.bundle));
+            sample.pageState = surface.state;
+            if (surface.state !== 'scrollable-web') {
+              event(app, 'scenario-unavailable', { scenario: 'web-scroll', reason: surface.state, cycle });
+            } else {
+              const useTrace = cycle % config.traceEvery === 1 || config.traceEvery === 1;
+              let tracing = false;
+              try {
+                if (useTrace) {
+                  const begin = await shell('hitrace --trace_begin -b 8192 graphic ace app');
+                  tracing = /OpenRecording done/.test(begin);
+                  if (!tracing) event(app, 'metric-unavailable', { metric: 'trace-start', cycle });
                 }
-                if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
+                const center = Math.round(surface.centerX);
+                const low = Math.round(surface.top + surface.height * .7);
+                const high = Math.round(surface.top + surface.height * .3);
+                await input('swipe', center, low, center, high, 900);
+                await input('swipe', center, high, center, low, 900);
+                // Each cycle owns a fresh hitrace recording, so the trace file
+                // already bounds the motion sample. HarmonyOS simulator images
+                // deny /proc/uptime to application shells; relying on it made
+                // every otherwise-valid cycle fail with HDC_COMMAND_FAILED.
+                sample.motionRange = { start: null, end: null };
+              } finally {
+                if (tracing) {
+                  const name = app.id + '-' + phase + '-' + cycle + '-' + crypto.randomUUID() + '.trace';
+                  const remote = '/data/local/tmp/' + name;
+                  let trace;
+                  try {
+                    await shell('hitrace --trace_finish -o ' + remote);
+                    trace = await receive(remote, name);
+                    sample.frames = await parseFrameTrace(trace, sample.pid);
+                  } finally {
+                    await optional('trace-cleanup', 'rm -f ' + remote);
+                    if (trace && !args.includes('--keep-traces')) fs.unlinkSync(trace);
+                  }
+                  if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
+                }
               }
             }
-            if (cycle % 3 === 0) sample.capsuleProxyScenario = await capsuleCycle(app);
-            if (cycle % 4 === 0) {
+            if (surface.state === 'scrollable-web' && cycle % 3 === 0) sample.capsuleProxyScenario = await capsuleCycle(app);
+            if (surface.state === 'scrollable-web' && cycle % 4 === 0) {
               await input('keyEvent', 'Home'); await pause(2000);
               sample.relaunch = await launch(app);
               await pause(1500);
@@ -409,7 +417,8 @@ async function main(args, dependencies = {}) {
         const summary = summarize(result.samples);
         result.status = result.failures.length ? 'completed-with-failures' :
           (started.mode !== 'Cold' || !Number.isFinite(started.totalTimeMs) || !summary.hotSamples || !summary.rssSamples ||
-           !summary.frameTraceSamples || !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
+           result.samples.some(sample => sample.pageState !== 'scrollable-web') || !summary.frameTraceSamples ||
+           !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
       } catch (error) {
         const code = errorCode(error); result.failures.push(code); result.status = 'failed';
         if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;
