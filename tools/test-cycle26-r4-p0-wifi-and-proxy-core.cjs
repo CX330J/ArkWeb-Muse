@@ -126,10 +126,10 @@ function subscriptions(...ids) {
 }
 test('P1-2 removed provider cannot write YAML or parsed cache from a late response', async () => {
   const subs = subscriptions('one');
-  const late = deferred();
-  SubscriptionLoader.fetchAndParse = () => late.promise;
+  const late = deferred(), started = deferred();
+  SubscriptionLoader.fetchAndParse = () => { started.resolve(); return late.promise; };
   const task = subs.refreshSubscription('one');
-  await ticks();
+  await started.promise;
   await subs.remove('one');
   late.resolve(response('stale'));
   assert.equal((await task).ok, false);
@@ -140,11 +140,11 @@ test('P1-2 removed provider cannot write YAML or parsed cache from a late respon
 });
 test('P1-2 latest request wins and queued batch items cannot revive a removed provider', async () => {
   const subs = subscriptions('one', 'two', 'three');
-  const late = deferred();
+  const late = deferred(), started = deferred();
   let calls = 0;
-  SubscriptionLoader.fetchAndParse = async () => ++calls === 1 ? late.promise : response('fresh' + calls);
+  SubscriptionLoader.fetchAndParse = async () => { started.resolve(); return ++calls === 1 ? late.promise : response('fresh' + calls); };
   const batch = subs.refreshAllSubscriptions(1);
-  await ticks();
+  await started.promise;
   await subs.remove('two');
   assert.ok((await subs.refreshSubscription('one')).ok);
   assert.ok((await subs.refreshSubscription('three')).ok);
@@ -158,12 +158,12 @@ test('P1-2 latest request wins and queued batch items cannot revive a removed pr
 });
 test('P1-2 deletion after atomic rename and before the cache continuation stays final', async () => {
   const subs = subscriptions('one');
-  const gate = deferred();
+  const gate = deferred(), written = deferred();
   const write = subs.writeRawYaml.bind(subs);
-  subs.writeRawYaml = async (...args) => { const ok = await write(...args); await gate.promise; return ok; };
+  subs.writeRawYaml = async (...args) => { const ok = await write(...args); written.resolve(ok); await gate.promise; return ok; };
   SubscriptionLoader.fetchAndParse = async () => response('will-delete');
   const task = subs.refreshSubscription('one');
-  await ticks();
+  assert.equal(await written.promise, true);
   assert.ok(disk.has(subs.cachePath('one')));
   await subs.remove('one');
   gate.resolve();
