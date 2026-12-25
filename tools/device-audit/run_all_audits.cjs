@@ -263,7 +263,9 @@ function buildSummaryMarkdown(bundle) {
       lines.push('- Back-chain checks passed: ' + String(summary.backChainPasses !== undefined ? summary.backChainPasses : '—') + '/' + String(summary.backChainChecks !== undefined ? summary.backChainChecks : '—'));
       lines.push('- Overlap detected: ' + String(summary.transitionsWithOverlap !== undefined ? summary.transitionsWithOverlap : '—') +
         '; overlap unavailable (web surface): ' + String(summary.transitionsOverlapUnavailable !== undefined ? summary.transitionsOverlapUnavailable : '—'));
-      lines.push('- Blank/white flash frames: ' + String(summary.blankOrWhiteFlashFramesTotal !== undefined ? summary.blankOrWhiteFlashFramesTotal : '—') +
+      lines.push('- Visual coverage: ' + (summary.analyzedFrames ?? '—') + '/' + (summary.expectedFrames ?? '—') +
+        '; missing frames: ' + (summary.missingFrames ?? '—') + '; missing transitions: ' + (summary.visualChecksMissing ?? '—'));
+      lines.push('- Blank/white flash frames: ' + String(summary.missingFrames === 0 ? summary.blankOrWhiteFlashFramesTotal : lib.UNAVAILABLE) +
         '; bounds jumps: ' + String(summary.boundsJumpTotal !== undefined ? summary.boundsJumpTotal : '—'));
       lines.push('- Controls exercised: ' + String(summary.controlsExercised !== undefined ? summary.controlsExercised : '—') +
         '; state changed: ' + String(summary.controlsStateChanged !== undefined ? summary.controlsStateChanged : '—'));

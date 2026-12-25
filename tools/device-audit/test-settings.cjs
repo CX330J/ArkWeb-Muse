@@ -28,6 +28,11 @@ test('missing image and geometry checks are not zero incidents', () => {
   assert.equal(summary.blankOrWhiteFlashFramesTotal, lib.UNAVAILABLE);
   assert.equal(summary.boundsJumpTotal, lib.UNAVAILABLE);
   assert.equal(summary.controlsExercised, 0);
+  const measured = { visualFrameCount: 4, visualFrameSamples: [{}, {}, {}, {}], blankOrWhiteFlashFrames: 0 };
+  const partial = settings.summarizeResult({ transitions: [measured, { blankOrWhiteFlashFrames: 0 }] });
+  assert.equal(partial.blankOrWhiteFlashFramesTotal, lib.UNAVAILABLE);
+  assert.deepEqual([partial.analyzedFrames, partial.expectedFrames, partial.missingFrames, partial.visualChecksMissing], [4, 8, 4, 1]);
+  assert.equal(settings.summarizeResult({ transitions: [measured] }).blankOrWhiteFlashFramesTotal, 0);
 });
 
 async function replay(context, problem = '') {
@@ -49,8 +54,10 @@ async function replay(context, problem = '') {
       node((drawers[3] ? '收起' : '展开') + '节点列表，共2个节点', 800),
       ...(drawers[3] ? [node('搜索节点', 850), node('仅看可用', 900)] : [])]);
     const label = ['设置', '通用', '隐私', '正文不应序列化'][depth];
+    const heading = problem === 'wrong-return' && backs > 0 || problem === 'wrong-destination' && depth === 3 ? '关于' : ['', '设置', '通用', '隐私'][depth];
     const children = [node(label, 0, { clickable: problem !== 'plain-text' }),
-      ...Array.from({ length: depth }, () => node('正文不应序列化', 100))];
+      node(heading, 100, { role: 'heading', clickable: false }),
+      ...Array.from({ length: problem === 'same-geometry' ? 1 : depth }, () => node('正文不应序列化', 100))];
     return tree([node('', 0, { type: 'Web' }, children), node('控制悬浮条', 100)]);
   };
   context.mock.method(Date, 'now', () => clock);
@@ -61,7 +68,8 @@ async function replay(context, problem = '') {
   context.mock.method(lib, 'snapshotFaultlogs', async () => ({}));
   context.mock.method(lib, 'newFaultlogs', () => []);
   context.mock.method(lib, 'safeDumpLayout', async () => ({ root: layout() }));
-  context.mock.method(lib, 'captureVisualTransition', async () => ({ blankOrWhiteFlashFrames: 0, visualSettleMs: lib.UNAVAILABLE }));
+  context.mock.method(lib, 'captureVisualTransition', async () => ({ blankOrWhiteFlashFrames: 0, frameCount: 4,
+    frameSamples: [{}, {}, {}, {}], visualSettleMs: lib.UNAVAILABLE }));
   context.mock.method(lib, 'doubleTapCapsule', async () => { page = 'accounts'; return { ok: true, tapAt: clock }; });
   context.mock.method(lib, 'inputKey', async () => { backs++; if (problem !== 'back') depth--; });
   context.mock.method(lib, 'clickNode', async (hdc, entry) => {
@@ -175,12 +183,19 @@ test('three distinct Web levels and two native levels, four returns and four res
   assert.equal(result.settings.nativeTrack.hubClosed, true);
 });
 
-for (const problem of ['noop', 'plain-text', 'back']) {
+test('different allowlisted pages can share identical geometry', async context => {
+  const { result } = await replay(context, 'same-geometry');
+  assert.equal(result.settings.webTrack.status, 'reached-3');
+  assert.equal(result.summary.backChainPasses, 4);
+});
+
+for (const problem of ['noop', 'plain-text', 'back', 'wrong-destination', 'wrong-return']) {
   test('no fabricated Web success or blind back chain: ' + problem, async context => {
     const { result, backs } = await replay(context, problem);
     assert.equal(result.status, 'completed-with-gaps');
     assert.equal(result.summary.backChainPasses, 1);
-    assert.equal(backs, problem === 'back' ? 1 : 0);
+    assert.notEqual(result.settings.webTrack.status, 'reached-3');
+    assert.equal(backs, ['back', 'wrong-return'].includes(problem) ? 1 : 0);
     assert.ok(result.gaps.includes('back-chain'));
   });
 }

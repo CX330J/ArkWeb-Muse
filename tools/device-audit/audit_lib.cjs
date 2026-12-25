@@ -1514,9 +1514,11 @@ function cleanupFrames(files) {
 /* Transition capture                                                  */
 /* ------------------------------------------------------------------ */
 
+const FRAME_TIMES = Object.freeze([120, 340, 700, 1300]);
+
 async function captureVisualTransition(hdc, options) {
   const settings = options || {};
-  const targetTimes = settings.sampleTimesMs || [120, 340, 700, 1300];
+  const targetTimes = settings.sampleTimesMs || FRAME_TIMES;
   assertExternalOutput(settings.tmpDir);
   const tmpDir = ensureDir(settings.tmpDir);
   const prefix = 'muse-audit-' + crypto.randomUUID();
@@ -1547,6 +1549,7 @@ module.exports = {
   APPS,
   APP_ORDER,
   MUSE_DRAWERS,
+  FRAME_TIMES,
   UNAVAILABLE,
   runtimeAlias,
   AuditError,

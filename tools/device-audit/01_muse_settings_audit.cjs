@@ -35,13 +35,25 @@ function webAction(root, label) {
 }
 
 function navigationObserved(transition) {
-  return transition.status === 'settled' && Boolean(transition.geometryDigestBefore && transition.geometryDigestAfter) &&
-    transition.geometryDigestAfter !== transition.geometryDigestBefore;
+  return transition.status === 'settled';
+}
+
+function webAnchors(root) {
+  const labels = [...SETTINGS_ENTRY_LABELS, ...SETTINGS_CHILD_LABELS];
+  const headings = lib.findNodes(root, entry => entry.inWeb && /^(heading|h[1-6])$/i.test(entry.attributes.role || entry.attributes.type))
+    .flatMap(entry => lib.textOf(entry.attributes).filter(label => labels.includes(label))).sort();
+  const actions = labels.filter(label => webAction(root, label));
+  return { headings, actions, signature: JSON.stringify([headings, actions]) };
 }
 
 function summarizeResult(result) {
   const transitions = result.transitions || [];
-  const blanks = lib.numericValues(transitions.map(item => item.blankOrWhiteFlashFrames));
+  const expectedFrames = transitions.length * lib.FRAME_TIMES.length;
+  const valid = transitions.filter(item => item.visualFrameCount === lib.FRAME_TIMES.length &&
+    item.visualFrameSamples?.length === item.visualFrameCount && Number.isInteger(item.blankOrWhiteFlashFrames) &&
+    item.blankOrWhiteFlashFrames >= 0 && item.blankOrWhiteFlashFrames <= item.visualFrameCount);
+  const blanks = valid.map(item => item.blankOrWhiteFlashFrames);
+  const analyzedFrames = valid.length * lib.FRAME_TIMES.length;
   const jumps = lib.numericValues(transitions.map(item => item.boundsJumpCount));
   const overlapTrue = transitions.filter(item => item.layoutOverlapDetected === true).length;
   const overlapUnavailable = transitions.filter(item => item.layoutOverlapDetected === lib.UNAVAILABLE).length;
@@ -50,7 +62,9 @@ function summarizeResult(result) {
     transitionsWithOverlap: overlapTrue,
     transitionsOverlapUnavailable: overlapUnavailable,
     visualChecks: blanks.length,
-    blankOrWhiteFlashFramesTotal: blanks.length ? blanks.reduce((sum, count) => sum + count) : lib.UNAVAILABLE,
+    visualChecksMissing: transitions.length - blanks.length,
+    expectedFrames, analyzedFrames, missingFrames: expectedFrames - analyzedFrames,
+    blankOrWhiteFlashFramesTotal: blanks.length && analyzedFrames === expectedFrames ? blanks.reduce((sum, count) => sum + count) : lib.UNAVAILABLE,
     boundsJumpTotal: jumps.length ? jumps.reduce((sum, count) => sum + count) : lib.UNAVAILABLE,
     settingsLevelsReached: Math.max(
       (result.settings && result.settings.webTrack && result.settings.webTrack.levelsReached) || 0,
@@ -208,7 +222,8 @@ async function run(context) {
       const jumps = lib.countBoundsJumps(after.summary, second.summary);
       entry.boundsJumpCount = jumps.count;
       entry.boundsJumpDetails = jumps.details;
-      if (after.summary.geometryDigest !== second.summary.geometryDigest) entry.status = 'unstable-layout';
+      if (after.summary.geometryDigest !== second.summary.geometryDigest ||
+          (entry.track === 'web' && webAnchors(after.root).signature !== webAnchors(second.root).signature)) entry.status = 'unstable-layout';
       after = second;
     } else {
       entry.boundsJumpCount = lib.UNAVAILABLE;
@@ -299,6 +314,7 @@ async function run(context) {
   try {
     const track = result.settings.webTrack;
     const digests = [result.baselineDigest];
+    const anchors = [webAnchors(last.root).signature];
     const used = new Set();
     for (let depth = 1; depth <= 3; depth += 1) {
       const labels = depth === 1 ? SETTINGS_ENTRY_LABELS : SETTINGS_CHILD_LABELS;
@@ -307,24 +323,32 @@ async function run(context) {
       const transition = await transitionTo('settings-web-level-' + depth, webAction(last.root, label), {
         fromLevel: depth === 1 ? 'app-main' : 'settings-l' + (depth - 1), toLevel: 'settings-l' + depth, track: 'web'
       });
-      if (!navigationObserved(transition) || digests.includes(transition.geometryDigestAfter) ||
-          !transition.webSurfaceAfter || webAction(last.root, label)) break;
+      if (!navigationObserved(transition) || transition.webSurfaceAfter !== 1 || !last) break;
+      const target = webAnchors(last.root);
+      if (target.headings.length !== 1 || target.headings[0] !== label || target.actions.includes(label) ||
+          anchors.includes(target.signature)) break;
+      anchors.push(target.signature);
       track.levelsReached = depth;
       used.add(label);
       digests.push(transition.geometryDigestAfter);
     }
-    track.status = track.levelsReached ? 'reached-' + track.levelsReached : 'entry-not-confirmed';
-    for (let depth = track.levelsReached; depth >= 1 && last?.summary.geometryDigest === digests[depth]; depth -= 1) {
+    let verifiedReturns = 0;
+    for (let depth = track.levelsReached; depth >= 1 && last && webAnchors(last.root).signature === anchors[depth]; depth -= 1) {
       const back = await pressBackAndCapture('settings-web-back-' + depth, {
         track: 'web', fromLevel: 'settings-l' + depth, toLevel: depth === 1 ? 'app-main' : 'settings-l' + (depth - 1)
       });
-      const returned = navigationObserved(back) ? back.geometryDigestAfter === digests[depth - 1] : lib.UNAVAILABLE;
+      const returned = navigationObserved(back) && last && back.webSurfaceAfter === 1 ?
+        webAnchors(last.root).signature === anchors[depth - 1] : lib.UNAVAILABLE;
       result.settings.backChain.push({
-        depth, transitionId: back.id, returnedToPreviousLevel: returned, method: 'layout-digest',
+        depth, transitionId: back.id, returnedToPreviousLevel: returned, method: 'allowlisted-heading-and-actions',
         expectedDigest: digests[depth - 1], actualDigest: back.geometryDigestAfter || lib.UNAVAILABLE
       });
       if (returned !== true) break;
+      verifiedReturns++;
     }
+    track.verifiedReturns = verifiedReturns;
+    track.status = verifiedReturns !== track.levelsReached ? 'return-unconfirmed' :
+      track.levelsReached ? 'reached-' + track.levelsReached : 'entry-not-confirmed';
   } catch (error) {
     result.settings.webTrack.status = 'failed';
     plainFailure('settings-web-track', error);
@@ -346,6 +370,7 @@ async function run(context) {
     let hubVisible = Boolean(last && last.root && lib.findNodeByText(last.root, /^多开账号$|^代理网络$|^高级代理$/));
     if (!hubVisible && capsuleEntry) {
       const tap = await lib.doubleTapCapsule(hdc, capsuleEntry);
+      const visual = await lib.captureVisualTransition(hdc, { tapAtMs: tap.tapAt, tmpDir: path.join(outputDir, '.frames', MODULE_ID + '-pill'), keepFrames });
       await lib.wait(1000);
       await rememberState();
       hubVisible = Boolean(last && last.root && lib.findNodeByText(last.root, /^多开账号$|^代理网络$|^高级代理$/));
@@ -360,7 +385,9 @@ async function run(context) {
         tapToSettleMethod: 'quick-double-tap',
         layoutOverlapDetected: 'not-applicable',
         layoutOverlapEvidence: { reason: 'capsule toggle, not a level navigation' },
-        blankOrWhiteFlashFrames: lib.UNAVAILABLE,
+        blankOrWhiteFlashFrames: visual.blankOrWhiteFlashFrames,
+        visualFrameCount: visual.frameCount,
+        visualFrameSamples: visual.frameSamples,
         boundsJumpCount: lib.UNAVAILABLE
       });
     }
@@ -480,7 +507,7 @@ async function run(context) {
   if (result.transitions.some(item => item.status !== 'settled')) gaps.push('unsettled');
   if (result.transitions.some(item => item.layoutOverlapDetected === true || item.blankOrWhiteFlashFrames > 0 || item.boundsJumpCount > 0)) gaps.push('visual-findings');
   if (result.faults.newFaultlogs.length) gaps.push('faultlogs');
-  if (result.transitions.some(item => item.track !== 'pill' && !Number.isFinite(item.blankOrWhiteFlashFrames))) gaps.push('visual-samples');
+  if (summarizeResult(result).visualChecksMissing) gaps.push('visual-samples');
   result.gaps = gaps;
   result.status = result.failures.length > 0 || gaps.length > 0 ? 'completed-with-gaps' : 'completed';
   result.finishedAt = new Date().toISOString();
