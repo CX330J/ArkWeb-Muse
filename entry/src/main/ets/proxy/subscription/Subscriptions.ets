@@ -835,6 +835,7 @@ export class Subscriptions {
   private enabledPoolBuildCount: number = 0;
   private enabledPoolHitCount: number = 0;
   private initialized: boolean = false;
+  private initializing: Promise<void> | null = null;
 
   /**
    * The optional 4th `vault` argument keeps every existing 3-argument call
@@ -850,10 +851,17 @@ export class Subscriptions {
   }
 
   /** Load registry from preferences (idempotent). */
-  async init(): Promise<void> {
-    if (this.initialized) {
-      return;
+  init(): Promise<void> {
+    if (this.initialized) { return Promise.resolve(); }
+    if (this.initializing === null) {
+      this.initializing = this.loadRegistry().finally((): void => {
+        this.initializing = null;
+      });
     }
+    return this.initializing;
+  }
+
+  private async loadRegistry(): Promise<void> {
     const prefs: IPreferencesStore | null = this.prefs;
     if (prefs === null) {
       this.initialized = true;
@@ -863,8 +871,9 @@ export class Subscriptions {
       const raw: string = prefs.getString(KEY_REGISTRY, '[]');
       this.records = this.parseRegistry(raw);
       this.activeId = prefs.getString(KEY_ACTIVE_ID, '');
-      if (this.activeId.length === 0 && this.records.length > 0) {
-        this.activeId = this.records[0].id;
+      if (!this.records.some((record: SubscriptionRecord): boolean => record.id === this.activeId)) {
+        if (this.activeId.length > 0 && this.records.length > 0) { this.registryFailureAt = Date.now(); }
+        this.activeId = this.records.length > 0 ? this.records[0].id : '';
       }
       // P0-1: upgrade-path migration. Records written by pre-HUKS builds
       // carry the FULL subscription URL in plaintext. Encrypt them now and

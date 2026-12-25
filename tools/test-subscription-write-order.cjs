@@ -254,6 +254,49 @@ test('registry and active ID settle together even when either key rejects first'
     assert.equal((await refresh).registrySaveFailed, true);
   }
 });
+test('cold callers share one migration and a late cipher cannot outlive its removed subscription', async () => {
+  const pending = deferred();
+  const persisted = new Map([[KEY_REGISTRY, JSON.stringify(subscriptions('A', 'B').list())], [KEY_ACTIVE_ID, 'A']]);
+  let reads = 0;
+  let encryptions = 0;
+  let writes = 0;
+  const prefs = {
+    getString(key, fallback) { reads++; return persisted.get(key) ?? fallback; },
+    async putStringDurable(key, value) { writes++; persisted.set(key, value); }
+  };
+  const subs = new Subscriptions(prefs, '/offline', log, { async encryptString() {
+    if (++encryptions === 1) await pending.promise;
+    return 'fixture-cipher';
+  } });
+  const startup = subs.init();
+  const removal = subs.remove('A');
+  const duplicate = subs.remove('A');
+  await settle();
+  assert.deepEqual([reads, encryptions, writes], [2, 1, 0]);
+  pending.resolve();
+  await Promise.all([startup, removal, duplicate]);
+  assert.deepEqual([reads, encryptions, writes], [2, 2, 4]);
+  assert.equal(subs.hasRefreshableSource('A'), false);
+  assert.equal(subs.encryptedUrls.has('A'), false);
+  assert.equal(subs.pendingRemovals.size, 0);
+  await assertRestored(subs, persisted, ['B'], 'B');
+});
+test('cold start normalizes an orphan active id without overwriting an unreadable registry', async () => {
+  for (const raw of [JSON.stringify(subscriptions('B').list()), '[]', '{']) {
+    const persisted = new Map([[KEY_REGISTRY, raw], [KEY_ACTIVE_ID, 'A']]);
+    const subs = new Subscriptions({
+      getString: (key, fallback) => persisted.get(key) ?? fallback,
+      async putStringDurable(key, value) { persisted.set(key, value); }
+    }, '/offline', log);
+    await subs.init();
+    const hasRecord = subs.list().length !== 0;
+    assert.equal(subs.getActiveId(), hasRecord ? 'B' : '');
+    assert.equal(subs.registrySavePending, hasRecord);
+    assert.equal(await subs.retryPendingRegistrySave(), true);
+    if (hasRecord) await assertRestored(subs, persisted, ['B'], 'B');
+    else assert.equal(persisted.get(KEY_REGISTRY), raw);
+  }
+});
 test('queued refreshes cannot undo a later activation on the real preference pump', async () => {
   const { subs, snapshots, release, persisted } = await heldRegistry('A', 'B');
   const first = subs.refreshSubscription('A');
