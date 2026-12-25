@@ -42,6 +42,11 @@ const MUSE_DRAWERS = Object.freeze({
 
 const UNAVAILABLE = 'unavailable';
 
+function runtimeAlias(target, runId) {
+  if (!target || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(runId)) throw new AuditError('INVALID_RUN_ID');
+  return 'device-' + crypto.createHmac('sha256', runId).update(String(target)).digest('hex').slice(0, 16);
+}
+
 class AuditError extends Error {
   constructor(code, message, details) {
     super(message);
@@ -1543,6 +1548,7 @@ module.exports = {
   APP_ORDER,
   MUSE_DRAWERS,
   UNAVAILABLE,
+  runtimeAlias,
   AuditError,
   wait,
   option,

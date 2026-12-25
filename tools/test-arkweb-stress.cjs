@@ -14,12 +14,13 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const record = structuredFault({ id: 'muse', bundle: 'com.example.muse' }, 'fault-name-with-private-id',
       'Timestamp: 2026-12-25T12:00:00Z\nVersionCode: 12\nModule name: private.module\nReason: private reason\nPid: 44\nForeground: true\nProcess life time: 99 ms');
     assert.deepEqual(record, {
-      app: 'muse', bundle: 'com.example.muse', fault: 'fault-235801d9875d0c8a', timestampPresent: true,
+      app: 'muse', bundle: 'com.example.muse', category: 'unknown', fault: 'fault-235801d9875d0c8a', timestampPresent: true,
       versionCode: 12, pid: 44, foreground: 'true', processLifetimeMs: 99, reasonPresent: true, modulePresent: true
     });
     assert.equal(JSON.stringify(record).includes('private.module'), false);
     assert.equal(JSON.stringify(record).includes('private reason'), false);
-    assert.notEqual(runtimeAlias('127.0.0.1:5555'), '127.0.0.1:5555');
+    const alias = () => runtimeAlias('fake-device', require('node:crypto').randomUUID());
+    assert.notEqual(alias(), alias());
   });
   await test('trace selects one main process and motion range without counting VSync or renderers', async () => {
     const file = path.join(directory, 'trace.txt');
@@ -75,7 +76,9 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(configuration(['--device', 'test']).referenceMinutes, 0);
     for (const args of [[], ['--device', 'test', '--minutes', 'Infinity'], ['--device', 'test', '--rounds', '1.5'],
       ['--device', 'test', '--trace-every', '0'], ['--device', 'test', '--apps', 'muse,muse']]) assert.throws(() => configuration(args));
-    const state = { schema: 2, ...config, device: runtimeAlias(config.device), manifestHash: 'hash' }; validateResume(state, config, 'hash');
+    const runId = require('node:crypto').randomUUID();
+    const state = { schema: 3, runId, ...config, device: runtimeAlias(config.device, runId), manifestHash: 'hash' }; validateResume(state, config, 'hash');
+    assert.throws(() => validateResume(state, { ...config, device: 'other' }, 'hash'), /device/);
     assert.throws(() => validateResume(state, { ...config, traceEvery: 2 }, 'hash'), /Resume parameter/);
     assert.throws(() => validateResume(state, { ...config, apps: ['muse', 'gemini'] }, 'hash'), /workload changed/);
     assert.throws(() => validateResume({ ...state, schema: 1 }, config, 'hash'), /schema/);
@@ -197,6 +200,57 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.ok(finished.results[1].elapsedMs >= 60000 && finished.results[1].elapsedMs < 75000);
     assert.equal(finished.results[1].samples.filter(sample => sample.cycle === 4).length, 1, 'resume must continue the sample sequence');
   });
+  for (const kind of ['layout', 'trace', 'screenshot', 'all', 'none']) {
+    await test('required cleanup and private fault injection: ' + kind, async () => {
+      const output = path.join(directory, 'fault-' + kind);
+      const manifest = path.join(directory, 'apps.json');
+      const args = ['--manifest', manifest, '--apps', 'healthy', '--minutes', '0.1', '--device', 'private-device', '--keep-failure-screenshots'];
+      let clock = 0;
+      let lists = 0;
+      const execute = async (program, values, options) => {
+        const command = values[3];
+        if (values[2] === 'file') {
+          fs.writeFileSync(path.join(options.cwd, values[5]), 'fixture');
+        }
+        if (command.startsWith('rm -f ')) {
+          const type = command.endsWith('.json') ? 'layout' : command.endsWith('.trace') ? 'trace' : 'screenshot';
+          if (kind === 'all' || kind === type) return { stdout: 'rm: operation not permitted' };
+        }
+        if (command.startsWith('ls ')) return { stdout: lists++ ? 'jscrash-test.healthy-private-marker.log' : '' };
+        if (command.startsWith('head ')) return { stdout: 'Reason: private-marker\nModule name: private-marker\nPid: 321\nVersionCode: 2private-marker' };
+        if (command.startsWith('bm dump')) return { stdout: '{"versionCode":1}' };
+        if (command.startsWith('aa start')) return { stdout: 'BundleName: test.healthy\nAbilityName: EntryAbility\nStartMode: Cold\nTotalTime: 200' };
+        if (command.startsWith('pidof')) return { stdout: '321' };
+        if (command.startsWith('hitrace --trace_begin')) return { stdout: 'OpenRecording done' };
+        if (command.startsWith('cat /data/local/tmp/')) return { stdout: JSON.stringify({ attributes: { bounds: '[0,0][600,900]' }, children: [{
+          attributes: { type: 'Web', scrollable: true, bounds: '[0,0][600,900]' },
+          children: [1, 2].map(index => ({ attributes: { text: 'private-marker', bounds: `[0,${index}][50,50]` } }))
+        }] }) };
+        return { stdout: 'OK' };
+      };
+      const state = await main([...args, '--output', output], { execute, now: () => clock, wait: async delay => { clock += delay; } });
+      const phase = state.results[0];
+      if (kind !== 'none') {
+        assert.equal(phase.status, 'blocked-cleanup');
+        assert.equal(phase.complete, false);
+        assert.equal(state.finishedAt, null);
+        assert.equal(state.cleanup.failures[0].label, (kind === 'all' ? 'layout' : kind) + '-cleanup');
+        assert.ok(phase.failures.some(value => value.startsWith('REQUIRED_CLEANUP_FAILED:')));
+        await assert.rejects(main([...args, '--resume', output], { execute }), /Unresolved cleanup/);
+      } else {
+        assert.equal(state.cleanup.complete, true);
+        const fault = JSON.parse(fs.readFileSync(path.join(output, 'faults.txt'), 'utf8'));
+        assert.equal(fault.category, 'jscrash');
+        assert.equal(fault.pid, 321);
+        assert.equal(fault.versionCode, null);
+      }
+      for (const file of fs.readdirSync(output)) {
+        assert.ok(!file.endsWith('.trace'));
+        assert.doesNotMatch(fs.readFileSync(path.join(output, file), 'utf8'), /private-(device|marker)/);
+      }
+      await assert.rejects(main([...args.map(value => value === 'private-device' ? 'other-device' : value), '--resume', output], { execute }), /device/);
+    });
+  }
   await test('report displays metric bounds and escapes values', () => {
     const state = { results: [{ app: '<example>', phase: 'reference', round: 1, status: 'completed', elapsedMs: 1000, budgetMs: 1000, samples: [], failures: [] }] };
     writeReports(directory, state); const html = fs.readFileSync(path.join(directory, 'report.html'), 'utf8');

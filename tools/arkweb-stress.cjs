@@ -17,25 +17,26 @@ const option = (args, name, fallback) => args.includes('--' + name) ? args[args.
 const { percentile, numericValues } = audit;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const peak = values => values.length ? values.reduce((highest, value) => Math.max(highest, value)) : null;
-const errorCode = error => String(error.code || error.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
-const runtimeAlias = value => 'device-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
+const errorCode = error => /^(HDC_COMMAND_FAILED|APP_NOT_INSTALLED|BUILD_CHANGED|LAUNCH_REJECTED|LAUNCH_PROCESS_MISSING|PROCESS_RECOVERY_FAILED|REQUIRED_CLEANUP_FAILED|EACCES|EBUSY|ENOENT|EPERM|ENOSPC|ETIMEDOUT)$/.test(error?.code) ? error.code : 'COMMAND_ERROR';
+const { runtimeAlias } = audit;
 const faultAlias = value => 'fault-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
 
 function structuredFault(app, fault, header) {
   const source = String(header || '');
   const number = pattern => {
     const match = source.match(pattern);
-    return match ? Number(match[1]) : null;
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null;
   };
   return {
     app: app.id,
     bundle: app.bundle,
     fault: faultAlias(fault),
+    category: fault.match(/^(cppcrash|jscrash|appfreeze|sysfreeze|processfreeze|fdsan|hisysevent)-/)?.[1] || 'unknown',
     timestampPresent: /^Timestamp:\s*\S+/m.test(source),
-    versionCode: number(/^VersionCode:\s*(\d+)/m),
-    pid: number(/^Pid:\s*(\d+)/m),
-    foreground: (source.match(/^Foreground:\s*(true|false)/mi)?.[1] || '').toLowerCase() || null,
-    processLifetimeMs: number(/^Process life time:\s*(\d+)\s*ms/m),
+    versionCode: number(/^VersionCode:[ \t]*(\d+)[ \t]*$/m),
+    pid: number(/^Pid:[ \t]*(\d+)[ \t]*$/m),
+    foreground: (source.match(/^Foreground:[ \t]*(true|false)[ \t]*$/mi)?.[1] || '').toLowerCase() || null,
+    processLifetimeMs: number(/^Process life time:[ \t]*(\d+)[ \t]*ms[ \t]*$/m),
     reasonPresent: /^Reason:\s*\S+/m.test(source),
     modulePresent: /^Module name:\s*\S+/m.test(source)
   };
@@ -75,9 +76,9 @@ function configuration(args) {
 }
 
 function validateResume(state, config, manifestHash) {
-  if (state.schema !== 2) throw Error('Unsupported checkpoint schema; use a new output directory');
+  if (state.schema !== 3) throw Error('Unsupported checkpoint schema; use a new output directory');
   for (const key of ['device', 'minutes', 'referenceMinutes', 'rounds', 'traceEvery']) {
-    const expected = key === 'device' ? runtimeAlias(config.device) : config[key];
+    const expected = key === 'device' ? runtimeAlias(config.device, state.runId) : config[key];
     if (state[key] !== expected) throw Error('Resume parameter changed: ' + key);
   }
   if (JSON.stringify(state.apps) !== JSON.stringify(config.apps) || state.manifestHash !== manifestHash) throw Error('Resume workload changed');
@@ -180,7 +181,7 @@ async function main(args, dependencies = {}) {
   const manifestFile = path.resolve(option(args, 'manifest', path.join(__dirname, 'arkweb-test-apps.json')));
   const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
   const apps = config.apps.map(id => manifest.apps.find(app => app.id === id));
-  if (apps.some(app => !app)) throw Error('Unknown application');
+  if (apps.some(app => !app || !/^[A-Za-z0-9_.]+$/.test(app.bundle) || !/^[A-Za-z0-9_.]+$/.test(app.ability))) throw Error('Unknown application');
   const manifestHash = crypto.createHash('sha256').update(JSON.stringify(apps)).digest('hex');
   const resume = option(args, 'resume', '');
   const output = path.resolve(resume || option(args, 'output', path.join(require('node:os').tmpdir(), 'arkweb-stress', new Date().toISOString().replace(/[:.]/g, '-'))));
@@ -189,13 +190,15 @@ async function main(args, dependencies = {}) {
   const checkpoint = path.join(output, 'checkpoint.json');
   if (resume && !fs.existsSync(checkpoint)) throw Error('Resume checkpoint does not exist');
   if (!resume && fs.existsSync(checkpoint)) throw Error('Output already contains a checkpoint; use --resume or a new directory');
+  const runId = crypto.randomUUID();
   const state = resume ? JSON.parse(fs.readFileSync(checkpoint, 'utf8')) : {
-    schema: 2, startedAt: new Date(now()).toISOString(), ...config, device: runtimeAlias(config.device),
+    schema: 3, runId, startedAt: new Date(now()).toISOString(), ...config, device: runtimeAlias(config.device, runId),
     manifestHash, environment: {}, results: [], events: [], cleanup: { failures: [], complete: false }
   };
-  if (resume) state.device = runtimeAlias(config.device);
-  state.cleanup ||= { failures: [], complete: false };
   validateResume(state, config, manifestHash);
+  if (!Array.isArray(state.cleanup?.failures) || state.cleanup.failures.length) throw Error('Unresolved cleanup; do not resume');
+  state.cleanup.complete = false;
+  state.finishedAt = null;
   const event = (app, type, details = {}) => {
     const entry = { at: new Date(now()).toISOString(), app: app?.id || 'environment', type, ...details };
     state.events.push(entry);
@@ -205,19 +208,27 @@ async function main(args, dependencies = {}) {
     await publishCheckpoint(checkpoint, state);
     writeReports(output, state);
   };
+  let activeResult;
   const cleanupFailure = (label, error) => {
     const failure = { label, code: errorCode(error) };
     state.cleanup.failures.push(failure);
+    activeResult.failures.push('REQUIRED_CLEANUP_FAILED:' + label);
+    activeResult.status = 'blocked-cleanup';
     event(null, 'required-cleanup-failed', failure);
     return failure;
   };
   const requiredCleanup = async (label, command) => {
-    try { await shell(command); return true; }
+    try {
+      const response = await shell(command);
+      if (!/^(?:OK)?$/i.test(response.trim())) throw Error('Unexpected cleanup response');
+      return true;
+    }
     catch (error) { cleanupFailure(label, error); return false; }
   };
   const hdc = async (command, options = {}) => {
     const result = await executeCommand('hdc', ['-t', config.device, ...command], { windowsHide: true, timeout: 30000, maxBuffer: 12 * 1024 * 1024, encoding: 'utf8', ...options });
-    if (/\[Fail\]|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(result.stdout)) {
+    if (/\[Fail\]|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(result.stdout + '\n' + (result.stderr || '')) ||
+        (command[1]?.startsWith('rm -f ') && result.stderr?.trim())) {
       throw Object.assign(Error('HDC command failed'), { code: 'HDC_COMMAND_FAILED' });
     }
     return result.stdout;
@@ -248,7 +259,7 @@ async function main(args, dependencies = {}) {
     return receipt;
   };
   const artifacts = async (app, suffix) => {
-    if (!args.includes('--keep-failure-screenshots')) return undefined;
+    if (state.cleanup.failures.length || !args.includes('--keep-failure-screenshots')) return undefined;
     const filename = app.id + '-' + suffix + '-' + crypto.randomUUID() + '.png';
     const remote = '/data/local/tmp/' + filename;
     try {
@@ -303,13 +314,12 @@ async function main(args, dependencies = {}) {
   const optional = async (label, command) => {
     try { return await shell(command); } catch (error) { event(null, 'metric-unavailable', { metric: label, code: errorCode(error) }); return ''; }
   };
-  state.environment.cpu = (await optional('cpu', 'uname -m')).trim() || null;
-  state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim() || null;
+  state.environment.cpu = (await optional('cpu', 'uname -m')).trim().match(/^(?:aarch64|arm64|x86_64|armv7l)$/)?.[0] || null;
+  state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim().match(/^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/)?.[0] || null;
   state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d+/g) || null;
   const originalFaults = new Set((await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/));
   await save();
   for (let round = 1; round <= config.rounds; round++) for (const app of apps) {
-    if (!/^[A-Za-z0-9_.]+$/.test(app.bundle) || !/^[A-Za-z0-9_.]+$/.test(app.ability)) throw Error('Unsafe manifest app identity');
     const repo = path.resolve(path.dirname(manifestFile), app.repo);
     const git = (...command) => spawnSync('git', command, { cwd: repo, windowsHide: true, encoding: 'utf8' }).stdout?.trim() || '';
     const localHap = path.join(repo, 'entry/build/default/outputs/default/entry-default-signed.hap');
@@ -326,6 +336,7 @@ async function main(args, dependencies = {}) {
         result = { app: app.id, bundle: app.bundle, round, phase, build: localBuild, samples: [], failures: [], elapsedMs: 0, budgetMs: budget * 60000, complete: false, status: 'running' };
         state.results.push(result);
       }
+      activeResult = result;
       event(app, 'phase-start', { round, phase, minutes: budget });
       console.log(JSON.stringify({ event: 'phase-start', app: app.id, phase, round, minutes: budget }));
       let sessionStart = null;
@@ -402,8 +413,11 @@ async function main(args, dependencies = {}) {
                     trace = await receive(remote, name);
                     sample.frames = await parseFrameTrace(trace, sample.pid);
                   } finally {
-                    await optional('trace-cleanup', 'rm -f ' + remote);
-                    if (trace && !args.includes('--keep-traces')) fs.unlinkSync(trace);
+                    const cleaned = await requiredCleanup('trace-cleanup', 'rm -f ' + remote);
+                    if (trace && !args.includes('--keep-traces')) {
+                      try { fs.unlinkSync(trace); } catch (error) { cleanupFailure('local-trace-cleanup', error); }
+                    }
+                    if (!cleaned || state.cleanup.failures.length) throw Object.assign(Error(), { code: 'REQUIRED_CLEANUP_FAILED' });
                   }
                   if (!sample.frames.available) event(app, 'metric-unavailable', { metric: 'app-buffer-frames', cycle });
                 }
@@ -422,8 +436,8 @@ async function main(args, dependencies = {}) {
             const hitchCounts = [...hitch.matchAll(/more than ([\d.]+) ms\s+(\d+)/g)];
             sample.hitches = hitchCounts.length ? Object.fromEntries(hitchCounts.map(match => [match[1], Number(match[2])])) : null;
             const faults = (await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/)
-              .filter(name => name.includes(app.bundle) && /^[A-Za-z0-9_.-]+$/.test(name) && !originalFaults.has(name));
-            for (const fault of faults) if (!result.failures.includes(fault)) {
+              .filter(name => name.split('-')[1] === app.bundle && /^[A-Za-z0-9_.-]+$/.test(name) && !originalFaults.has(name));
+            for (const fault of faults) if (!result.failures.includes(faultAlias(fault))) {
               const faultCode = faultAlias(fault);
               result.failures.push(faultCode); event(app, 'new-fault', { fault: faultCode });
               try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-fault'); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
@@ -444,10 +458,11 @@ async function main(args, dependencies = {}) {
           previousPid = sample.observedEndPid ?? sample.pid; result.samples.push(sample);
           result.elapsedMs = alreadyElapsed + now() - sessionStart; result.summary = summarize(result.samples); await save();
           console.log(JSON.stringify({ event: 'cycle', app: app.id, phase, cycle, elapsedSeconds: Math.round(result.elapsedMs / 1000), failures: result.failures.length }));
+          if (state.cleanup.failures.length) break;
           await pause(Math.min(5000, Math.max(0, result.budgetMs - result.elapsedMs)));
         }
         result.elapsedMs = alreadyElapsed + now() - sessionStart;
-        if (signal.aborted && result.elapsedMs < result.budgetMs) {
+        if (!state.cleanup.failures.length && signal.aborted && result.elapsedMs < result.budgetMs) {
           result.status = 'interrupted'; result.complete = false; result.summary = summarize(result.samples);
           state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); await save(); return state;
         }
@@ -463,6 +478,7 @@ async function main(args, dependencies = {}) {
         console.log(JSON.stringify({ event: 'phase-failed', app: app.id, round, phase, code }));
         try { result.screenshot = await artifacts(app, phase + '-failure'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
       }
+      if (state.cleanup.failures.length) result.status = 'blocked-cleanup';
       result.complete = state.cleanup.failures.length === 0; result.summary = summarize(result.samples);
       event(app, 'phase-complete', { round, phase, status: result.status, failures: result.failures.length }); await save();
       if (state.cleanup.failures.length) { state.finishedAt = null; await save(); return state; }
