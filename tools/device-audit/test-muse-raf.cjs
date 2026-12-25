@@ -22,12 +22,18 @@ async function simulate(options = {}) {
       if (!options.stuck) this.scrollTop = top;
     }
   };
+  const messages = Array.from({ length: options.turns ?? 60 }, () => ({}));
   const log = {
     isConnected: true, parentElement: scroll,
-    getBoundingClientRect: () => ({ top: 0, bottom: 700, height: 700, width: 400 }),
+    getAttribute: key => key === 'data-conversation-id' && !options.noId ? (options.reuse && ticks >= 4 ? 'changed' : 'fixture') : null,
+    getBoundingClientRect: () => {
+      const left = options.offscreen || (options.leave && ticks >= 4) ? -500 : 0;
+      const height = options.short ? 700 : scroll.scrollHeight;
+      return { top: -scroll.scrollTop, bottom: height - scroll.scrollTop, height, width: 400, left, right: left + 400 };
+    },
     querySelectorAll(selector) {
       const counts = { 'p,pre': 100, img: 8, video: options.videos ?? 2, li: 18 };
-      return { length: counts[selector] ?? (options.turns ?? 60) };
+      return selector in counts ? { length: counts[selector] } : messages;
     }
   };
   const document = {
@@ -38,8 +44,9 @@ async function simulate(options = {}) {
     removeEventListener(name, listener) { assert.equal(listener, visibility); visibility = null; }
   };
   const context = {
-    document, location: { protocol: 'https:', hostname: options.hostname ?? 'app.muse.ai' }, innerHeight: 700,
-    getComputedStyle: () => ({ visibility: 'visible', overflowY: 'visible' }),
+    document, location: { protocol: 'https:', hostname: options.hostname ?? 'app.muse.ai', href: 'fixture' }, innerHeight: 700, innerWidth: 400,
+    getComputedStyle: node => ({ visibility: 'visible', overflowY: 'visible', opacity: options.transparent && node === scroll ? '0' : '1',
+      display: options.hide && ticks >= 4 ? 'none' : 'block' }),
     setTimeout(callback) { watchdog = callback; return 1; }, clearTimeout() { watchdog = null; },
     requestAnimationFrame(callback) { pending = callback; return ticks; }, cancelAnimationFrame() { pending = null; }
   };
@@ -50,6 +57,9 @@ async function simulate(options = {}) {
     if (ticks === 4 && options.timeout) { watchdog(); break; }
     if (ticks === 4 && options.hidden) { document.hidden = true; visibility(); break; }
     if (ticks === 4 && options.detach) log.isConnected = false;
+    if (ticks === 4 && options.route) context.location.href = 'changed';
+    if (ticks === 4 && options.replace) messages[0] = {};
+    if (ticks === 4 && options.range) scroll.scrollHeight += 900;
     const callback = pending;
     pending = null;
     callback(stamp);
@@ -57,7 +67,8 @@ async function simulate(options = {}) {
   }
   const result = JSON.parse(await output);
   assert.ok(!pending && !watchdog && !visibility);
-  if (log.isConnected) assert.equal(scroll.scrollTop, initial);
+  if (log.isConnected && !(options.route || options.replace || options.reuse || options.range)) assert.equal(scroll.scrollTop, initial);
+  if (options.route || options.replace || options.reuse || options.range) assert.equal(ticks, 4);
   return result;
 }
 
@@ -116,9 +127,12 @@ test('nearest-rank P95/P99, strict >50 and no echo of raw data', () => {
 for (const [reason, options] of [
   ['wrong-context', { hostname: 'notmuse.ai' }], ['short-log', { turns: 19 }], ['short-scroll-range', { height: 4100 }],
   ['busy', { busy: true }], ['bad-clock', { frozen: true }], ['timeout', { timeout: true }],
+  ['log-not-visible', { offscreen: true }], ['log-not-visible', { transparent: true }], ['log-not-visible', { hide: true }],
+  ['log-not-visible', { leave: true }], ['unowned-range', { short: true }], ['unowned-range', { range: true }],
+  ['page-changed', { reuse: true }], ['page-changed', { replace: true }], ['page-changed', { route: true }], ['session-unverified', { noId: true }],
   ['page-changed', { detach: true }], ['no-travel', { stuck: true }], ['hidden', { hidden: true }]
 ]) {
-  test('ineligible or interrupted rAF sample: ' + reason, async () => {
+  test('ineligible or interrupted rAF sample: ' + reason + ' ' + Object.keys(options)[0], async () => {
     const sample = await simulate(options);
     assert.deepEqual(sample, { status: 'unavailable', reason });
     assert.equal(summarizeRaf(sample).p95Ms, 'unavailable');

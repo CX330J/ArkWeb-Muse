@@ -10,22 +10,68 @@ async function probe() {
   const logs = document.querySelectorAll('[role=log]');
   if (document.hidden || logs.length !== 1) return unavailable('no-single-visible-log');
   const log = logs[0];
-  const rect = log.getBoundingClientRect();
-  if (rect.width <= 0 || rect.bottom <= 0 || rect.top >= innerHeight || rect.height <= 0 ||
-      getComputedStyle(log).visibility !== 'visible') return unavailable('log-not-visible');
+  const visible = () => {
+    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+    for (let node = log; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.visibility !== 'visible' || style.display === 'none' || style.contentVisibility === 'hidden' ||
+          Number(style.opacity) === 0 || node.hidden || node.getAttribute?.('aria-hidden') === 'true') return false;
+      if (node !== log && node === document.scrollingElement) continue;
+      const rect = node.getBoundingClientRect();
+      if (node === log || /hidden|clip|auto|scroll|overlay/.test(style.overflowX)) {
+        left = Math.max(left, rect.left);
+        right = Math.min(right, rect.right);
+      }
+      if (node === log || /hidden|clip|auto|scroll|overlay/.test(style.overflowY)) {
+        top = Math.max(top, rect.top);
+        bottom = Math.min(bottom, rect.bottom);
+      }
+    }
+    return right > left && bottom > top;
+  };
+  if (!visible()) return unavailable('log-not-visible');
   const busy = () => document.querySelector('dialog[open],[aria-modal=true],[data-is-streaming=true],[data-streaming=true],[data-message-status=streaming]');
   if (busy()) return unavailable('busy');
   const count = selector => log.querySelectorAll(selector).length;
-  const turns = count('[data-message-role=user],[data-message-role=assistant]') ||
-    count('[data-message-author-role=user],[data-message-author-role=assistant]') || count('[data-role=user],[data-role=assistant]');
+  const selector = ['data-message-role', 'data-message-author-role', 'data-role']
+    .map(key => `[${key}=user],[${key}=assistant]`).find(key => count(key));
+  const messages = selector ? Array.from(log.querySelectorAll(selector)) : [];
+  const turns = messages.length;
   const content = { turns, textBlocks: count('p,pre'), images: count('img'), videos: count('video'), listItems: count('li') };
   if (turns < 20 || !content.textBlocks) return unavailable('short-log');
-  let scroller = log;
-  while (scroller && scroller !== document.scrollingElement &&
-      (!/^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY) || scroller.scrollHeight <= scroller.clientHeight)) {
-    scroller = scroller.parentElement;
-  }
+  const owner = () => {
+    let node = log;
+    while (node && node !== document.scrollingElement &&
+        (!/^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY) || node.scrollHeight <= node.clientHeight)) {
+      node = node.parentElement;
+    }
+    return node;
+  };
+  const scroller = owner();
   if (!scroller || scroller.clientHeight <= 0 || scroller.scrollHeight < 6 * scroller.clientHeight) return unavailable('short-scroll-range');
+  const height = scroller.scrollHeight;
+  const viewport = scroller.clientHeight;
+  const belongs = () => {
+    if (owner() !== scroller || scroller.scrollHeight !== height || scroller.clientHeight !== viewport) return false;
+    if (scroller === log) return true;
+    const rect = log.getBoundingClientRect();
+    const origin = scroller === document.scrollingElement ? 0 : scroller.getBoundingClientRect().top + (scroller.clientTop || 0);
+    const offset = rect.top - origin + scroller.scrollTop;
+    return Math.abs(offset) <= 1 && Math.abs(rect.height - height) <= 1;
+  };
+  if (!belongs()) return unavailable('unowned-range');
+  const route = location.href;
+  const identity = () => log.getAttribute?.('data-conversation-id') || log.getAttribute?.('data-session-id');
+  const session = identity();
+  const ids = messages.map(node => node.getAttribute?.('data-message-id'));
+  if (!session && (ids.some(value => !value) || new Set(ids).size !== turns)) return unavailable('session-unverified');
+  const sameSession = () => {
+    if (!log.isConnected || !scroller.isConnected || route !== location.href || identity() !== session) return false;
+    const active = document.querySelectorAll('[role=log]');
+    if (active.length !== 1 || active[0] !== log) return false;
+    const current = log.querySelectorAll(selector);
+    return current.length === turns && messages.every((node, index) => node === current[index] && node.getAttribute?.('data-message-id') === ids[index]);
+  };
   const original = scroller.scrollTop;
   const intervalsMs = [];
   let topHits = 0;
@@ -47,7 +93,10 @@ async function probe() {
       cancelAnimationFrame(frame);
       document.removeEventListener('visibilitychange', onHidden);
       try {
-        if (log.isConnected && scroller.isConnected) move(original);
+        if (sameSession() && belongs()) {
+          move(original);
+          if (Math.abs(scroller.scrollTop - original) > 1) return resolve(unavailable('restore-failed'));
+        } else if (result.status === 'sampled') return resolve(unavailable('page-changed'));
       } catch {
         return resolve(unavailable('restore-failed'));
       }
@@ -56,7 +105,10 @@ async function probe() {
     function step(stamp) {
       if (finished) return;
       try {
-        if (document.hidden || !log.isConnected || !scroller.isConnected) return finish(unavailable('page-changed'));
+        if (document.hidden || !sameSession()) return finish(unavailable('page-changed'));
+        if (!visible()) return finish(unavailable('log-not-visible'));
+        if (!belongs()) return finish(unavailable('unowned-range'));
+        if (busy()) return finish(unavailable('busy'));
         if (!Number.isFinite(stamp) || stamp < 0 || stamp <= previousTime) return finish(unavailable('bad-clock'));
         const position = scroller.scrollTop;
         const limit = scroller.scrollHeight - scroller.clientHeight;
@@ -66,13 +118,8 @@ async function probe() {
           if (direction < 0 && position <= 1) { topHits++; direction = 1; }
           if (direction > 0 && position >= limit - 1) { bottomHits++; direction = -1; }
         }
-        if (intervalsMs.length % 30 === 0 || stamp - start >= 30000) {
-          if (busy()) return finish(unavailable('busy'));
-          const active = document.querySelectorAll('[role=log]');
-          if (active.length !== 1 || active[0] !== log) return finish(unavailable('page-changed'));
-        }
         if (stamp - start >= 30000) {
-          return finish({ status: 'sampled', content, intervalsMs, topHits, bottomHits });
+          return finish({ status: 'sampled', continuityVerified: true, content, intervalsMs, topHits, bottomHits });
         }
         if (intervalsMs.length >= 12000) return finish(unavailable('sample-limit'));
         previousTime = stamp;
@@ -105,7 +152,7 @@ function summarizeRaf(sample) {
       topHits + bottomHits > values.length || Math.abs(topHits - bottomHits) > 1) return empty;
   const durationMs = Math.round(values.reduce((sum, value) => sum + value, 0) * 1000) / 1000;
   const mixed = counts.turns >= 20 && counts.textBlocks > 0 && counts.images > 0 && counts.videos > 0 && counts.listItems >= 10;
-  const complete = mixed && durationMs >= 30000 && durationMs <= 35000 && topHits >= 2 && bottomHits >= 2 && values.length >= 100;
+  const complete = sample.continuityVerified === true && mixed && durationMs >= 30000 && durationMs <= 35000 && topHits >= 2 && bottomHits >= 2 && values.length >= 100;
   return { ...empty, status: complete ? 'sampled' : 'partial', content: counts, topHits, bottomHits, durationMs,
     mixedStructure: mixed, intervals: values.length, p95Ms: percentile(values, 0.95), p99Ms: percentile(values, 0.99),
     maxMs: Math.max(...values), longOver50Ms: values.filter(value => value > 50).length };
