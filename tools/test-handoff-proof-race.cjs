@@ -106,6 +106,7 @@ function fixture(options = {}) {
           }
           assert.equal(request.method, 'HEAD');
           assert.equal(request.usingCache, false);
+          assert.equal(request.reuseConnections, false);
           assert.equal(request.usingProxy.host, '127.0.0.1');
           assert.equal(request.usingProxy.port, 7891);
           assert.ok(!inProof, 'reserve cannot preempt a write or overlap proofs');
@@ -113,7 +114,7 @@ function fixture(options = {}) {
           const [ms, code] = options.realHead[node] || [260, 204];
           await wait(Math.min(ms, request.readTimeout));
           if (ms > request.readTimeout) throw Error('simulated read timeout');
-          return { responseCode: code };
+          return { responseCode: code, connectionExtraInfo: options.connectionInfo };
         },
         destroy() {
           if (requestName) { delayReleases.push([requestName, now - start]); return; }
@@ -161,39 +162,42 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
 (async () => {
   {
     const f = fixture({crossBearer:true,remembered:'',history:{B:120,C:33},web:{A:[2200,-1],C:[180,180]}});
-    await advance(179); blocked(f); assert.equal(f.result(),undefined);
+    await advance(24); assert.deepEqual(f.probes, []); blocked(f);
+    await advance(1); assert.deepEqual(f.probes, [['B', 25], ['A', 25]]);
+    await advance(154); blocked(f); assert.equal(f.result(),undefined);
     assert.deepEqual(f.writes,[['C',0]]);assert.deepEqual(f.reads,['C']);assert.deepEqual(f.web,['C']);
-    assert.deepEqual(f.probes, []);assert.equal(f.m.getMeasuredDelays().size,0);
+    assert.deepEqual(f.samples, []);assert.equal(f.m.getMeasuredDelays().size,0);
     await advance(1);await f.promise;assert.equal(f.result(),true);
-    assert.deepEqual(f.reads,['C','C']);assert.equal(f.at(),180);assert.deepEqual(f.samples,[]);blocked(f);
+    assert.deepEqual(f.reads,['C','C']);assert.equal(f.at(),180);assert.deepEqual(f.samples,[['C',180]]);blocked(f);
     console.log('PASS a cross-radio success can earn the first 180ms proof but not bypass either selection read');
   }
   {
     const f = fixture({crossBearer:true}); await advance(180); await f.promise;
     assert.equal(f.result(), true); assert.equal(f.at(), 180);
     assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.web, ['A']);
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, []);
+    assert.deepEqual(f.samples, [['A', 180]]); assert.deepEqual(f.probes, [['B', 25], ['C', 25]]);
     assert.deepEqual(f.schedules, [5000]); assert.equal(jobs.size, 0); blocked(f);
-    console.log('PASS healthy 180 ms exit starts no redundant probes and does not report proof as RTT');
+    console.log('PASS only the verified 180 ms exit contributes a measured sample');
   }
   {
     const f = fixture({ crossBearer:true, web: { A: [520, 520] }, delays: { B: [1900, 45], C: [1400, 50] } });
     await advance(520); await f.promise;
     assert.equal(f.at(), 520); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(4000); assert.equal(f.m.snapshot.activeNode, 'A');
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.probes, [['B', 250], ['C', 250]]);
+    assert.deepEqual(f.samples, [['A', 520]]); assert.deepEqual(f.probes, [['B', 25], ['C', 25]]);
     console.log('PASS a healthy proof opens immediately while early reserves are canceled without side effects');
   }
   {
-    const f = fixture({ web: { A: [2000, -1], B: [380, 380] }, delays: { B: [900, 45], C: [800, 155] } });
-    await advance(1999); assert.equal(f.result(), undefined); blocked(f);
-    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 2000]]); blocked(f);
+    const f = fixture({ web: { A: [1400, -1], B: [380, 380] }, delays: { B: [900, 45], C: [800, 155] } });
+    await advance(74); assert.deepEqual(f.probes, []);
+    await advance(1325); assert.equal(f.result(), undefined); blocked(f);
+    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 1400]]); blocked(f);
     await advance(380); await f.promise;
-    assert.equal(f.result(), true); assert.equal(f.at(), 2380);
-    assert.deepEqual(f.probes, [['B', 250], ['C', 250]]);
+    assert.equal(f.result(), true); assert.equal(f.at(), 1780);
+    assert.deepEqual(f.probes, [['B', 75], ['C', 75]]);
     assert.deepEqual(f.web, ['A', 'B']); assert.deepEqual(f.reads, ['A', 'B', 'B']);
-    assert.deepEqual(f.samples, [['B', 45]]); blocked(f);
-    console.log('PASS 2000 ms failed primary plus 380 ms proof finishes in 2380 ms without rescanning');
+    assert.deepEqual(f.samples, [['B', 380]]); blocked(f);
+    console.log('PASS 1400 ms failed primary plus 380 ms proof finishes in 1780 ms without rescanning');
   }
   for (const change of [m => m.lifecycleGeneration++, m => m.networkHandoffEpoch++,
     () => env.netId++, () => { env.ssid = 'replacement'; }, m => m.manualSelectionRevision++,
@@ -216,6 +220,30 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     if (options.preferred || options.mode === Mode.DIRECT) assert.deepEqual(f.writes, []);
   }
   console.log('PASS controller mismatch, delay-only success, rejected choices and DIRECT cannot authorize traffic');
+  for (const connectionInfo of [
+    { isProxyConnection: true, isCacheHit: true },
+    { isProxyConnection: true, isReusedConnection: true },
+    { isProxyConnection: false }
+  ]) {
+    const f = fixture({ realHead: { A: [40, 204] }, connectionInfo,
+      delays: { B: [60, -1], C: [60, -1] } });
+    await advance(2000); await f.promise;
+    assert.equal(f.result(), false);
+    assert.deepEqual(f.web, ['A', 'A']);
+    assert.deepEqual(f.destroyed, [['A', 40], ['A', 80]]);
+    assert.deepEqual(f.samples, []); blocked(f);
+  }
+  console.log('PASS cached, reused or non-proxy HTTP 204 responses fail both proof endpoints');
+  {
+    const f = fixture({ crossBearer: true, realHead: { A: [2750, 204] },
+      delays: { B: [2000, -1], C: [2000, -1] } });
+    await advance(1799); assert.equal(f.result(), undefined); blocked(f);
+    await advance(1); await f.promise;
+    assert.equal(f.result(), false); assert.equal(f.at(), 1800);
+    assert.deepEqual(f.destroyed, [['A', 1800]]);
+    await advance(2000); assert.deepEqual(f.samples, []); blocked(f);
+  }
+  console.log('PASS cross-bearer proof without a reserve closes at 1800 ms');
   {
     const f = fixture({ names: ['A', 'DIRECT', 'REJECT', 'B', 'C', 'D', 'E', 'F', 'G', 'H'],
       backoff: ['A'], web: { B: [900, 450] } });
@@ -234,39 +262,40 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
   }
   console.log('PASS chained mode can only prove a complete landing route from the active plan');
   {
-    const f = fixture({ realHead: { A: [2750, 204] }, delays: { B: [3900, -1], C: [3900, -1] } });
-    await advance(2201); assert.equal(f.result(), undefined); blocked(f);
-    await advance(549); await f.promise;
+    const f = fixture({ realHead: { A: [1750, 204] }, delays: { B: [3900, -1], C: [3900, -1] } });
+    await advance(1501); assert.equal(f.result(), undefined); blocked(f);
+    await advance(249); await f.promise;
     assert.equal(f.result(), true);
-    assert.equal(f.at(), 2750);
-    assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.destroyed, [['A', 2750]]);
-    assert.deepEqual(f.samples, []); assert.deepEqual(f.failures, []);
+    assert.equal(f.at(), 1750);
+    assert.deepEqual(f.reads, ['A', 'A']); assert.deepEqual(f.destroyed, [['A', 1750]]);
+    assert.deepEqual(f.samples, [['A', 1750]]); assert.deepEqual(f.failures, []);
     await advance(5000); assert.equal(jobs.size, 0); blocked(f);
-    console.log('PASS no spare yet: a usable 2750 ms first handshake survives the old 2200 ms cutoff');
+    console.log('PASS with no spare, a 1750 ms proof survives the 1500 ms soft deadline');
   }
   {
     const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [550, 44], C: [700, 104] } });
-    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
-    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 2200]]);
-    assert.deepEqual(f.destroyed, [['A', 2200]]);
+    await advance(1499); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 1500]]);
+    assert.deepEqual(f.destroyed, [['A', 1500]]);
     await advance(260); await f.promise;
-    assert.equal(f.result(), true); assert.equal(f.at(), 2460);
-    assert.deepEqual(f.destroyed, [['A', 2200], ['B', 2460]]);
+    assert.equal(f.result(), true); assert.equal(f.at(), 1760);
+    assert.deepEqual(f.destroyed, [['A', 1500], ['B', 1760]]);
     assert.deepEqual(f.failures, [['A', -1]]);
-    assert.deepEqual(f.samples, [['B', 44]]);
+    assert.deepEqual(f.samples, [['B', 260]]);
     await advance(3500); assert.equal(f.m.snapshot.activeNode, 'B');
     assert.equal(f.m.pendingNetworkProbes.size, 0); assert.equal(jobs.size, 0); blocked(f);
     console.log('PASS ready spare keeps the short deadline and only its fresh proof can confirm failover');
   }
   {
     const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [2350, 85], C: [2250, -1] } });
-    await advance(2599); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
-    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 2600]]);
-    await advance(260); await f.promise;
-    assert.equal(f.result(), true); assert.equal(f.at(), 2860);
-    assert.deepEqual(f.probes, [['B', 250], ['C', 250]]);
-    assert.deepEqual(f.samples, [['B', 85]]); blocked(f);
-    console.log('PASS a 2350 ms reserve is consumed immediately instead of discarded and rescanned');
+    await advance(1899); assert.equal(f.result(), undefined); blocked(f);
+    await advance(1); await f.promise;
+    assert.equal(f.result(), false); assert.equal(f.at(), 1900);
+    await advance(3000);
+    assert.deepEqual(f.writes, [['A', 0]]);
+    assert.deepEqual(f.probes, [['B', 75], ['C', 75]]);
+    assert.deepEqual(f.samples, []); blocked(f);
+    console.log('PASS a 2350 ms reserve cannot revive an expired proof');
   }
   {
     const f = fixture({ realHead: { A: [6000, 204], B: [300, 503] }, delays: { B: [300, 18], C: [330, -1] } });
@@ -277,11 +306,11 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
   }
   {
     const f = fixture({ realHead: { A: [6000, 204] }, delays: { B: [4000, -1], C: [4500, -1] } });
-    await advance(3200); assert.deepEqual(f.destroyed, [['A', 3200]]);
+    await advance(1900); assert.deepEqual(f.destroyed, [['A', 1900]]);
     await advance(3000); await f.promise;
     assert.equal(f.result(), false); assert.deepEqual(f.failures, []); blocked(f);
     assert.equal(f.m.pendingNetworkProbes.size, 0); assert.equal(jobs.size, 0);
-    console.log('PASS no live reserve: the 3200 ms wall limit cannot become an unbounded wait');
+    console.log('PASS no live reserve: the 1900 ms wall limit cannot become an unbounded wait');
   }
   {
     const f = fixture({ realHead: { A: [6000, 204] } });
@@ -303,7 +332,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.reads, ['A', 'B', 'B']);
     assert.equal(f.probes.length, 5);
     assert.notEqual(f.endpoints[2], f.endpoints[0]);
-    assert.equal(f.at(), 5130);
+    assert.equal(f.at(), 2280);
     blocked(f);
     console.log('PASS an exhausted cohort changes the delay endpoint and still requires a full web proof');
   }
@@ -328,27 +357,27 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     blocked(f);
     console.log('PASS an untried node is measured before failed routes can be retried');
   }
-  // Match the observed long tail: first usable reserve at 2109 ms, one
-  // stalled peer. The initial proof must still have its entire 2200 ms slice.
-  {
-    const f = fixture({ realHead: { A: [6000, 204], B: [1891, 204] },
-      delays: { B: [1859, 73], C: [5000, -1] } });
-    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+  for (const latency of [399, 401, 1891]) {
+    const f = fixture({ realHead: { A: [6000, 204], B: [latency, 204] },
+      delays: { B: [1424, 73], C: [5000, -1] } });
+    await advance(1499); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(6000); await f.promise;
-    console.log('MEASURE late-ready primary=' + f.writes[1][1] + ' total=' + f.at());
-    assert.equal(f.result(), true);
-    assert.deepEqual(f.writes, [['A', 0], ['B', 2209]]);
-    assert.equal(f.at(), 4100);
-    assert.deepEqual(f.reads, ['A', 'B', 'B']); assert.deepEqual(f.web, ['A', 'B']);
-    assert.deepEqual(f.samples, [['B', 73]]); blocked(f);
+    const timely = latency < 400;
+    assert.equal(f.result(), timely);
+    assert.deepEqual(f.writes, [['A', 0], ['B', 1500]]);
+    assert.equal(f.at(), timely ? 1899 : 1900);
+    assert.deepEqual(f.reads, timely ? ['A', 'B', 'B'] : ['A', 'B']);
+    assert.deepEqual(f.web, ['A', 'B']);
+    assert.deepEqual(f.samples, timely ? [['B', latency]] : []); blocked(f);
   }
+  console.log('PASS a last-millisecond reserve still needs a fresh proof inside the 400 ms remainder');
   {
     const f = fixture({ names: ['A', 'B', 'C', 'D'], realHead: { A: [6000, 204] },
-      delays: { B: [1940, 280], C: [2020, 46], D: [5000, -1] } });
+      delays: { B: [1300, 280], C: [1380, 46], D: [5000, -1] } });
     await advance(5000); await f.promise;
-    assert.equal(f.result(), true); assert.deepEqual(f.samples, [['C', 46]]);
-    assert.deepEqual(f.writes, [['A', 0], ['C', 2290]]); blocked(f);
-    console.log('PASS a faster near-simultaneous response wins even beyond the short deadline');
+    assert.equal(f.result(), true); assert.deepEqual(f.samples, [['C', 260]]);
+    assert.deepEqual(f.writes, [['A', 0], ['C', 1500]]); blocked(f);
+    console.log('PASS the faster near-simultaneous reserve wins before the short deadline');
   }
   {
     const f = fixture({realHead:{A:[720,204]},nativeDelays:true});
@@ -366,7 +395,7 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.equal(await external,77); await advance(4000);
     assert.deepEqual(f.delayReleases, [['B',720],['C',720],['Z',720]]);
     assert.equal(f.m.pendingNetworkProbes.size,0);assert.equal(jobs.size,0);
-    assert.deepEqual(f.samples,[]);assert.deepEqual(f.web,['A']);blocked(f);
+    assert.deepEqual(f.samples,[['A',720]]);assert.deepEqual(f.web,['A']);blocked(f);
     console.log('PASS completed handoff releases its own delay readers once without affecting unrelated requests');
   }
   {
@@ -376,19 +405,22 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     assert.deepEqual(f.destroyed,[],'closing a comparison must not cancel the primary HEAD');
     await advance(1700);await f.promise;
     assert.equal(f.result(),true);assert.deepEqual(f.reads,['A','B','B']);
-    assert.deepEqual(f.destroyed,[['A',2200],['B',2460]]);
-    assert.deepEqual(f.samples,[['B',45]]);assert.equal(f.m.pendingNetworkProbes.size,0);blocked(f);
+    assert.deepEqual(f.destroyed,[['A',1500],['B',1760]]);
+    assert.deepEqual(f.samples,[['B',260]]);assert.equal(f.m.pendingNetworkProbes.size,0);blocked(f);
     console.log('PASS a closed comparison drains slow delay sockets before proof completion');
   }
   {
     const f = fixture({ full: true, crossBearer: true,
       realHead: { A: [5000, 204], B: [180, 204] },
       delays: { A: [2200, -1], B: [90, 45], C: [140, 70] } });
-    await advance(6000);
+    await advance(1099); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(1); assert.deepEqual(f.writes, [['A', 0], ['B', 1100]]);
+    await advance(180);
     await f.promise;
     assert.equal(f.result(), true);
-    assert.equal(f.at(), 2380, 'a fresh reserve can replace a stalled primary after its short window');
-    assert.deepEqual(f.probes.slice(0, 2), [['B', 250], ['C', 250]],
+    assert.equal(f.at(), 1280, 'a fresh reserve can replace a stalled primary after its short window');
+    assert.deepEqual(f.samples, [['B', 180]]);
+    assert.deepEqual(f.probes.slice(0, 2), [['B', 25], ['C', 25]],
       'reserve probes start early without changing the selected route');
     assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
     assert.equal(f.m.snapshot.activeNode, 'B');
@@ -418,20 +450,22 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
     const names = ['A', 'B', 'C', 'D', 'E', 'F'];
     const f = fixture({ names, background: true, realHead: { A: [6000, 204] },
       delays: { B: [360, 280], C: [390, 86] } });
-    await advance(2199); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
+    await advance(1499); assert.deepEqual(f.writes, [['A', 0]]); blocked(f);
     await advance(4000); await f.promise;
-    assert.equal(f.result(), true); assert.equal(f.at(), 2460);
+    assert.equal(f.result(), true); assert.equal(f.at(), 1760);
     assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
     assert.deepEqual(f.web, ['A', 'C']); assert.deepEqual(f.reads, ['A', 'C', 'C']);
-    assert.deepEqual(f.samples, [['C', 86]]); assert.equal(jobs.size, 0); blocked(f);
+    assert.deepEqual(f.samples, [['C', 260]]); assert.equal(jobs.size, 0); blocked(f);
     console.log('PASS slow hidden proof uses two reserves and preserves the original soft deadline');
   }
   {
     const names = ['A', 'B', 'C', 'D', 'E', 'F'];
     const f = fixture({ names, background: true, full: true, realHead: { A: [6000, 204] },
       delays: { B: [4100, -1], C: [4300, -1], D: [60, 49], E: [90, 155], F: [130, 205] } });
-    await advance(3700); assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
+    await advance(1899); assert.deepEqual(f.probes, [['B', 1000], ['C', 1000]]);
     await advance(6500); await f.promise;
+    assert.deepEqual(f.probes.slice(2), [['D', 1900], ['E', 1900], ['F', 1960]]);
+    assert.deepEqual(f.web, ['A', 'D']);
     assert.equal(f.result(), true, 'expanded startup coverage reaches an untried healthy chained candidate');
     assert.equal(f.m.snapshot.verifiedExitReady,false);
     assert.ok(f.at() <= 9000,'retry remains bounded when a saturated candidate cohort expires');
@@ -441,12 +475,13 @@ process.on('beforeExit', () => { if (!done && !process.exitCode) throw Error('un
   {
     const f = fixture({ background: true, realHead: { A: [120, 503], B: [230, 204] } });
     await advance(2000); await f.promise;
-    assert.deepEqual(f.probes, [['B', 120], ['C', 120]]);
-    assert.equal(f.result(), true); assert.equal(f.at(), 440); blocked(f);
+    assert.deepEqual(f.web, ['A', 'A', 'B']);
+    assert.deepEqual(f.probes, [['B', 240], ['C', 240]]);
+    assert.equal(f.result(), true); assert.equal(f.at(), 560); blocked(f);
     console.log('PASS explicit primary failure skips the hidden reserve delay');
   }
   {
-    const f = fixture({ background: true, realHead: { A: [1900, 204] } });
+    const f = fixture({ background: true, realHead: { A: [1499, 204] } });
     await advance(350); f.m.setAppForeground(true); await advance(3000); await f.promise;
     assert.deepEqual(f.probes, [['B', 350], ['C', 350]]);
     assert.equal(f.result(), true); assert.deepEqual(f.web, ['A']);
