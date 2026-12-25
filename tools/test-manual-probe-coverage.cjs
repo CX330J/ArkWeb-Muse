@@ -19,11 +19,13 @@ const helpers = require(path.join(root,'app/CoordinatorHelpers.ets'));
 const { PROBE_OFFLINE } = require(path.join(root,'proxy/chain/HopAttribution.ets'));
 const { formatLandingChainName } = require(path.join(root,'proxy/chain/ChainModel.ets'));
 const { PRIMARY_PROBE_URL, FALLBACK_PROBE_URL } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
-const { PROBE_TIMEOUT_MS } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
+const { STICKY_PROBE_BUDGET_EXHAUSTED } = require(path.join(root,'proxy/chain/StickyHealthController.ets'));
+const { PROBE_TIMEOUT_MS, BATCH_PROBE_TIMEOUT_MS } = require(path.join(root,'proxy/core/ProxyConstants.ets'));
 const proxyManagerSource = fs.readFileSync(path.join(root,'proxy/core/ProxyManager.ets'),'utf8');
 assert.equal(PROBE_TIMEOUT_MS,6000,'single-node standard probes keep the empirically successful 6 s budget');
-assert.match(proxyManagerSource,/MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = 6000/);
-assert.match(proxyManagerSource,/MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = 6000/);
+assert.equal(BATCH_PROBE_TIMEOUT_MS,5000);
+assert.match(proxyManagerSource,/MANUAL_BATCH_PRIMARY_TIMEOUT_MS: number = BATCH_PROBE_TIMEOUT_MS/);
+assert.match(proxyManagerSource,/MANUAL_BATCH_FALLBACK_TIMEOUT_MS: number = BATCH_PROBE_TIMEOUT_MS/);
 const singlePingStart=proxyManagerSource.indexOf('async pingNode(name: string)');
 const singlePingEnd=proxyManagerSource.indexOf('\n  private async admitOutOfPoolChainForProbe',singlePingStart);
 const singlePing=proxyManagerSource.slice(singlePingStart,singlePingEnd);
@@ -80,7 +82,7 @@ const methods = ['batchPingVisibleNodes','flushPingBatch','ensureProbeAdmission'
 const transpiled=ts.transpileModule('class BatchUI {\n'+methods.join('\n')+'\n}', {
   compilerOptions:{target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
 }).outputText;
-const UI=Function('env','const {ProxyMode,ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,ProxyMode:{CHAINED:'chained',STANDARD:'standard',DIRECT:'direct'},ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
+const UI=Function('env','const {ProxyMode,ProxyRuntimeState,DIRECT_PREWARM_BATCH_GAP_MS,BATCH_PING_CONCURRENCY, DelayBatchCollector, runBoundedBatch, applyDelaysToNodes, formatBatchPingSummary, PROBE_OFFLINE,STICKY_PROBE_BUDGET_EXHAUSTED}=env;\n'+transpiled+'\nreturn BatchUI;')({...helpers,PROBE_OFFLINE,STICKY_PROBE_BUDGET_EXHAUSTED,ProxyMode,ProxyRuntimeState:{IDLE:'idle',RUNNING:'running',ERROR:'error'}});
 const node=(name,i)=>({name,airport:'fixture',type:'ss',port:8000+i,server:'stub-'+i+'.reserved.test',
   regionCode:name.slice(0,2),regionLabel:'',lines:[],alive:false,delayMs:-1});
 const list=Array.from({length:220},(_,i)=>node((i<100?'US':i<140?'JP':i<180?'SG':'HK')+' '+String(i).padStart(3,'0'),i));
@@ -102,7 +104,7 @@ const fixture=async(chained=false)=>{
   };
   m.putSelection=async()=>{throw Error('measurement must never write a selection');};
   const ui=Object.assign(new UI(),{
-    proxyManager:m,nodes,disposed:false,batchTesting:false,autoSelecting:false,subs:null,
+    proxyManager:m,proxySnapshot:m.snapshot,nodes,disposed:false,batchTesting:false,autoSelecting:false,subs:null,
     ensureProbeAdmission:async()=>true,
     cancelDirectPrewarm:()=>{events.preempted=(events.preempted||0)+1;},
     scheduleDirectPrewarm:ms=>{events.resumed=ms;},shouldStartDirectPrewarm:()=>false,
@@ -220,7 +222,7 @@ const fixture=async(chained=false)=>{
       f.m.ensureStandbyProbeKernelReady=()=>new Promise(ok=>{f.unlock=ok;});
       f.m.isStandbyProbeActive=()=>true;
     }
-    const sibling=f.m.probeDelay('JP sibling',PRIMARY_PROBE_URL,1000,false);
+    const sibling=f.m.probeDelay('JP sibling',PRIMARY_PROBE_URL,1500,false);
     let settled=false;
     const work=f.ui.batchPingVisibleNodes().then(()=>{settled=true;});
     await tick();
@@ -259,8 +261,6 @@ const fixture=async(chained=false)=>{
     assert.equal(f.events.resumed,needed?helpers.DIRECT_PREWARM_BATCH_GAP_MS:undefined);
     assert.equal(f.m.manualProbePasses,0);
   }
-  // Reproduce the long interrupted scan without touching real providers. Four
-  // requests are in flight at the cut. Only their *accepted* predecessors count.
   async function interruptedPass(f, goal, cut) {
     const arrivals=[];
     f.m.probeDelay=async name=>{
@@ -285,7 +285,8 @@ const fixture=async(chained=false)=>{
     f.m.getProbeTargets=async()=>names.slice();
     await interruptedPass(f,175,cut);
     if(cut==='network') {
-      assert.equal(f.m.getMeasuredDelays().size,0,'historical observations stay outside live routing');
+      assert.equal(f.m.getMeasuredDelays().size,175);
+      assert.equal(f.m.getLiveAliveNodeCount(),0,'retained badges do not certify the new epoch');
       f.m.snapshot.networkTransitionPending=false;f.m.snapshot.verifiedExitReady=true;
     }
     if(cut==='hidden')f.m.setAppForeground(true);
@@ -299,15 +300,14 @@ const fixture=async(chained=false)=>{
     assert.equal(new Set(f.events.writes.map(row=>row[0])).size,202);
     assert.equal(f.events.writes.length,202);assert.equal(f.m.manualProbePasses,0);
     if(cut==='network') {
-      assert.equal(f.m.getMeasuredDelays().size,27);
+      assert.equal(f.m.getMeasuredDelays().size,202);
+      assert.equal(f.m.getLiveAliveNodeCount(),27);
       assert.equal(f.events.settles,0,'no mixed-network pool admission');
     }
     assert.ok(f.ui.batchTestStatusText.includes('202'));
     f.events.calls.length=0;await f.ui.batchPingVisibleNodes();
     assert.equal(f.events.calls.length,202,'a new explicit tap after completion starts a fresh pass');
   }
-  // Checkpoints must also survive an ability restart. In particular, a
-  // Both controller outages (-2) and timeouts (-1) need another attempt.
   const db=new Map();const writes=[];
   const prefs={getString:(k,fallback)=>db.get(k)??fallback,
     async putStringDurable(k,v){writes.push(v);db.set(k,v);},
@@ -316,30 +316,38 @@ const fixture=async(chained=false)=>{
   cold.m.manualProgress.attach(prefs);cold.m.getProbeTargets=async()=>subset;
   cold.m.probeDelay=async n=>n===subset[0]?57:n===subset[1]?-1:PROBE_OFFLINE;
   await cold.ui.batchPingVisibleNodes();await tick();
-  assert.equal(cold.m.manualProbeResumeText(),'已测 1/4');
+  assert.equal(cold.m.manualProbeResumeText(),'已测 2/4');
   assert.ok(writes.length>=1&&writes.length<=2,'coalesce checkpoint writes');
   const saved=writes.at(-1);assert.ok(saved.length>0);
   assert.doesNotMatch(saved,/fixture|reserved|stub-|HK 180|SG 179|JP 100|US 000|wifi|https?:/);
   const restart=await fixture();restart.m.manualProgress.attach(prefs);
-  assert.equal(restart.m.manualProbeResumeText(),'已测 1/4');
+  assert.equal(restart.m.manualProbeResumeText(),'已测 2/4');
   restart.m.getProbeTargets=async()=>subset.slice().reverse();
   restart.m.probeDelay=async n=>{restart.events.calls.push(n);return 60;};
   await restart.ui.batchPingVisibleNodes();await tick();
-  assert.deepEqual(restart.events.calls,[subset[3],subset[2],subset[1]]);
+  assert.deepEqual(restart.events.calls,[subset[3],subset[2]],'only unattempted controller outages resume on the same network');
   assert.equal(restart.m.manualProbeResumeText(),'');assert.equal(writes.at(-1),'');
   const smaller=await fixture();smaller.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
-  smaller.m.getProbeTargets=async()=>subset.slice(0,2);
+  smaller.m.getProbeTargets=async()=>[subset[0],subset[2]];
   smaller.m.probeDelay=async n=>{smaller.events.calls.push(n);return 13;};
   await smaller.ui.batchPingVisibleNodes();
   assert.equal(smaller.ui.batchTestStatusText,'累计已测 2/2 · 本次可用 1/1');
-  assert.deepEqual(smaller.events.calls,[subset[1]]);assert.equal(smaller.m.manualProbeResumeText(),'');
+  assert.deepEqual(smaller.events.calls,[subset[2]]);assert.equal(smaller.m.manualProbeResumeText(),'');
   const changed=await fixture();changed.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
   changed.m.getProbeTargets=async()=>subset;
   const revised=list.map(row=>row.name===subset[0]?{...row,lines:['  server: rotated.example.test']}:row);
   changed.m.getLoadedNodes=()=>revised;
   changed.m.probeDelay=async n=>{changed.events.calls.push(n);return 77;};
   await changed.ui.batchPingVisibleNodes();
-  assert.deepEqual(changed.events.calls,subset,'changed route cannot inherit same-name coverage');
+  assert.deepEqual(changed.events.calls,[subset[0],subset[2],subset[3]],
+    'changed route loses its coverage without invalidating the unchanged timeout');
+  const cellular=await fixture();cellular.m.manualProgress.attach({getString:()=>saved,putStringDurable:async()=>{}});
+  cellular.m.getCurrentNetwork=()=>({networkKey:'cellular:fixture'});
+  cellular.m.getProbeTargets=async()=>subset;
+  cellular.m.probeDelay=async name=>{cellular.events.calls.push(name);return 77;};
+  assert.equal(cellular.m.manualProbeResumeText(),'');
+  await cellular.ui.batchPingVisibleNodes();
+  assert.deepEqual(cellular.events.calls,subset,'a changed network cannot inherit Wi-Fi attempts');
   const broken=await fixture();
   for(const invalid of ['not json', '{}', '[]', '[null]', saved.replace(/"delay":57/, '"delay":-2'),
     saved.replace(/"delay":57/, '"delay":-1'), saved.replace(/"delay":57/, '"delay":0'),
@@ -388,7 +396,7 @@ const fixture=async(chained=false)=>{
   const savedPool=bg.validatedPool.exportJson();
   const beforeList=Array.from(bg.getMeasuredDelays());
   assert.equal(beforeList.length,220);
-  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'已测 219/220');
+  const beforeProgress=bg.manualProbeResumeText();assert.equal(beforeProgress,'','all successes and the timeout finish the sweep');
   for(let round=0;round<3;round++){
     bg.setAppForeground(false);
     if (typeof bg.trimMemoryCaches==='function')bg.trimMemoryCaches();else bg.trimDisposableCaches();
@@ -398,7 +406,7 @@ const fixture=async(chained=false)=>{
     console.log('MEASURE background round='+round+' catalogue='+bg.getLoadedNodes().length+
       ' measured='+next.size+' saved='+priorSamples);
     assert.equal(bg.getLoadedNodes(),catalogue,'subscription catalogue stays loaded');
-    assert.equal(next.size,220,'background must retain all 172 tested rows');
+    assert.equal(next.size,220,'background must retain the full shared round');
     assert.equal(priorSamples,219,'pressure cannot evict earlier successful results');
     assert.equal(bg.validatedPool.exportJson(),savedPool);
     assert.ok(bg.restoredPoolNames.has(priorName));
@@ -408,8 +416,8 @@ const fixture=async(chained=false)=>{
     assert.equal(bg.manualProbeResumeText(),beforeProgress);
   }
   const resumedPlan=await bg.prepareManualProbeScan(()=>false);
-  assert.deepEqual(resumedPlan.remaining,[counted.targets[171]]);resumedPlan.finish();
-  console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results, timeout and remaining work');
+  assert.deepEqual(resumedPlan.remaining.length,220);resumedPlan.finish();
+  console.log('PASS 3 background/pressure/return cycles preserve the catalogue, prior results and timeout');
   const partial=await fixture();
   partial.m.getProbeTargets=async()=>['HK 180','SG 179','JP 100'];
   partial.m.probeDelay=async(n,url,timeout)=>{
@@ -418,7 +426,7 @@ const fixture=async(chained=false)=>{
   };
   await partial.ui.batchPingVisibleNodes();
   assert.equal(partial.events.calls.length,5);
-  assert.ok(partial.events.calls.every(row=>row[2]===6000),'primary and fallback use full final-probe budgets');
+  assert.ok(partial.events.calls.every(row=>row[2]===5000),'primary and fallback use full final-probe budgets');
   assert.equal(partial.events.writes.length,2);
   assert.ok(partial.events.notices.at(-1).includes('未完成 1'));
   assert.equal(partial.events.settles,0);
