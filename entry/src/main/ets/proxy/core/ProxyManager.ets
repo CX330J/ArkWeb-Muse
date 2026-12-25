@@ -8254,6 +8254,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const handoffProbeWindow: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS :
       HANDOFF_SHORT_PROOF_WINDOW_MS;
     const handoffWallLimit: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS : PIPELINED_SLOT0_MAX_WALL_MS;
+    const handoffDeadlineAt: number = started + handoffWallLimit;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
       crossBearer ? CROSS_BEARER_RESERVE_FAIL_FAST_MS : HANDOFF_SHORT_PROOF_WINDOW_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
@@ -8334,10 +8335,11 @@ export class ProxyManagerImpl implements IProxyManager {
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
-      const primaryHealthy: boolean = validLatency(proof) && primaryMs <= handoffWallLimit;
-      if (primaryHealthy) { measured = proof; }
-      if (primaryHealthy) { releaseReserves(); }
-      if (!primaryHealthy) {
+      if (validLatency(proof)) {
+        releaseReserves();
+        if (Date.now() >= handoffDeadlineAt) { return false; }
+        measured = proof;
+      } else {
         if (reserve.length === 0) { return false; }
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
@@ -8353,7 +8355,6 @@ export class ProxyManagerImpl implements IProxyManager {
         measured = best.delay;
         // A candidate delay is never an exit proof. The first write has
         // finished and the gate stays closed through both controller reads.
-        const handoffDeadlineAt: number = started + handoffWallLimit;
         const recoveryBudget: number = Math.min(800, handoffDeadlineAt - Date.now());
         if (recoveryBudget <= 0) { return false; }
         const recoveryDeadline: HandoffProofDeadline =

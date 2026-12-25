@@ -114,19 +114,21 @@ function handoffPlan(scenario, { sameNetwork = false, foreground = true } = {}) 
   manager.rememberedVerifiedNetworkKey = sameNetwork ? NetworkWatcher.queryCurrentEnvironment().networkKey : '';
   return { targetGroup: GROUP_FALLBACK, candidates: scenario.names };
 }
-async function checkRecoveryCutoff(sameNetwork, readMs, queryMs) {
+async function checkHandoffCutoff(sameNetwork, stage, readMs, queryMs) {
   const limit = sameNetwork ? 1900 : 1800;
-  const proofMs = sameNetwork ? 399 : 699;
-  const scenario = await fixture(2, false, [8500, 90], [5000, proofMs]);
+  const recovery = stage === 'recovery';
+  const proofMs = recovery ? (sameNetwork ? 399 : 699) : limit - 1;
+  const scenario = recovery ? await fixture(2, false, [8500, 90], [5000, proofMs]) :
+    await fixture(2, false, [8500, 8500], [proofMs]);
   const manager = scenario.m;
-  const reserve = scenario.names[1];
+  const selected = scenario.names[recovery ? 1 : 0];
   manager.bootPlanCache = handoffPlan(scenario, { sameNetwork });
   manager.bootVerificationDeadlineAt = now + 8500;
   const started = now;
   const fetchGroupNow = manager.fetchGroupNow;
   let readAt, queryAt;
   manager.fetchGroupNow = async () => {
-    if (scenario.proofs.length === 2) {
+    if (scenario.proofs.at(-1)?.selected === selected) {
       readAt = now - started;
       now += readMs;
     }
@@ -134,7 +136,7 @@ async function checkRecoveryCutoff(sameNetwork, readMs, queryMs) {
   };
   const capabilities = connection.getNetCapabilitiesSync;
   connection.getNetCapabilitiesSync = (...args) => {
-    if (manager.realProbeWallMs.has(reserve) && queryAt === undefined) {
+    if (manager.realProbeWallMs.has(selected) && queryAt === undefined) {
       queryAt = now - started;
       now += queryMs;
     }
@@ -146,17 +148,17 @@ async function checkRecoveryCutoff(sameNetwork, readMs, queryMs) {
   } finally {
     connection.getNetCapabilitiesSync = capabilities;
   }
-  const label = `limit=${limit} read=${readMs} query=${queryMs}`;
+  const label = `${stage} limit=${limit} read=${readMs} query=${queryMs}`;
   const timely = readMs === 0 && queryMs === 0;
-  assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names, label);
+  assert.deepEqual(scenario.proofs.map(row => row.selected), recovery ? scenario.names : [selected], label);
   assert.equal(readAt, limit - 1, label);
-  assert.equal(manager.realProbeWallMs.get(reserve), readMs === 0 ? proofMs : undefined,
+  assert.equal(manager.realProbeWallMs.get(selected), readMs === 0 ? proofMs : undefined,
     'terminal read must precede the deadline for proof caching: ' + label);
   assert.equal(queryAt, readMs === 0 ? limit - 1 : undefined, label);
   assert.equal(now - started, limit - 1 + readMs + queryMs, label);
   assert.equal(accepted, timely, 'acceptance must precede the deadline: ' + label);
   assert.deepEqual([...new Set(manager.getMeasuredDelays().values())], timely ? [proofMs] : [], label);
-  assert.equal(manager.snapshot.activeNode, timely ? reserve : '', label);
+  assert.equal(manager.snapshot.activeNode, timely ? selected : '', label);
   assert.equal(manager.snapshot.verifiedExitReady, false, label);
   assert.equal(scenario.active(), 0, label);
 }
@@ -362,8 +364,10 @@ process.on('beforeExit', () => {
   }
   for (const sameNetwork of [false, true]) {
     for (const cost of [0, 1, 2]) {
-      await checkRecoveryCutoff(sameNetwork, 0, cost);
-      if (cost > 0) await checkRecoveryCutoff(sameNetwork, cost, 0);
+      for (const stage of ['recovery', 'primary']) {
+        await checkHandoffCutoff(sameNetwork, stage, 0, cost);
+        if (cost > 0) await checkHandoffCutoff(sameNetwork, stage, cost, 0);
+      }
     }
   }
   console.log('PASS late cross-bearer and same-network recovery cannot extend the absolute handoff cutoff');
