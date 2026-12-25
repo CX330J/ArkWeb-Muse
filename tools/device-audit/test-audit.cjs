@@ -172,13 +172,24 @@ test('short traces never turn a partial bucket count into FPS; empty seconds sta
   assert.equal(lib.summarizeIntervals([5.3, 55.3000000001, 105.301]).longFrameCountOver50ms, 1);
 });
 
+function conversation(position = 0, session = 'private-session', mixed = true) {
+  const root = visiblePage();
+  const web = root.children[0];
+  Object.assign(web.attributes, { role: 'log', conversationId: session, clientHeight: 2000, scrollHeight: 12000, scrollTop: position });
+  const tags = [...Array(20).fill('Text'), ...Array(10).fill('ListItem'), ...Array(4).fill('Image')];
+  if (mixed) tags.push('Video');
+  web.children.push(...tags.map((type, index) => ({ attributes: { type, messageRole: index < 20 ? 'assistant' : undefined } })));
+  return root;
+}
+
 function mockScroll(context, pages, pids) {
   let clock = 0;
   const commands = [];
   const stub = (name, method) => context.mock.method(lib, name, method);
   context.mock.method(Date, 'now', () => clock);
   stub('wait', async delay => { clock += delay; });
-  stub('startApp', async () => ({ ok: true, mode: 'Cold', totalTimeMs: 123 }));
+  let launches = 0;
+  stub('startApp', async () => ({ ok: true, timingValid: true, mode: ++launches === 1 ? 'Cold' : 'Hot', totalTimeMs: 123 }));
   stub('getDisplaySize', async () => ({ width: 1200, height: 2600 }));
   stub('waitForPid', async () => '42');
   stub('pidFor', async () => pids.shift() ?? '42');
@@ -209,8 +220,45 @@ for (const reason of ['代理不可用', '正在加载网页…', 'opaque', 'mis
   });
 }
 
+test('login and recovery controls never qualify as conversation load', async context => {
+  const page = conversation();
+  page.children[0].children[0].attributes.text = '登录';
+  page.children[0].children[1].attributes.text = '忘记密码';
+  const fake = mockScroll(context, [page], []);
+  const result = await scroll.runOneApp(lib.APPS.muse, fake);
+  assert.equal(result.pageState, 'authentication-page');
+  assert.equal(result.stressValid, false);
+  assert.deepEqual(fake.commands, []);
+});
+
+for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'same-pid-new-chat', 'missing-id', 'no-trace']) {
+  test('native collection and mixed-load evidence are independent: ' + scenario, async context => {
+    const positions = Array.from({ length: 50 }, (_, index) => scenario === 'stationary' ? 0 :
+      index % 2 ? (scenario === 'partial-travel' ? 3000 : 10000) : 0);
+    const pages = positions.map((position, index) => conversation(position, scenario === 'missing-id' ? '' :
+      scenario === 'same-pid-new-chat' && index > 3 ? 'other' : 'private-session', scenario !== 'no-media'));
+    const fake = mockScroll(context, pages, []);
+    fake.outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-test-'));
+    fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '), text: 'OpenRecording done' });
+    fake.hdc.receive = async () => {};
+    context.mock.method(lib, 'parseFrameTraceFile', () => ({ available: true, frames: 301, medianFps: 60, durationMs: 5000 }));
+    try {
+      const result = await scroll.runOneApp(lib.APPS.muse, fake);
+      assert.equal(result.nativeCollectionValid, !['no-trace', 'missing-id', 'same-pid-new-chat'].includes(scenario));
+      assert.equal(result.businessLoadValid, ['valid', 'no-trace'].includes(scenario));
+      assert.equal(result.stressValid, scenario === 'valid');
+      assert.equal(result.status === 'completed', scenario === 'valid');
+      assert.ok(!JSON.stringify(result).includes('private-session'));
+      if (scenario === 'same-pid-new-chat') assert.equal(result.scrollActions.flings, 4);
+    } finally {
+      if (fs.existsSync(path.join(fake.outputDir, '.traces'))) fs.rmdirSync(path.join(fake.outputDir, '.traces'));
+      fs.rmdirSync(fake.outputDir);
+    }
+  });
+}
+
 test('PID change stops gestures, never issues Home and never merges restarted RSS', async context => {
-  const fake = mockScroll(context, [visiblePage()], ['43', '43', '43']);
+  const fake = mockScroll(context, [conversation()], ['43', '43', '43']);
   const record = await scroll.runOneApp(lib.APPS.muse, fake);
   const flings = fake.commands.filter(command => command.includes('fling'));
   assert.equal(flings.length, record.scrollActions.flings);

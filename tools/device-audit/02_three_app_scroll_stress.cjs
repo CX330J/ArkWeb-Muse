@@ -51,6 +51,7 @@ function summarizeMemory(samples) {
   };
 }
 
+
 async function scrollBurst(hdc, surface, direction, count, velocity, actions) {
   const fromY = surface.top + surface.height * (direction === 'down' ? 0.74 : 0.26);
   const toY = surface.top + surface.height * (direction === 'down' ? 0.26 : 0.74);
@@ -77,7 +78,10 @@ async function runOneApp(app, context) {
     memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
     frameMetrics: emptyFrameMetrics('not-collected'),
     rafMetrics: lib.UNAVAILABLE,
-    stressValid: lib.UNAVAILABLE,
+    stressValid: false,
+    nativeCollectionValid: false,
+    businessLoadValid: false,
+    businessEvidence: { sameSession: false, mixedContent: false, downDisplacement: false, upDisplacement: false, bottomReached: false, topReached: false },
     newFaultlogs: [],
     scrollActions: { flings: 0, topCycles: 0, bottomCycles: 0, backgroundForegroundRoundTrips: 0 },
     backgroundForeground: null,
@@ -107,14 +111,17 @@ async function runOneApp(app, context) {
   memorySamples.push(startMemory);
   const frameBefore = await lib.sampleFrameMetrics(hdc, app.bundle, { pid: pidStart, windowHint: app.windowHint });
 
-  const inspect = async () => lib.scrollSurface((await lib.safeDumpLayout(hdc, app.bundle)).root);
-  let surface = await inspect();
-  for (let attempt = 0; attempt < 4 && surface.state !== 'scrollable-web'; attempt++) {
+  const inspect = async () => lib.conversationSurface((await lib.safeDumpLayout(hdc, app.bundle)).root);
+  let layout = await inspect();
+  for (let attempt = 0; attempt < 4 && layout.surface.state !== 'scrollable-web'; attempt++) {
     await lib.wait(2000);
-    surface = await inspect();
+    layout = await inspect();
   }
+  const surface = layout.surface;
   record.pageState = surface.state;
   if (surface.state !== 'scrollable-web') {
+    record.nativeCollectionValid = false;
+    record.businessLoadValid = false;
     record.stressValid = false;
     record.status = surface.state === 'proxy-gate' ? 'blocked_proxy_gate' : 'blocked_page_unverified';
     record.frameMetrics = emptyFrameMetrics(surface.state);
@@ -144,39 +151,47 @@ async function runOneApp(app, context) {
     const deadline = startedAt + activeSeconds * 1000;
     let nextMemoryAt = startedAt + 3000;
     let cycle = 0;
-    while (Date.now() < deadline) {
-      cycle += 1;
-      // Alternate short up/down flings; every third cycle runs a full
-      // top/bottom traversal burst.
-      if (cycle % 3 === 0) {
-        await scrollBurst(hdc, surface, 'down', 7, 6000, record.scrollActions);
-        record.scrollActions.bottomCycles += 1;
-        await lib.wait(120);
-        await scrollBurst(hdc, surface, 'up', 7, 6000, record.scrollActions);
-        record.scrollActions.topCycles += 1;
-      } else {
-        await scrollBurst(hdc, surface, 'down', 1, 5000, record.scrollActions);
-        await scrollBurst(hdc, surface, 'up', 1, 5000, record.scrollActions);
+    const evidence = record.businessEvidence;
+    const first = layout;
+    evidence.sameSession = true;
+    evidence.mixedContent = first.mixedContent;
+    const observe = async direction => {
+      const next = await inspect();
+      if (next.surface.state !== 'scrollable-web' || next.session !== first.session || next.limit !== first.limit ||
+          JSON.stringify(next.surface) !== JSON.stringify(first.surface)) {
+        record.pageState = next.surface.state === 'scrollable-web' ? 'conversation-changed' : next.surface.state;
+        evidence.sameSession = false;
+        return false;
       }
+      evidence.mixedContent &&= next.mixedContent;
+      const delta = next.position - layout.position;
+      if (direction === 'down' && delta > 8) {
+        evidence.downDisplacement = true;
+        evidence.bottomReached ||= next.limit - next.position <= 1;
+      }
+      if (direction === 'up' && delta < -8) {
+        evidence.upDisplacement = true;
+        evidence.topReached ||= next.position <= 1;
+      }
+      layout = next;
+      return true;
+    };
+    while (Date.now() < deadline) {
+      const traversal = ++cycle % 3 === 0;
+      for (const direction of ['down', 'up']) {
+        await scrollBurst(hdc, surface, direction, traversal ? 7 : 1, traversal ? 6000 : 5000, record.scrollActions);
+        if (traversal) record.scrollActions[direction === 'down' ? 'bottomCycles' : 'topCycles']++;
+        if (!await observe(direction)) break;
+      }
+      if (!evidence.sameSession) break;
       if (Date.now() >= nextMemoryAt) {
         const pidNow = await lib.pidFor(hdc, app.bundle);
-        if (!pidNow) {
-          record.unexpectedProcessExit = true;
-          record.status = 'process-exited-during-scroll';
-          break;
-        }
         if (pidNow !== pidStart) {
-          record.unexpectedProcessChange = true;
+          if (!pidNow) record.unexpectedProcessExit = true;
+          else record.unexpectedProcessChange = true;
           break;
         }
-        const sample = await lib.sampleMemory(hdc, pidStart);
-        memorySamples.push(sample);
-        surface = await inspect();
-        if (surface.state !== 'scrollable-web') {
-          record.pageState = surface.state;
-          record.stressValid = false;
-          break;
-        }
+        memorySamples.push(await lib.sampleMemory(hdc, pidStart));
         nextMemoryAt = Date.now() + 3000;
       }
     }
@@ -231,10 +246,13 @@ async function runOneApp(app, context) {
     if (!(await hdc.tryShell('rm -f ' + traceRemote)).ok) throw new lib.AuditError('REMOTE_TRACE_CLEANUP_FAILED');
   }
 
+  record.businessLoadValid = record.activeScrollMs >= activeSeconds * 1000 &&
+    Object.values(record.businessEvidence).every(value => value === true);
+
   // One background/foreground round-trip.
   try {
     const beforePid = await lib.pidFor(hdc, app.bundle);
-    if (beforePid !== pidStart || record.stressValid === false || record.unexpectedProcessExit || record.unexpectedProcessChange) {
+    if (beforePid !== pidStart || record.businessLoadValid !== true || record.unexpectedProcessExit || record.unexpectedProcessChange) {
       throw new lib.AuditError('ROUND_TRIP_SKIPPED', 'No stable scroll target');
     }
     await lib.inputKey(hdc, 'Home');
@@ -243,8 +261,11 @@ async function runOneApp(app, context) {
     const relaunch = await lib.startApp(hdc, app.bundle, app.ability);
     await lib.wait(3500);
     const afterPid = await lib.pidFor(hdc, app.bundle);
+    const resumed = await inspect();
+    record.businessEvidence.sameSession &&= resumed.session === layout.session && resumed.surface.state === 'scrollable-web';
+    record.businessLoadValid &&= record.businessEvidence.sameSession;
     const survived = Boolean(beforePid && beforePid === backgroundPid && beforePid === afterPid);
-    const roundTrips = survived && relaunch.ok && relaunch.mode === 'Hot' ? 1 : 0;
+    const roundTrips = survived && relaunch.timingValid === true && relaunch.mode === 'Hot' ? 1 : 0;
     record.backgroundForeground = {
       pidBefore: beforePid || lib.UNAVAILABLE,
       pidWhileBackground: backgroundPid || lib.UNAVAILABLE,
@@ -287,10 +308,14 @@ async function runOneApp(app, context) {
   const faultsAfter = await lib.snapshotFaultlogs(hdc);
   record.faults = { before: faultsBefore, after: faultsAfter };
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
+  record.nativeCollectionValid = Boolean(record.processSurvived && !record.frameMetrics.traceWindowNote &&
+    Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(record.memoryKb.rssDelta) &&
+    record.memoryKb.rssSamples >= 2 && record.activeScrollMs >= activeSeconds * 1000);
+  record.stressValid = record.nativeCollectionValid && record.businessLoadValid && !record.newFaultlogs.length;
   record.status = record.newFaultlogs.length > 0 || !record.processSurvived
     ? 'completed-with-findings'
-    : (!record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(launch.totalTimeMs) &&
-       record.backgroundForeground.roundTrips && Number.isFinite(record.backgroundForeground.relaunch.totalTimeMs) &&
+    : (record.stressValid === true && !record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && launch.timingValid === true &&
+       record.backgroundForeground.roundTrips && record.backgroundForeground.relaunch.timingValid === true &&
        Number.isFinite(record.memoryKb.rssDelta) ? 'completed' : 'completed-with-gaps');
   record.finishedAt = new Date().toISOString();
   log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ' pid=' + record.pidStart + '->' + record.pidEnd + ' rssPeak=' + record.memoryKb.rssPeak);

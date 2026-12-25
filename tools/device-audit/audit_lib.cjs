@@ -1059,6 +1059,9 @@ function scrollSurface(root) {
   const surfaces = visible.filter(entry => entry.isWebRoot);
   if (surfaces.length !== 1) return { state: 'web-surface-unconfirmed' };
   const web = visible.filter(entry => entry.inWeb);
+  if (web.some(entry => textOf(entry.attributes).some(value => /^(登录|忘记密码[？?]?|注册|sign in|log in|forgot\s+pass(?:word)[?]?)$/i.test(value)))) {
+    return { state: 'authentication-page' };
+  }
   if (!web.some(entry => String(entry.attributes.scrollable) === 'true') ||
       web.filter(entry => !entry.isWebRoot && textOf(entry.attributes).length).length < 2) return { state: 'scrollability-unconfirmed' };
   const [left, top, right, bottom] = boundsOf(surfaces[0].attributes);
@@ -1066,6 +1069,33 @@ function scrollSurface(root) {
   if (!viewport || left < 0 || top < 0 || left < viewport[0] || top < viewport[1] ||
       right > viewport[2] || bottom > viewport[3] || bottom - top < 320) return { state: 'web-bounds-invalid' };
   return { state: 'scrollable-web', centerX: (left + right) / 2, top, height: bottom - top };
+}
+
+function conversationSurface(root) {
+  const surface = scrollSurface(root);
+  if (surface.state !== 'scrollable-web') return { surface };
+  const logs = findNodes(root, entry => entry.inWeb && entry.attributes.role === 'log' && String(entry.attributes.scrollable) === 'true');
+  const rejected = { surface: { state: 'conversation-unverified' } };
+  if (logs.length !== 1) return rejected;
+  const { node, attributes } = logs[0];
+  const session = attributes.conversationId ?? attributes['data-conversation-id'];
+  if (typeof session !== 'string' || !session.trim()) return rejected;
+  const [left, top, right, bottom] = boundsOf(attributes);
+  if (top < surface.top || bottom > surface.top + surface.height || bottom - top < 320 || left < 0 ||
+      right > boundsOf(root.attributes)[2]) return rejected;
+  const entries = walkLayout(node).filter(entry => entry.visible && entry.node !== node);
+  const turns = entries.filter(entry => /^(user|assistant)$/.test(entry.attributes.messageRole ?? entry.attributes['data-message-role']));
+  if (!turns.length) return rejected;
+  const kinds = new Set(entries.map(entry => String(entry.attributes.tag || entry.attributes.type || '').toLowerCase()));
+  const count = pattern => entries.filter(entry => pattern.test(entry.attributes.tag || entry.attributes.type)).length;
+  const mixedContent = turns.length >= 20 && count(/^(p|pre|text)$/i) >= 20 && count(/^(image|img)$/i) >= 4 &&
+    (kinds.has('video') || kinds.has('gif')) && count(/^(li|listitem)$/i) >= 10;
+  const metric = value => /^\d+(?:\.\d+)?$/.test(String(value)) && Number.isFinite(Number(value)) ? Number(value) : NaN;
+  const position = metric(attributes.scrollTop);
+  const height = metric(attributes.clientHeight);
+  const limit = metric(attributes.scrollHeight) - height;
+  if (!(height > 0 && limit >= 5 * height && position >= 0 && position <= limit)) return rejected;
+  return { surface: { state: surface.state, centerX: (left + right) / 2, top, height: bottom - top }, session, mixedContent, position, limit };
 }
 
 function webSubtreeStats(node) {
@@ -1565,6 +1595,7 @@ module.exports = {
   textOf,
   safeDumpLayout,
   scrollSurface,
+  conversationSurface,
   walkLayout,
   summarizeLayout,
   layoutContainsLabel,
