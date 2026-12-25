@@ -989,8 +989,7 @@ function centerOf(attributes) {
 }
 
 function isVisible(attributes) {
-  return String((attributes && attributes.visible) || '') !== 'false' &&
-    String((attributes && attributes.enabled) || '') !== 'false';
+  return String(attributes?.visible) !== 'false' && String(attributes?.enabled) !== 'false';
 }
 
 function textOf(attributes) {
@@ -1022,7 +1021,7 @@ async function safeDumpLayout(hdc, bundle) {
 
 function walkLayout(root) {
   const entries = [];
-  function visit(node, depth, inWeb, webRootIndex) {
+  function visit(node, depth, inWeb, parentVisible) {
     if (!node || typeof node !== 'object') return;
     const attributes = node.attributes || {};
     const type = String(attributes.type || '');
@@ -1032,15 +1031,15 @@ function walkLayout(root) {
       attributes: attributes,
       depth: depth,
       inWeb: inWeb || isWebRoot,
-      isWebRoot: isWebRoot
+      isWebRoot: isWebRoot,
+      visible: parentVisible && isVisible(attributes)
     };
     entries.push(entry);
-    const nextWebRoot = isWebRoot ? entries.length - 1 : webRootIndex;
     for (const child of node.children || []) {
-      visit(child, depth + 1, entry.inWeb, nextWebRoot);
+      visit(child, depth + 1, entry.inWeb, entry.visible);
     }
   }
-  visit(root, 0, false, -1);
+  visit(root, 0, false, true);
   return entries;
 }
 
@@ -1075,6 +1074,7 @@ function summarizeLayout(root, options) {
   const nativeEntries = [];
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
+    if (!entry.visible) continue;
     if (entry.isWebRoot) {
       webSubtrees.push(webSubtreeStats(entry.node));
     } else if (!entry.inWeb) {
@@ -1198,16 +1198,20 @@ function findNodes(rootOrSummary, predicate) {
     throw new AuditError('RAW_LAYOUT_REQUIRED', 'findNodes needs the raw layout root, not a summary');
   }
   const entries = walkLayout(rootOrSummary);
+  const viewport = boundsOf(rootOrSummary?.attributes);
   return entries.filter(entry => {
-    if (!isVisible(entry.attributes)) return false;
-    if (!boundsOf(entry.attributes)) return false;
+    if (!entry.visible) return false;
+    const center = centerOf(entry.attributes);
+    if (!center || center[0] < 0 || center[1] < 0) return false;
+    if (viewport && (center[0] < viewport[0] || center[1] < viewport[1] ||
+        center[0] >= viewport[2] || center[1] >= viewport[3])) return false;
     return predicate(entry);
   });
 }
 
 function findNodeByText(root, matcher) {
   const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
-  const entries = findNodes(root, entry => textOf(entry.attributes).some(test));
+  const entries = findNodes(root, entry => !entry.inWeb && textOf(entry.attributes).some(test));
   // Prefer the smallest visible box: the text leaf keeps the tap inside a row.
   entries.sort((a, b) => {
     const areaA = (boundsOf(a.attributes)[2] - boundsOf(a.attributes)[0]) * (boundsOf(a.attributes)[3] - boundsOf(a.attributes)[1]);
@@ -1219,7 +1223,7 @@ function findNodeByText(root, matcher) {
 
 function findAllNodesByText(root, matcher) {
   const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
-  return findNodes(root, entry => textOf(entry.attributes).some(test));
+  return findNodes(root, entry => !entry.inWeb && textOf(entry.attributes).some(test));
 }
 
 /** Find the floating capsule. Some builds expose only the badge glyph. */
