@@ -2,7 +2,7 @@
 
 Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
 
-**三仓均未改动。先做出口阻断和证明时限，再迁移缓存与界面；不要按历史顺序整批 cherry-pick。** 以下派发单以产品快照为准。主模型另审本地 `2c52c23`：若只移植产品参数而不检查最低探测预算，备用探测可能一次也发不出去。
+**三仓均未改动。先做出口阻断和证明时限，再迁移缓存与界面；不要按历史顺序整批 cherry-pick。** 以下派发单以产品快照为准。主模型另审本地 `2c52c23` 与 `1f0c9a9`：既要核对请求是否真正发出，也要防止未发包的候选被当成已耗尽。
 
 ## 最近 30 条派发单
 
@@ -30,6 +30,18 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 |Omni|原生 `:1843/1852/1862` 的通用暂停与 `:1868` 带键暂停分测，保留 `pausedIngressKey` 匹配；`Deadline:63` 补重复结束。|`PM:7686/7823/7835` 改候选样本；另查 `:7623/7660/7665`，`:7958` 查终读，`:6237/6287` 为 `probeDelay/probeDelayRaw`；保留 `:2745/2769` 的 Wi-Fi 预启动撤权次序。|`entryability/EntryAbility.ets:481/502` → `app/GeminiCoordinator.ets:7295`，`:2075` 刷新；`ui/proxy/NodeExplorerView.ets:1647`、`proxy/config/ConfigBuilder.ets:208`。三个服务分别验证。|
 
 本地追加单（不属于上述 30 条）：`2c52c23` 为 `proxy/core/ProxyProbeScheduler.ets` 增加独立的 `HANDOFF_RESERVE`，在 PM 中仅允许不写缓存的切网备用探测使用短预算，并在 `writeRoute` 最后读回后再查截止。目标仓应先测本仓窗口与最低门槛的关系，不直接复制枚举值。用 `tools/test-muse-slow-chain-probes.cjs` 的真实调度器加 HTTP 替身重放：普通链式 1499/1500、备用 799/800、切网 25+1075、备用证明 699/700/701 ms。`e74b61d`、`54abd57`、`70e93a2` 是配套测试参考，不能代替目标仓回归。
+
+### C/D 追加单：未发包候选的下一轮资格
+
+`1f0c9a9` 只修正 Muse 的记账，不调整后台启动策略。三仓的预算不足路径都可能返回 `STICKY_PROBE_OFFLINE`（`-2`），**不得把所有 `-2` 都改为未发包**。在各仓用独立结果或准入信息区分预算不足、已发送失败、已发送超时和取消，保留网络代次隔离。下列均为固定目标 `ProxyManager.ets` 的静态落点，未在目标运行。
+
+|派发对象|检查准入 → 记录 → 后续筛选|必须保留的差异|
+|---|---|---|
+|ChatGPT|`:6228/6233/6256/6264` → `:7566/7635` → `:8876`|同时查排队前后与共享请求的剩余量，保留 `:7578` 对明确失败的区分。|
+|Gemini|`:6097/6112/6118/6123` → `:7540/7598` → `:8722`|中转已请求不等于落地已测；检查 `:7551` 的全失败判断，不改变默认网首事件锚点。|
+|Omni|`:6307/6309/6312` → `:7732/7819` → `:8753`|区分排队、实际执行与整轮预算；检查 `:7750`，分别回归三个服务，不合并身份。|
+
+交付每仓一份假钟记录：启动时刻、余量、主/备 URL 请求数、被排除候选、独立证明、最终样本、授权状态和未释放请求数。参照 Muse 18 项慢链组验证：跨承载余量 800/799 ms，前台同网证明 399/400/401 ms，隐藏页同网余量 500 ms 时首轮零请求、下一轮仍可测主 URL。按目标预算重推边界，不照抄毫秒数。只允许明确未发包的样本重入，不重放已耗尽的同轮请求。
 
 ## 范围和复现
 
@@ -118,8 +130,11 @@ $extra = @{
 }
 $common = 'network-direct-authorization','handoff-boot-supersession','handoff-probe-cancellation','manual-probe-coverage','network-handoff','handoff-proof-race'
 foreach ($case in ($common + $extra[$app])) {
-  node "tools/test-$case.cjs"
-  if ($LASTEXITCODE -ne 0) { throw "$app failed: $case" }
+  $lines = @(node "tools/test-$case.cjs")
+  if ($LASTEXITCODE -ne 0 -or !$lines.Count) { throw "$app failed: $case" }
+  if ($case -eq 'network-handoff' -and $lines[-1] -notmatch '^Network handoff: [1-9]\d* behavior tests passed\.$') { throw $case }
+  if ($case -eq 'handoff-proof-race' -and $lines[-1] -ne 'PASS returning to the foreground expedites a pending background comparison once') { throw $case }
+  "$case : $($lines[-1])"
 }
 ```
 

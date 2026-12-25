@@ -2,7 +2,7 @@
 
 Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
 
-**从 `e31eeff` 接续，Muse 42/42 组通过，两次独立内存反测均检出回退。** `980cc43..e31eeff` 共 5 个提交、15 个路径。本地 `2c52c23` 修复链式备用探测无法发出及最终读回截止检查，不在产品快照中。仅在 `codex/muse-06-port-matrix` 本地提交；未改其他工作树，未构建、安装、运行模拟器或推送。三仓待主模型审核。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
+**从 `e31eeff` 接续，Muse 42/42 组通过，两次独立内存反测均检出回退。** `980cc43..e31eeff` 共 5 个提交、15 个路径。本地 `2c52c23` 修复链式备用探测准入和终读截止；`1f0c9a9` 修复未发包却被排除出下一轮的问题。两项都不在产品快照中。仅在 `codex/muse-06-port-matrix` 本地提交；未改其他工作树，未构建、安装、运行模拟器或推送。三仓待主模型审核。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
 
 ## 官方文档依据
 
@@ -17,7 +17,7 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 
 接续复核：`harmonyos-guides/net-connection-manager` 以默认网号有效、含 `NET_CAPABILITY_VALIDATED` 且不含 `NET_CAPABILITY_CHECKING_CONNECTIVITY` 判断可上网。`NetworkWatcher.ets:469` 和 `test-wave7-a1-network-watcher.cjs:127` 覆盖两个标志同时存在时不通过。ArkWeb 加载前要等 `ProxyController` 变更回调，回调本身不证明具体出口可用。
 
-`js-apis-http` 与本机官方 SDK `@ohos.net.http.d.ts:439` 一致：`reuseConnections?` 从 26.0.0 起提供，默认复用。`:2523` 的 `connectionExtraInfo?` 从 API 24 起可选，`:2598/2606/2614` 分别为复用、代理和缓存标志。`ProxyManager.ets:8441` 显式禁缓存和复用；`:8462` 在详情存在时拒绝复用、非代理或命中缓存的回复，详情整体缺失时仍可能按状态码通过。不要把缺失信息或 HTTP 替身成功当作真实出口证据。请求对象的 `destroy()` 与底层连接是否复用是两项不同检查。
+`js-apis-http` 与本机官方 SDK `@ohos.net.http.d.ts:439` 一致：`reuseConnections?` 从 26.0.0 起提供，默认复用。`:2523` 的 `connectionExtraInfo?` 从 API 24 起可选，`:2598/2606/2614` 分别为复用、代理和缓存标志。`1f0c9a9` 的 `ProxyManager.ets:8446` 显式禁缓存和复用；`:8467` 在详情存在时拒绝复用、非代理或命中缓存的回复，详情整体缺失时仍可能按状态码通过。不要把缺失信息或 HTTP 替身成功当作真实出口证据。请求对象的 `destroy()` 与底层连接是否复用是两项不同检查。
 
 ## 现状缺陷 → 改动方案 → 轻量测试对比
 
@@ -40,13 +40,23 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 |① 将 `tryHandoffPlan` 的 `HANDOFF_RESERVE` 换回 `RESERVE`，保留终读检查|跨承载 25 ms 启动，余量 1075 ms 低于普通链式门槛 1500 ms。`:244` 报 `the reserve must actually reach the controller`，实际 `[]`，期望 `[1075]`，退出 1。|HTTP 替身收到一次 1075 ms 请求；普通链式同预算仍返回 `-3` 且零请求。|
 |② 只去掉 `writeRoute` 最后一次读回后的 `remainingMs() <= 0` 拒绝条件，保留分流|1100 ms 接管，硬截止 1800 ms。`:248` 报 `recovery latency: 700`，实际 `true`，期望 `false`，退出 1。|699 ms 成功，700、701 ms 均拒绝；无残留请求，`verifiedExitReady` 仍为 `false`。|
 
-退出两个变体后直接运行原脚本，退出 0、15 条 PASS，最后一条为 `a remembered-route proof beyond the ceiling remains fail-closed`。假钟断言的是边界和调用次序，1075 ms 是传给控制器替身的预算，不是测得的网络时延。
+表中行号对应 `e31eeff`。退出两个变体后直接运行原脚本，退出 0、15 条 PASS。`1f0c9a9` 再次反测，分别在 `:250` 和 `:254` 命中相同断言并退出 1；未注入版本扩至 18 条 PASS，末条为 `a remembered-route proof beyond the ceiling remains fail-closed`。假钟断言的是边界和调用次序，1075 ms 是传给控制器替身的预算，不是测得的网络时延。
+
+### 本次新增：预算不足不等于探测失败
+
+|依据与缺陷|改动方案|轻量测试对比|
+|---|---|---|
+|`ProxyManager.ets` 的预算不足返回值 `-3` 表示没有发包。隐藏页同网在 1000 ms 调用备用，1500 ms 软截止只剩 500 ms。原逻辑在调用前就记入 `sampled`，下一轮据此排除未测节点。|`1f0c9a9` 按返回结果从已尝试集合移除明确的 `-3`，不把全为预算不足的一轮计成快速失败。保留已发出但未及时完成的项；未降低 800/1500 ms 门槛或延长截止。|旧版首轮零控制器请求却排除主备两项，下一轮发出两个备用 URL 请求；新增断言退出 1。修复后首轮 1900 ms 结束、无样本且未授权，只排除主项；下一轮一个主 URL 请求再独立证明。|
+|定时回调晚到可能跨越准入线；同网与跨承载的余量不同。|真实调度器接 HTTP 替身，延后 25 ms 定时任务的实际执行时刻，另测同网前台。|跨承载在 300/301 ms 启动分别剩 800/799 ms：前者请求失败并标快速失败，后者零请求、不标失败。前台同网发出 1425 ms 请求，1500 ms 接管；恢复 399 ms 只写 399，400/401 ms 均拒绝且不写样本。另验非有限值、负预算。|
+|旧矩阵允许空 `--commit` 回落全量，且漏检 T0 配对、运行清单和目标入口漂移。|`4403364` 限定 7–40 位小写十六进制前缀；`5a376be` 由历史 T0 路径反查两份文档和运行顺序，读取目标树核对每仓 6+4 项。|10 组异常参数退出 2，7/40 位有效前缀定位相同提交。14 个内存错配均被拒绝，恢复后两种矩阵通过。索引 279 行与生成值逐字一致，最近 30 行顺序与产品 `rev-list` 一致。|
+
+单独撤销快速失败判断、已测集合移除逻辑，各自命中 `test-muse-slow-chain-probes.cjs:274` 和 `:275`，均退出 1。最终 42 组检查退出码、输出行数并复核末条，其中原五组及慢链组另核对精确终止标记。没有把脚本输出行数当作断言总数。
 
 ### 复核与派发
 
 `python -B tools/muse_port_matrix.py --recent` 按产品树比较；不带参数保留 274 条历史产品提交及原五条测试的合并视图。`6810dfc` 在两个视图中的最终 blob 仅两项不同，正是本地修改过的 `test-handoff-proof-race.cjs`、`test-wave8-b1-edge-fixes.cjs`。`e95bdb1 --ranges` 的 ChatGPT/Gemini/Omni 分别为 707/715/710 个区间，逆序应用至目标行序列后均与产品最终版一致。五类错误参数、漏派、重复派发、快照行漂移、索引变动、目标引用漂移均被拒绝。自动检查验证清单和对象，不证明各函数行为等价。
 
-按[派发单](muse-port-spec.md) A → B → C → D 实施：ChatGPT 先查重复暂停与停止屏障；Gemini 保留现有原生首次截止和默认网络验证；Omni 以 `098aba4` 为准，先解决旧工作区和未提交修改，再区分通用暂停与带键暂停。三仓 C 项均要防止独立证明成功后仍把候选测速写回。每仓另审 `2c52c23`，不能只压缩常量。**隐藏页同网**若到 1000 ms 才排备用，1500 ms 软截止只剩 500 ms，低于 800 ms，仍可能不发备用请求；不要用替身“已启动”推断控制器实际收到请求。这一策略需单独评审，未放宽后台门槛。
+按[派发单](muse-port-spec.md) A → B → C → D 实施：ChatGPT 先查重复暂停与停止屏障；Gemini 保留现有原生首次截止和默认网络验证；Omni 以 `098aba4` 为准，先解决旧工作区和未提交修改，再区分通用暂停与带键暂停。三仓 C 项均要防止独立证明成功后仍把候选测速写回。每仓另审 `2c52c23` 与 `1f0c9a9`。隐藏页同网仍可能不发首轮备用请求；是否提前启动属策略决策，不在此次修复内。
 
 ## 原五组修复记录
 
@@ -84,6 +94,8 @@ foreach ($case in ($focus + $related + $extra)) {
   $lines = @(node "tools/test-$case.cjs")
   if ($LASTEXITCODE -ne 0 -or !$lines.Count) { throw $case }
   if ($case -in $focus -and $lines[-1] -ne $last[$focus.IndexOf($case)]) { throw "unfinished: $case" }
+  if ($case -eq 'muse-slow-chain-probes' -and ($lines.Count -ne 18 -or
+      $lines[-1] -ne 'PASS a remembered-route proof beyond the ceiling remains fail-closed')) { throw $case }
   "$case : $($lines[-1])"
 }
 python -B tools/muse_port_matrix.py && python -B tools/muse_port_matrix.py --recent
@@ -100,7 +112,7 @@ python -B tools/muse_port_matrix.py && python -B tools/muse_port_matrix.py --rec
 |① 非单一真相|`tools/test-network-handoff.cjs:100` 的夹具由多个脚本按源码边界提取。会长：下一次调整夹具时先将共享部分显式导出，再逐一回归调用者；本轮保留原边界。|
 |② 死码或旧说明|`handoff-proof-2026-12-16.md:16` 为历史 250 ms 说明。不长：只作历史对照，下次更新运行手册时明确新预算。|
 |③ 重复、命名与常量|`tools/test-handoff-proof-race.cjs:169` 起刻意保留独立数值预期。不长：预算变化时联合评审，不从被测源码直接导入预期值。|
-|④ 越界夹带|无无关改动。除测试、工具和文档，`2c52c23` 单独修改 `entry/src/main/ets/proxy/core/ProxyManager.ets` 与 `entry/src/main/ets/proxy/core/ProxyProbeScheduler.ets`，须主模型独立审查。未写入 SDK、签名、构建产物或外仓。|
+|④ 越界夹带|无无关改动。`2c52c23` 修改 `entry/src/main/ets/proxy/core/ProxyManager.ets` 与 `entry/src/main/ets/proxy/core/ProxyProbeScheduler.ets`，`1f0c9a9` 只追加前者及配套测试，两步须主模型独立审查。未写入 SDK、签名、构建产物或外仓。|
 |⑤ 静默失败|`tools/test-network-handoff.cjs:95` 原有未完成异步用例可静默退出。会长：本轮已加退出检查及遗漏回调负测；其他套件仍须核对终止标记。|
 |⑥ 不表意局部名|`tools/test-handoff-proof-race.cjs:33` 的既有夹具在多处用短名。不长：后续独立整理时按角色命名，本轮不扩展重命名范围。|
 
@@ -108,4 +120,6 @@ python -B tools/muse_port_matrix.py && python -B tools/muse_port_matrix.py --rec
 
 原工作树 `D:\castor-logs\codex-castor\worktrees\muse-06-port-matrix`，分支 `codex/muse-06-port-matrix`，本次起点 `e31eeff`。主模型用 `git status -sb`、`git log --oneline fb5f496..HEAD` 和 `git show 2c52c23` 复核，随后运行上面的轻量检查。只做本地提交，不推送。按四仓已固定的本地远端跟踪引用复验，不能据此断言远端此刻未变。
 
-**未验证范围：** 两份 ArkTS 文件在上次 TypeScript 转译中语法诊断数为 0，不等于通过 ArkTS 编译。没有执行 Hvigor、HAP 打包、原生编译、安装、真机或模拟器测试；未测真实代理出口、切网耗时、页面表现、功耗及设备内存。ChatGPT、Gemini、Omni 只读核对 Git 对象和入口，没有执行目标脚本、移植、合并或推送。主模型须独立审核 `2c52c23` 和隐藏页余量策略。
+本次报告定稿前检查点：77 个不同 `response_id`、89 次工具返回、1 个 `turn_id`，最大单次输入 130707 tokens。记录仅见 `gpt-6.3-astra`，未见回退事件；无法独立验证路由层禁回退配置。
+
+**未验证范围：** 两份 ArkTS 文件本次 TypeScript 转译语法诊断数为 0，不等于通过 ArkTS 编译。没有执行 Hvigor、HAP 打包、原生编译、安装、真机或模拟器测试；未测真实代理出口、切网耗时、页面表现、功耗及设备内存。ChatGPT、Gemini、Omni 只读核对 Git 对象和入口，没有执行目标脚本、移植、合并或推送。
