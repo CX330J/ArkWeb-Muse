@@ -424,6 +424,97 @@ test('cold start normalizes an orphan active id without overwriting an unreadabl
     else assert.equal(persisted.get(KEY_REGISTRY), raw);
   }
 });
+function activationSubject(subs) {
+  const queue = require(path.join(root, 'app/ProxyLifecycleQueue.ets'));
+  const contracts = require(path.join(root, 'contracts/ProxyContracts.ets'));
+  const helpers = require(path.join(root, 'app/CoordinatorHelpers.ets'));
+  const subject = coordinator(subs, ['activateSubscription', 'runActivateSubscriptionTransition',
+    'subscriptionTransitionOutcome'], {
+    ...queue, ...contracts, ...helpers, ...load('subscription/Subscriptions'), TAG: 'fixture',
+    CoreServices: { logger: log }, buildKernelReloadOutcome: (restarted, busy) => ({ restarted, busy })
+  });
+  return Object.assign(subject, {
+    lifecycleQueue: new queue.ProxyLifecycleQueue(() => false, { maxBusyRetries: 0 }),
+    applies: 0, refreshGateView() {}, errText: () => 'fixture',
+    proxyManager: { isBusy: () => false, getSnapshot: () => ({ state: contracts.ProxyRuntimeState.STOPPED }) },
+    async applyKernelConfigChange() { this.applies++; return { restarted: true, busy: false }; }
+  });
+}
+test('queued activation after confirmed deletion skips cache reads, kernel apply and success toast', async () => {
+  const { subs, snapshots, persisted, release } = await heldRegistry('A', 'B');
+  const subject = activationSubject(subs);
+  let reads = 0;
+  subs.getActiveData = async () => { reads++; return null; };
+  const deletion = subs.remove('B');
+  await settle();
+  const activation = subject.activateSubscription('B');
+  await settle();
+  assert.equal(snapshots.length, 1);
+  release();
+  await Promise.all([deletion, activation]);
+  await assertRestored(subs, persisted, ['A'], 'A');
+  assert.deepEqual([reads, subject.applies, subject.publications, snapshots.length], [0, 0, 0, 1]);
+  assert.deepEqual(subject.messages, []);
+});
+test('activation distinguishes session-only, durable and unapplied switches and retries without another apply', async () => {
+  for (const failFlush of [true, false]) {
+    for (const kernel of ['ok', 'busy', 'failed']) {
+      const { subs, persisted, snapshots, failedFlushes, release } = await heldRegistry('A', 'B');
+      const subject = activationSubject(subs);
+      subject.proxyManager.isBusy = () => kernel === 'busy';
+      subject.applyKernelConfigChange = async () => {
+        subject.applies++;
+        return { restarted: kernel === 'ok', busy: false };
+      };
+      if (failFlush) failedFlushes.add(1);
+      release();
+      await subject.activateSubscription('B');
+      assert.equal(subs.getActiveId(), 'B');
+      assert.equal(persisted.get(KEY_ACTIVE_ID), failFlush ? 'A' : 'B');
+      assert.equal(subs.registrySavePending, failFlush);
+      assert.equal(subject.messages.length, 1);
+      const message = subject.messages[0];
+      assert.equal(message.includes('仅本次'), failFlush);
+      assert.equal(message.includes('保存失败'), failFlush);
+      assert.equal(message.includes('已切换当前订阅'), !failFlush);
+      assert.equal(message.includes('内核'), kernel !== 'ok');
+      assert.equal(await subs.retryPendingRegistrySave(), true);
+      await assertRestored(subs, persisted, ['A', 'B'], 'B');
+      assert.equal(snapshots.length, failFlush ? 2 : 1);
+      assert.equal(subject.applies, kernel === 'busy' ? 0 : 1);
+    }
+  }
+});
+test('a stale activation never applies after a delayed cache read or toasts after a delayed reload', async () => {
+  for (const phase of ['read', 'apply']) {
+    for (const stale of ['delete', 'dispose', 'replace']) {
+      const { subs, release } = await heldRegistry('A', 'B');
+      const subject = activationSubject(subs);
+      release();
+      const gate = deferred(), entered = deferred();
+      if (phase === 'read') {
+        subs.getActiveData = async () => { entered.resolve(); await gate.promise; return null; };
+      } else {
+        subject.applyKernelConfigChange = async () => {
+          subject.applies++;
+          entered.resolve();
+          await gate.promise;
+          return { restarted: true, busy: false };
+        };
+      }
+      const switchToB = subject.activateSubscription('B');
+      await entered.promise;
+      if (stale === 'delete') await subs.remove('B');
+      if (stale === 'dispose') subject.disposed = true;
+      if (stale === 'replace') subject.subs = subscriptions('C');
+      gate.resolve();
+      await switchToB;
+      assert.equal(subject.applies, phase === 'read' ? 0 : 1);
+      assert.equal(subject.publications, 0);
+      assert.deepEqual(subject.messages, []);
+    }
+  }
+});
 test('queued refreshes cannot undo a later activation on the real preference pump', async () => {
   const { subs, snapshots, release, persisted } = await heldRegistry('A', 'B');
   const first = subs.refreshSubscription('A');

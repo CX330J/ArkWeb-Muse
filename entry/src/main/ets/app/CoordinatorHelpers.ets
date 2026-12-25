@@ -421,8 +421,11 @@ export function formatChainApplyFailure(redactedReason: string): string {
   return '链式配置已保存，' + (reason.length > 0 ? '内核应用失败：' + reason : '内核未能应用新配置，请重试');
 }
 
-/** P2-21: honest subscription-activation toast (the switch itself persisted). */
-export function formatSubscriptionActivatedToast(restarted: boolean): string {
+export function formatSubscriptionActivatedToast(restarted: boolean, durable: boolean = true): string {
+  if (!durable) {
+    return restarted ? '当前订阅仅本次运行生效，订阅信息保存失败'
+      : '订阅选择仅本次保留，订阅信息保存失败，内核应用未完成（请稍后重试）';
+  }
   return restarted ? '已切换当前订阅'
     : '已切换当前订阅，但内核重启未完成（请稍后重试）';
 }

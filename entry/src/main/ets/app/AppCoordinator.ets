@@ -196,6 +196,7 @@ import {
   DEFAULT_REFRESH_CONCURRENCY,
   isSubscriptionEnabled,
   redactUrlSecrets,
+  SubscriptionActivation,
   Subscriptions,
   SubscriptionOpResult
 } from '../proxy/subscription/Subscriptions';
@@ -1046,7 +1047,7 @@ interface FilterConfigTransitionOutcome {
 /** Result of one subscription-activation persist + apply transition. */
 interface SubscriptionTransitionOutcome {
   result: ProxyTransitionResult;
-  restarted: boolean;
+  activation: SubscriptionActivation;
 }
 
 function buildEnableOutcome(ok: boolean, busy: boolean): EnableTransitionOutcome {
@@ -5333,55 +5334,50 @@ export class AppCoordinator {
 
   async activateSubscription(id: string): Promise<void> {
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
-      return;
-    }
-    let restarted: boolean = true;
+    if (this.disposed || subs === null) { return; }
+    let transition: SubscriptionTransitionOutcome = this.subscriptionTransitionOutcome(proxyTransitionDone());
     const completion: ProxyTransitionCompletion = await this.lifecycleQueue.enqueue(
       PROXY_LANE_SUBSCRIPTION_ACTIVE, 'activate-subscription',
       async (seq: number): Promise<ProxyTransitionResult> => {
-        const outcome: SubscriptionTransitionOutcome =
-          await this.runActivateSubscriptionTransition(subs, id, seq);
-        restarted = outcome.restarted;
-        return outcome.result;
+        transition = await this.runActivateSubscriptionTransition(subs, id, seq);
+        return transition.result;
       });
-    if (completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED ||
+    if (this.disposed || this.subs !== subs || completion.result.outcome === ProxyTransitionOutcome.SUPERSEDED ||
       this.lifecycleQueue.isSupersededInLane(PROXY_LANE_SUBSCRIPTION_ACTIVE,
         completion.seq)) {
       return;
     }
-    // P2-21: the switch IS persisted; only the live kernel reload can be
-    // refused (busy) or fail. Never toast a false live success.
-    if (completion.result.outcome === ProxyTransitionOutcome.BUSY) {
-      this.toast(formatSubscriptionActivatedToast(false));
-    } else if (completion.result.outcome === ProxyTransitionOutcome.FAILED) {
-      this.toast(formatSubscriptionActivatedToast(false));
-    } else {
-      this.toast(formatSubscriptionActivatedToast(restarted));
+    if (transition.activation === SubscriptionActivation.SKIPPED) {
+      if (completion.result.outcome === ProxyTransitionOutcome.FAILED) { this.toast('订阅切换失败，请重试'); }
+      return;
     }
+    if (subs.getActiveId() !== id) { return; }
+    this.toast(formatSubscriptionActivatedToast(completion.result.outcome === ProxyTransitionOutcome.COMPLETED,
+      transition.activation === SubscriptionActivation.DURABLE));
   }
 
   private async runActivateSubscriptionTransition(subs: Subscriptions, id: string,
     seq: number): Promise<SubscriptionTransitionOutcome> {
-    if (this.disposed) {
-      return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
-    }
+    const current = (): boolean => !this.disposed && this.subs === subs && subs.getActiveId() === id;
+    if (this.disposed || this.subs !== subs) { return this.subscriptionTransitionOutcome(proxyTransitionDone()); }
+    let activation: SubscriptionActivation = SubscriptionActivation.SKIPPED;
     try {
-      await subs.setActive(id);
-      await subs.getActiveData();
-      this.refreshProxyData();
-      if (this.disposed) {
-        return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
+      activation = await subs.setActive(id);
+      if (activation === SubscriptionActivation.SKIPPED || !current()) {
+        return this.subscriptionTransitionOutcome(proxyTransitionDone());
       }
+      await subs.getActiveData();
+      if (!current()) { return this.subscriptionTransitionOutcome(proxyTransitionDone()); }
+      this.refreshProxyData();
       if (this.proxyManager.isBusy()) {
-        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), false);
+        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), activation);
       }
       // A newer activation is already queued: it will reload the final active
       // subscription. Do not drop live connections for a stale one.
       if (this.lifecycleQueue.isSupersededInLane(PROXY_LANE_SUBSCRIPTION_ACTIVE, seq) &&
         this.lifecycleQueue.hasPendingForLane(PROXY_LANE_SUBSCRIPTION_ACTIVE)) {
         this.publish();
-        return this.subscriptionTransitionOutcome(proxyTransitionDone(), true);
+        return this.subscriptionTransitionOutcome(proxyTransitionDone(), activation);
       }
       // STANDARD can also keep a verified route when only its policy
       // changed. A different node inventory retains the full recovery path.
@@ -5395,28 +5391,31 @@ export class AppCoordinator {
       } else {
         reload = await this.applyKernelConfigChange();
       }
+      if (!current()) { return this.subscriptionTransitionOutcome(proxyTransitionDone()); }
       if (reload.busy) {
-        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), false);
+        return this.subscriptionTransitionOutcome(proxyTransitionBusy(), activation);
       }
       this.refreshProxyData();
       this.refreshGateView();
       this.publish();
       return this.subscriptionTransitionOutcome(
         reload.restarted ? proxyTransitionDone() : proxyTransitionFailed(''),
-        reload.restarted);
+        activation);
     } catch (err) {
-      CoreServices.logger.warn(TAG, 'activate subscription failed: ' + this.errText(err));
-      this.refreshProxyData();
-      this.publish();
-      return this.subscriptionTransitionOutcome(proxyTransitionFailed(''), false);
+      CoreServices.logger.warn(TAG, 'activate subscription failed');
+      if (current()) {
+        this.refreshProxyData();
+        this.publish();
+      }
+      return this.subscriptionTransitionOutcome(proxyTransitionFailed(''), activation);
     }
   }
 
   private subscriptionTransitionOutcome(result: ProxyTransitionResult,
-    restarted: boolean): SubscriptionTransitionOutcome {
+    activation: SubscriptionActivation = SubscriptionActivation.SKIPPED): SubscriptionTransitionOutcome {
     const outcome: SubscriptionTransitionOutcome = {
       result: result,
-      restarted: restarted
+      activation: activation
     };
     return outcome;
   }

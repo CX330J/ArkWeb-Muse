@@ -62,6 +62,12 @@ enum RegistryWrite {
   SKIPPED
 }
 
+export enum SubscriptionActivation {
+  SKIPPED,
+  SESSION_ONLY,
+  DURABLE
+}
+
 /** Registry JSON model (IPreferencesStore holds strings). */
 interface RegistryEntry {
   id: string;
@@ -992,7 +998,7 @@ export class Subscriptions {
   }
 
   /** Switch the active subscription. */
-  async setActive(id: string): Promise<void> {
+  async setActive(id: string): Promise<SubscriptionActivation> {
     // Idempotent: an early UI switch must not run against an empty registry.
     await this.init();
     const result: RegistryWrite = await this.persist((): boolean => {
@@ -1001,9 +1007,11 @@ export class Subscriptions {
       this.invalidatePoolCache();
       return true;
     });
-    if (result === RegistryWrite.SKIPPED) { return; }
+    if (result === RegistryWrite.SKIPPED || this.activeId !== id) { return SubscriptionActivation.SKIPPED; }
     // Active-first ordering changed: refresh the merged redundant pool.
     await this.getPooledData();
+    if (this.activeId !== id) { return SubscriptionActivation.SKIPPED; }
+    return result === RegistryWrite.DURABLE ? SubscriptionActivation.DURABLE : SubscriptionActivation.SESSION_ONLY;
   }
 
   /**
