@@ -1960,16 +1960,21 @@ export class Subscriptions {
 
   private async persist(records: Array<SubscriptionRecord> = this.records,
     activeId: string = this.activeId): Promise<RegistryWrite> {
-    const write: Promise<RegistryWrite> = this.writeRegistry(records, activeId);
+    const previous: Promise<RegistryWrite> = this.registryWrite !== null
+      ? this.registryWrite : Promise.resolve(RegistryWrite.DURABLE);
+    const write: Promise<RegistryWrite> = previous.then(
+      (): Promise<RegistryWrite> => this.writeRegistry(records, activeId),
+      (): Promise<RegistryWrite> => this.writeRegistry(records, activeId));
     this.registryWrite = write;
-    const result: RegistryWrite = await write;
-    if (this.registryWrite === write) {
-      this.registryWrite = null;
-      if (result === RegistryWrite.DURABLE || records === this.records) {
-        this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
+    return write.then((result: RegistryWrite): RegistryWrite => {
+      if (this.registryWrite === write) {
+        this.registryWrite = null;
+        if (result === RegistryWrite.DURABLE || records === this.records) {
+          this.registryNeedsRetry = result !== RegistryWrite.DURABLE;
+        }
       }
-    }
-    return result;
+      return result;
+    });
   }
 
   private async writeRegistry(records: Array<SubscriptionRecord>, activeId: string): Promise<RegistryWrite> {

@@ -218,6 +218,43 @@ test('registry and active ID settle together even when either key rejects first'
     assert.equal((await refresh).registrySaveFailed, true);
   }
 });
+test('concurrent registry snapshots serialize so an older write cannot overwrite a newer one', async () => {
+  const subs = subscriptions('old');
+  const gates = [];
+  const persisted = new Map();
+  let current = null;
+  subs.prefs = { putStringDurable(key, value) {
+    if (key === KEY_REGISTRY) {
+      current = { registry: value, active: '', waiters: [] };
+      current.finish = () => {
+        persisted.set(KEY_REGISTRY, current.registry);
+        persisted.set(KEY_ACTIVE_ID, current.active);
+        for (const resolve of current.waiters) { resolve(); }
+      };
+      gates.push(current);
+    } else {
+      current.active = value;
+    }
+    const group = current;
+    return new Promise(resolve => { group.waiters.push(resolve); });
+  } };
+  const oldRecord = { id: 'old', name: 'old', url: '', enabled: true,
+    updatedAt: 1, nodeCount: 1, updateIntervalHours: 6, active: true };
+  const newRecord = { id: 'new', name: 'new', url: '', enabled: true,
+    updatedAt: 2, nodeCount: 1, updateIntervalHours: 6, active: true };
+  const first = subs.persist([oldRecord], 'old');
+  await settle();
+  const second = subs.persist([newRecord], 'new');
+  await settle();
+  assert.equal(gates.length, 1);
+  gates[0].finish();
+  await settle();
+  assert.equal(gates.length, 2);
+  gates[1].finish();
+  await Promise.all([first, second]);
+  assert.equal(JSON.parse(persisted.get(KEY_REGISTRY))[0].id, 'new');
+  assert.equal(persisted.get(KEY_ACTIVE_ID), 'new');
+});
 test('real preference facade waits for shared flush, rolls back failure and retries locally after backoff', async () => {
   const subs = subscriptions('first');
   await subs.init();
@@ -322,11 +359,13 @@ test('a late registry failure cannot turn a superseded slot into a fresh update 
     const old = batch ? subs.refreshAllSubscriptions(1) : subs.refreshSubscription('first');
     await settle();
     assert.equal(calls, 2);
-    const current = await subs.refreshSubscription('first');
+    const currentPromise = subs.refreshSubscription('first');
+    await settle();
+    assert.equal(calls, 2, 'the newer snapshot waits behind the older write');
+    pending.resolve();
+    const [current, result] = await Promise.all([currentPromise, old]);
     assert.equal(current.ok, true);
     assert.equal(current.registrySaveFailed, undefined);
-    pending.resolve();
-    const result = await old;
     if (batch) assert.equal(result.succeeded, 0);
     else assert.equal(result.ok, false);
     assert.equal(result.registrySaveFailed, undefined);
