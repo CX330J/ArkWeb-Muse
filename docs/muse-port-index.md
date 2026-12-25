@@ -1,6 +1,21 @@
 # Muse 逐提交移植索引
 
+Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
+
 基准、状态码、适配文件和验收步骤见 [执行规格](muse-port-spec.md)。
+
+## 产品最近 30 条（不含本地提交）
+
+运行 `python -B tools/muse_port_matrix.py --recent --index` 查看产品快照的三仓状态。
+
+- M（6）：`53a0386`、`6ca2100`、`ac98924`、`20ef458`、`f81270d`、`b43b64c`
+- P0（11）：`825ff49`、`9842291`、`d9b2e87`、`f36cd95`、`07364d7`、`4538751`、`037ad18`、`3964509`、`6810dfc`、`572133b`、`87c2174`
+- P1（9）：`fb5f496`、`e95bdb1`、`5a187d1`、`50d1fee`、`8fd5987`、`423e67e`、`46a9b69`、`04372cf`、`6ebe456`
+- P2（1）：`ea7df52`
+- T（2）：`5df4bb6`、`11ad59a`
+- X（1）：`c67a751`
+
+## 历史 279 条（含原五条 T0，最终版 `88d7da5`）
 
 |Muse|优先级|ChatGPT|Gemini|Omni|主题|
 |---|---|---|---|---|---|
@@ -24,11 +39,11 @@
 |6637ce7|X|X|X|X|build: package the direct Huawei cloud sender separately|
 |5e2c791|X|X|X|X|docs: record verified direct push delivery and pending integration|
 |29f38fe|P2|ARX|ADX|ARX|perf(web): batch media protection checks and preserve active playback|
-|c4068ad|P1|SX|SX|ABX|build(proxy): support reproducible x86_64 emulator core diagnostics|
+|c4068ad|P1|SX|SX|SX|build(proxy): support reproducible x86_64 emulator core diagnostics|
 |3ae90f3|P1|DX|DX|DX|fix(proxy): preserve nested YAML flows and invalidate stale parsed caches|
 |6a72f1b|P2|ADX|ADRX|ADRX|fix(muse): harden profile rename lifecycle|
 |7b3f911|X|X|X|X|docs: record settings lifecycle delivery|
-|14905fc|P0|ADSX|ADSX|ABDX|fix(native): synchronize mihomo listener lifecycle|
+|14905fc|P0|ADSX|ADSX|ADSX|fix(native): synchronize mihomo listener lifecycle|
 |daaaee6|P2|ADX|ADX|ADX|perf: use shared ArkWeb renderer on phones|
 |8d54269|X|X|X|X|docs: clarify direct Huawei push delivery path|
 |1b4faea|P2|ADXZ|ARXZ|ARXZ|fix(muse): retain BFCache pressure restore across lifecycle|
@@ -56,7 +71,7 @@
 |a11e61a|P2|AD|D|AD|fix(muse-ui): keep hub detent stable during dismiss|
 |f360d05|P1|AD|D|AD|fix(muse-ui): stabilize node list updates while scrolling|
 |b69870b|P1|AD|D|AD|fix(muse-ui): prevent tab and panel crossfade bleed|
-|6471916|P2|ABD|D|ABD|fix(muse-ui): refresh safe area and position transition toast|
+|6471916|P2|ABD|D|AD|fix(muse-ui): refresh safe area and position transition toast|
 |fa88a35|P2|AD|D|AD|fix(muse-ui): render score weights on the tap frame|
 |5456ad7|M|-|-|-|合并复核|
 |7d6c40a|N|ADXZ|ADRXZ|ADRXZ|feat(muse): unify push kit notification gateway|
@@ -118,7 +133,7 @@
 |e498dc3|P0|D|D|D|fix(native): harden direct DNS filtering and handoff|
 |09fef41|P0|AD|AD|AD|fix(native): harden Muse NAPI lifecycle and DNS paths|
 |6cd4496|M|-|-|-|合并复核|
-|514eefc|P1|AD|ADR|ABDR|perf(proxy): cut cold-start probes and decouple filter saves (P0)|
+|514eefc|P1|AD|ADR|ADR|perf(proxy): cut cold-start probes and decouple filter saves (P0)|
 |3528d5a|MC|D|R|R|合并复核|
 |2abf9ad|T|A|A|AD|test(muse): bind cloud-push warmup helpers in coordinator harnesses|
 |08fe074|T|AD|AD|AD|test(web): pin the coalesced WebHost touch frame booster contract|
@@ -133,7 +148,7 @@
 |5c2e949|M|-|-|-|合并复核|
 |52abe09|P1|AD|AD|AD|fix(chain): keep transit block-scalar payloads opaque to sanitizer|
 |16a876c|M|-|-|-|合并复核|
-|7bc6547|P1|SX|SX|ADX|fix(mihomo): sync hardened arm64 libmihomo_core.so with sync StopEmbedServer and PUT /configs|
+|7bc6547|P1|SX|SX|SX|fix(mihomo): sync hardened arm64 libmihomo_core.so with sync StopEmbedServer and PUT /configs|
 |9bfaa18|P2|AD|AD|AD|fix(web): resolve the download dialog on system Back|
 |7a944d8|P2|ADR|AD|AD|fix(web): dismiss the context menu popup after an action|
 |309aaf7|MC|D|D|D|合并复核|
@@ -228,7 +243,7 @@
 |2311528|N|AX|AX|ARX|fix(push-worker): reject oversized notifications pre-enqueue|
 |a196a92|N|A|A|AR|fix(push): make account-switch presence park nonblocking|
 |90f2737|P1|AD|AD|AD|fix(proxy): widen remembered-route proof timeout and keep wall bar|
-|7ec3502|P1|AD|AD|ABD|fix(ui): clear emulator ArkUI state/sheet warnings and region pill clipping|
+|7ec3502|P1|AD|AD|AD|fix(ui): clear emulator ArkUI state/sheet warnings and region pill clipping|
 |8b1c8a6|P1|AD|AD|AD|fix(proxy): guarantee unique LazyForEach keys for node explorer rows|
 |40e32c4|P0|AD|AB|AD|fix(proxy): guard listener probe socket ownership|
 |2647cdc|P1|AD|AD|AD|fix(proxy): reserve remote fallback slots in lean pools|
@@ -243,7 +258,7 @@
 |e5eda88|M|-|-|-|合并复核|
 |2af01d1|P1|AD|AD|AD|feat(proxy): bounded default-network validation wait|
 |644002e|P0|AD|AD|AD|fix(proxy): truthful handoff deadline, non-poisoning stop barrier|
-|cc9f285|P1|ABD|ABD|ABD|fix(proxy): non-destructive cache restore and network-scoped probe progress|
+|cc9f285|P1|ABD|ABD|AD|fix(proxy): non-destructive cache restore and network-scoped probe progress|
 |8fcd02f|P1|AD|AD|AD|fix(config): all-junk fallback and YAML block-scalar safety|
 |d0676a7|P0|AD|AD|AD|fix(gate): empty-key fail-closed, override reapply and handoff deadline|
 |69c1364|M|-|-|-|合并复核|

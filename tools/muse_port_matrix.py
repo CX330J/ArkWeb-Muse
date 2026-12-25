@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 from difflib import SequenceMatcher
 import json
 from pathlib import Path
@@ -12,11 +13,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = '839b9e5071e91b84b95563f7523abaf88fa12558'
+PRODUCT = 'fb5f496e93e1144f9c736f14b3cc8b546705eab2'
+RECENT_COUNT = 30
 SOURCE = '88d7da505b91eafc2b9d9411274ffa6810fae7f9'
 TARGETS = {
     'ChatGPT': 'a1f2a2f13a3d423e0045095f8b959312b6a35e0e',
     'Gemini': '765e81558fd25f6aa3f32d528d849a976649cf1f',
-    'Omni': 'f227ece1198777a91d77dd5a7e71dcc569a20cbe',
+    'Omni': '098aba4de87db5dd3e76dd3e95dbe8aec5aaa3ce',
 }
 INDEX = ROOT / 'docs/muse-port-index.md'
 ETS = 'entry/src/main/ets/'
@@ -141,8 +144,8 @@ def line_ranges(repo, source, target):
     return [list(block) for block in SequenceMatcher(None, before, after).get_opcodes() if block[0] != 'equal']
 
 
-def populate(records, repos, ranges):
-    source = tree(ROOT, SOURCE)
+def populate(records, repos, ranges, revision):
+    source = tree(ROOT, revision)
     targets = {app: tree(repo, TARGETS[app]) for app, repo in repos.items()}
     for record in records:
         record['priority'] = priority(record)
@@ -162,9 +165,70 @@ def populate(records, repos, ranges):
                 change['targets'][app] = result
 
 
-def index_text(records):
-    lines = ['# Muse 逐提交移植索引', '', '基准、状态码、适配文件和验收步骤见 [执行规格](muse-port-spec.md)。', '',
-             '|Muse|优先级|ChatGPT|Gemini|Omni|主题|', '|---|---|---|---|---|---|']
+def verify_snapshots(repos):
+    for app, repo in {'Muse': ROOT, **repos}.items():
+        revision = PRODUCT if app == 'Muse' else TARGETS[app]
+        if git(repo, 'rev-parse', 'refs/remotes/origin/main').decode().strip() != revision:
+            raise ValueError(f'{app} origin/main moved; review pinned evidence before porting')
+
+
+def recent_history(records):
+    commits = git(ROOT, 'rev-list', f'-{RECENT_COUNT}', PRODUCT).decode().splitlines()
+    by_sha = {item['sha']: item for item in records}
+    if len(set(commits)) != RECENT_COUNT or not set(commits).issubset(by_sha):
+        raise ValueError('recent product commits missing from inventory')
+    return [deepcopy(by_sha[sha]) for sha in commits]
+
+
+def verify_recent(records):
+    revisions = {sha for item in records for sha in [item['sha'], *item['parents']]}
+    trees = {sha: tree(ROOT, sha) for sha in revisions}
+    zero = '0' * len(PRODUCT)
+    for item in records:
+        current = trees[item['sha']]
+        parents = [trees[sha] for sha in item['parents']]
+        paths = set(current).union(*parents)
+        expected = {name: ([parent.get(name, zero) for parent in parents], current.get(name, zero))
+                    for name in paths if all(parent.get(name) != current.get(name) for parent in parents)}
+        actual = {change['file']: (change['before'], change['after']) for change in item['changes']}
+        if expected != actual or len(actual) != len(item['changes']):
+            raise ValueError('recent parent/blob mismatch: ' + item['sha'])
+
+
+def snapshot_text(recent):
+    files = [change['file'] for item in recent for change in item['changes']]
+    refs = ' · '.join(f'{app} `{sha[:7]}`' for app, sha in TARGETS.items())
+    return (f'Muse `{PRODUCT[:7]}` 最近 {len(recent)} 条，{len(files)} 条文件记录，{len(set(files))} 个路径。'
+            f'目标 origin/main：{refs}。')
+
+
+def verify_docs(inventory, recent):
+    if INDEX.read_text(encoding='utf-8') != index_text(inventory, recent):
+        raise ValueError('index drift: compare --index output before approval')
+    spec = (INDEX.parent / 'muse-port-spec.md').read_text(encoding='utf-8')
+    review = (INDEX.parent / 'muse-port-review.md').read_text(encoding='utf-8')
+    if any(snapshot_text(recent) not in doc.splitlines() for doc in (spec, review)):
+        raise ValueError('snapshot drift in specification or review')
+    assignments = spec.partition('## 最近 30 条派发单\n')[2].partition('\n## ')[0]
+    assigned = Counter(re.findall(r'`([0-9a-f]{7})`', assignments))
+    if assigned != Counter(item['sha'][:7] for item in recent):
+        raise ValueError('dispatch coverage drift: assign each recent commit exactly once')
+
+
+def index_text(records, recent, focused=False):
+    lines = ['# Muse 逐提交移植索引', '', snapshot_text(recent), '',
+             '基准、状态码、适配文件和验收步骤见 [执行规格](muse-port-spec.md)。', '']
+    if focused:
+        lines.extend(['## 产品最近 30 条（git log -30 顺序，最终版为产品快照）', ''])
+    else:
+        lines.extend(['## 产品最近 30 条（不含本地提交）', '',
+                      '运行 `python -B tools/muse_port_matrix.py --recent --index` 查看产品快照的三仓状态。', ''])
+        for priority_name in sorted({priority(item) for item in recent}):
+            group = [item['sha'][:7] for item in recent if priority(item) == priority_name]
+            if group:
+                lines.append(f'- {priority_name}（{len(group)}）：' + '、'.join(f'`{sha}`' for sha in group))
+        lines.extend(['', f'## 历史 {len(records)} 条（含原五条 T0，最终版 `{SOURCE[:7]}`）', ''])
+    lines.extend(['|Muse|优先级|ChatGPT|Gemini|Omni|主题|', '|---|---|---|---|---|---|'])
     for record in records:
         states = [''.join(sorted({item['targets'][app]['state'] for item in record['changes']})) or '-'
                   for app in TARGETS]
@@ -176,6 +240,7 @@ def index_text(records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repos-root', type=Path, default=Path('F:/xiangmu'))
+    parser.add_argument('--recent', action='store_true', help='only the last 30 origin/main commits, without local tests')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--commit', help='unique Muse SHA prefix (7+ digits); show file and target blobs')
     mode.add_argument('--json', action='store_true', help='all records with exact paths and blob identifiers')
@@ -185,33 +250,42 @@ def main():
     if args.ranges and not args.commit:
         parser.error('--ranges needs --commit')
     repos = {app: args.repos_root / ('ArkWeb-' + app) for app in TARGETS}
-    records = history()
+    verify_snapshots(repos)
+    inventory = history()
+    recent = recent_history(inventory)
+    records = recent if args.recent else inventory
     if args.commit:
         records = [item for item in records if item['sha'].startswith(args.commit)]
         if len(args.commit) < 7 or len(records) != 1:
             parser.error('expected one unique SHA in the pinned range')
-    populate(records, repos, args.ranges)
+    populate(records, repos, args.ranges, PRODUCT if args.recent else SOURCE)
     if args.commit or args.json:
         print(json.dumps(records, indent=2, ensure_ascii=False))
     elif args.index:
-        print(index_text(records), end='')
+        print(index_text(records, recent, args.recent), end='')
     else:
+        verify_recent(recent)
         expected = set(git(ROOT, 'rev-list', BASE + '..' + SOURCE).decode().splitlines())
-        if len(records) != len(expected) or {item['sha'] for item in records} != expected:
+        if len(inventory) != len(expected) or {item['sha'] for item in inventory} != expected:
             raise ValueError('commit inventory incomplete')
-        if not (P0 | LINKED | FOLLOW).issubset({item['sha'][:7] for item in records}):
+        overlay = git(ROOT, 'rev-list', PRODUCT + '..' + SOURCE).decode().splitlines()
+        if len(overlay) != len(FOLLOW) or {sha[:7] for sha in overlay} != FOLLOW:
+            raise ValueError('unexpected local test overlay')
+        if not (P0 | LINKED | FOLLOW).issubset({item['sha'][:7] for item in inventory}):
             raise ValueError('unknown priority override')
-        for item in records:
+        for item in inventory:
             if any(len(change['before']) != len(item['parents']) for change in item['changes']):
                 raise ValueError('incomplete parent comparison: ' + item['sha'])
-        if INDEX.read_text(encoding='utf-8') != index_text(records):
-            raise ValueError('index drift: compare --index output before approval')
+        if args.recent:
+            populate(inventory, repos, False, SOURCE)
+        verify_docs(inventory, recent)
+        print(snapshot_text(recent))
         print(len(records), 'commits', dict(Counter(item['priority'] for item in records)))
         for app, repo in repos.items():
             states = Counter(change['targets'][app]['state'] for item in records for change in item['changes'])
             print(app, 'file occurrences', dict(states))
             if git(repo, 'rev-parse', 'HEAD').decode().strip() != TARGETS[app]:
-                raise ValueError(f'{app} HEAD moved; review pinned evidence before porting')
+                print(f'{app} checkout differs from origin/main; do not port against the checkout')
 
 
 if __name__ == '__main__':

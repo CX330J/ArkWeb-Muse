@@ -1,6 +1,8 @@
 # Muse 原工作树：测试修复与移植交付报告
 
-**结果：五组从 5/5 失败变为 5/5 完整通过，另 18 组关联测试通过，五个生产代码内存变体均被检出。** 起点 `fb5f496`，仅在 `codex/muse-06-port-matrix` 本地提交测试、只读分析工具和文档。未改应用实现或其他工作树，未构建、安装、运行模拟器或推送。三仓实施留给主模型审核。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
+Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
+
+**从 `980cc43` 接续，原五组已复跑通过。** 本地 `2c52c23` 另修复链式备用探测无法发出及最终读回截止检查，不在产品快照中。仅在 `codex/muse-06-port-matrix` 本地提交；未改其他工作树，未构建、安装、运行模拟器或推送。三仓待主模型审核。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
 
 ## 官方文档依据
 
