@@ -248,15 +248,26 @@ process.on('beforeExit', () => {
     second.poolTopologyFingerprint = () => topology;
     second.validatedPool.importJson(writes[0][1]);
     second.restoreValidatedPool([node], ProxyMode.CHAINED);
-    assert.equal(second.getMeasuredDelays().has(chainName), false,
-      'cross-network Wi-Fi latency must not enter live measuredDelays on cellular');
-    assert.equal(second.getMeasuredDelays().get(chainName), undefined);
+    second.liveChainMembers = [chainName];
+    assert.equal(second.getMeasuredDelays().get(chainName), 82);
+    assert.equal(second.getMeasuredDelays().get(node.name), 82);
+    assert.equal(second.warmNetworkDelayNames.has(chainName), true);
+    assert.equal(second.getLiveAliveNodeCount(), 0, 'a visible Wi-Fi badge is not a live cellular sample');
+    assert.notEqual(second.snapshot.verifiedExitReady, true);
     assert.equal(second.crossNetworkHintDelays.get(chainName), 82,
       'reopen on cellular restores recent Wi-Fi verified chain as an ordering-only hint');
     assert.equal(second.restoredCrossNetworkPoolNames.has(chainName), true);
     assert.equal(second.restoredExactPoolNames.size, 0);
     assert.ok(secondLogs.some(line => line.indexOf('pool cache restored candidates=1 exact=0 crossNetwork=1') >= 0),
       'restored log no longer collapses to candidates=0 across a network switch');
+    second.scheduleValidatedPoolSave = () => {};
+    second.recordMeasuredDelay(chainName, 47);
+    assert.equal(second.getLiveAliveNodeCount(), 1);
+    assert.equal(second.getMeasuredDelays().get(node.name), 47);
+    assert.equal(second.warmNetworkDelayNames.has(chainName), false);
+    assert.equal(second.crossNetworkHintDelays.has(chainName), false);
+    assert.equal(second.restoredCrossNetworkPoolNames.has(chainName), false);
+    assert.notEqual(second.snapshot.verifiedExitReady, true, 'even a fresh delay cannot authorize egress');
   });
 
   await test('screened-first chained boot opens route on top wave and fills rest asynchronously', async () => {

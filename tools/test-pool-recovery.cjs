@@ -181,8 +181,10 @@ async function test(repository, name, body) {
       assert.notEqual(manager.snapshot.verifiedExitReady, true);
       manager.getCurrentNetwork = () => ({ networkKey: 'cellular' });
       await manager.getAutomationConfig();
-      assert.equal(manager.getMeasuredDelays().get('original'), undefined,
-        'cross-network Wi-Fi sample must stay a warm ordering hint, not a live cellular measurement');
+      assert.equal(manager.getMeasuredDelays().get('original'), 82,
+        'the plain row retains its Wi-Fi badge after switching to cellular');
+      assert.equal(manager.warmNetworkDelayNames.has('original'), true);
+      assert.notEqual(manager.snapshot.verifiedExitReady, true);
       assert.equal(manager.crossNetworkHintDelays.get('落地出口 | fixture | original'), 82,
         'recent Wi-Fi chain sample restores as a cellular warm ordering hint');
       assert.equal(manager.getLiveAliveNodeCount(), 0);
