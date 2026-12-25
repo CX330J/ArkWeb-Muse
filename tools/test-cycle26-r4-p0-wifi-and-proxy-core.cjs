@@ -171,7 +171,7 @@ test('P1-2 deletion after atomic rename and before the cache continuation stays 
   assert.equal(subs.dataCache.size + disk.size, 0);
 });
 
-async function running() {
+async function running(checkVersion = async () => ({ ok: true })) {
   const m = new ProxyManagerImpl(log);
   m.filesDir = '/offline';
   m.state = m.snapshot.state = ProxyRuntimeState.RUNNING;
@@ -200,6 +200,8 @@ async function running() {
   m.putSelection = async (_, name) => { leaf = name; return { ok: true }; };
   m.fetchGroupNow = async () => leaf;
   m.probeWebRoute = m.probeDelay = async () => 25;
+  const control = m.control.bind(m);
+  m.control = (route, ...args) => route === '/version' ? checkVersion() : control(route, ...args);
   const reloads = [];
   m.applyKernelConfig = async key => { reloads.push(disk.get(key)); return true; };
   m.startCore = async () => { throw Error('unexpected restart'); };
@@ -391,7 +393,9 @@ test('P1-6 equal verified RTT prefers healthier history over alphabetical order'
 });
 
 test('P2-1 background cancels warmup, skips refill and refresh, keeps active checks and catches up once', async () => {
-  const { m } = await running();
+  const probe = deferred();
+  let probes = 0;
+  const { m } = await running(() => { probes++; return probe.promise; });
   let refreshes = 0, health = 0, plans = 0;
   m.subs.refreshAllSubscriptions = async () => { refreshes++; return { succeeded: 1 }; };
   m.lastTimedPoolRefreshAt = 0;
@@ -414,8 +418,38 @@ test('P2-1 background cancels warmup, skips refill and refresh, keeps active che
   m.setAppForeground(true);
   m.setAppForeground(true);
   await settle();
+  assert.equal(probes, 1);
+  assert.equal(refreshes, 0);
+  assert.equal(m.foregroundCatchupPending, true);
+  probe.resolve({ ok: true });
+  await settle();
   assert.equal(refreshes, 1);
+  assert.equal(m.foregroundCatchupPending, false);
   assert.equal(m.appliedPoolVersion, m.downloadedPoolVersion);
+});
+test('P2-1 delayed foreground checks cannot resume a hidden, disposed or unverified pool', async () => {
+  for (const outcome of ['hidden', 'disposed', 'rejected']) {
+    const probe = deferred();
+    const { m } = await running(async () => {
+      await probe.promise;
+      if (outcome === 'rejected') throw Error('fixture');
+      return { ok: true };
+    });
+    let refreshes = 0;
+    m.lastTimedPoolRefreshAt = 0;
+    m.subs.refreshAllSubscriptions = async () => { refreshes++; return { succeeded: 1 }; };
+    m.setAppForeground(false);
+    m.setAppForeground(true);
+    await settle();
+    assert.equal(m.foregroundHealPending, true);
+    if (outcome === 'hidden') m.setAppForeground(false);
+    if (outcome === 'disposed') await m.shutdown();
+    probe.resolve();
+    await settle();
+    assert.equal(m.foregroundHealPending, false);
+    assert.equal(refreshes, 0, outcome);
+    assert.equal(m.lastTimedPoolRefreshAt, 0, outcome);
+  }
 });
 test('P2-1 a download finishing while hidden applies on return without another download', async () => {
   const { m, data, reloads } = await running();
@@ -436,13 +470,14 @@ test('P2-1 a download finishing while hidden applies on return without another d
 });
 test('P2-1 a paused batch starts no queued requests until foreground and applies once', async () => {
   const { m, reloads } = await running();
-  const first = deferred();
+  const first = deferred(), started = deferred();
   const subs = subscriptions('one', 'two', 'three');
   subs.dataCache.set('one', parsed('JP'));
   m.subs = subs;
   const requests = [];
   SubscriptionLoader.fetchAndParse = async url => {
     requests.push(url);
+    if (requests.length === 2) started.resolve();
     const result = response('JP');
     result.data.rules.push('DOMAIN,updated.example,REJECT');
     if (requests.length <= 2) await first.promise;
@@ -450,7 +485,7 @@ test('P2-1 a paused batch starts no queued requests until foreground and applies
   };
   m.lastTimedPoolRefreshAt = 0;
   m.maybeStartTimedPoolRefresh(m.lifecycleGeneration);
-  await ticks();
+  await started.promise;
   assert.equal(requests.length, 2);
   m.setAppForeground(false);
   first.resolve();

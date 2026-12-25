@@ -4157,12 +4157,15 @@ export class ProxyManagerImpl implements IProxyManager {
     if (this.foregroundHealInFlight) { return true; }
     this.foregroundHealInFlight = true;
     this.foregroundHealPending = true;
+    let alive: boolean = false;
     try {
-      return await this.ensureKernelAliveInternal();
+      alive = await this.ensureKernelAliveInternal();
     } finally {
       this.foregroundHealPending = false;
       this.foregroundHealInFlight = false;
     }
+    if (alive && this.foregroundCatchupPending) { this.schedulePendingLifecycleDrain(); }
+    return alive;
   }
 
   private async ensureKernelAliveInternal(): Promise<boolean> {
