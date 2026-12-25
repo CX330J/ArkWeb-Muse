@@ -4631,15 +4631,19 @@ export class AppCoordinator {
    * even while browsing stays 100% direct. Best-effort: no toast storm.
    */
   private async kickStandbyPoolScreenQuiet(): Promise<void> {
-    if (this.proxySnapshot.state !== ProxyRuntimeState.IDLE) {
-      return;
-    }
+    const subs: Subscriptions | null = this.subs;
+    const activeId: string = this.proxySnapshot.activeSubscriptionId;
+    const generation: number = this.directPrewarmGeneration;
+    const current = (): boolean => !this.disposed && this.pageVisible && subs !== null && this.subs === subs &&
+      this.proxySnapshot.activeSubscriptionId === activeId && this.proxySnapshot.state === ProxyRuntimeState.IDLE &&
+      generation === this.directPrewarmGeneration;
+    if (!current() || !this.shouldStartDirectPrewarm()) { return; }
     const ready: boolean = await this.proxyManager.ensureStandbyProbeKernelReady();
-    if (!ready) {
-      return;
-    }
+    if (!ready || !current() || !this.shouldStartDirectPrewarm()) { return; }
+    const runKey: string = this.proxyManager.screeningRunKey();
+    if (runKey.length === 0) { return; }
     const probes: number = await this.proxyManager.triggerSilentPoolScreenNow();
-    if (probes > 0) {
+    if (probes > 0 && current() && runKey === this.proxyManager.screeningRunKey()) {
       this.refreshProxyData();
       this.publish();
     }
@@ -5237,7 +5241,18 @@ export class AppCoordinator {
     return '';
   }
 
-  async refreshSubscription(id: string): Promise<void> {
+  private publishRefreshedPool(subs: Subscriptions, prewarm: boolean): void {
+    this.refreshProxyData();
+    this.notifyPoolChangedSafe();
+    this.publish();
+    if (prewarm && !this.disposed && this.subs === subs) {
+      this.kickStandbyPoolScreenQuiet().catch((): void => {
+        CoreServices.logger.warn(TAG, 'standby pool pre-warm failed');
+      });
+    }
+  }
+
+  async refreshSubscription(id: string, prewarm: boolean = false): Promise<void> {
     const subs: Subscriptions | null = this.subs;
     if (this.disposed || subs === null) { return; }
     if (!subs.hasRefreshableSource(id)) {
@@ -5256,12 +5271,13 @@ export class AppCoordinator {
       return;
     }
     if (this.disposed || this.subs !== subs) { return; }
-    if (result.ok && result.fromCache !== true && (result.error === undefined || result.memoryOnly === true)) {
-      this.refreshProxyData();
-      this.notifyPoolChangedSafe();
-      this.publish();
+    if (result.ok && result.fromCache !== true && (result.error === undefined || result.memoryOnly === true ||
+      result.registrySaveFailed === true)) {
+      this.publishRefreshedPool(subs, prewarm);
     }
-    if (result.memoryOnly === true) {
+    if (result.registrySaveFailed === true) {
+      this.toast('节点缓存已更新，订阅信息保存失败');
+    } else if (result.memoryOnly === true) {
       this.toast('订阅仅在本次运行中更新，缓存写入失败');
     } else if (result.fromCache === true) {
       this.toast('订阅更新失败，已保留本地缓存');
@@ -5278,7 +5294,7 @@ export class AppCoordinator {
    */
   async refreshActiveSubscription(): Promise<void> {
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
+    if (this.disposed || subs === null) {
       return;
     }
     const records: Array<SubscriptionRecord> = subs.list();
@@ -5291,35 +5307,26 @@ export class AppCoordinator {
         this.toast('订阅刷新失败：内核加载失败');
         return;
       }
-      const summary: BatchRefreshSummary =
-        await subs.refreshAllSubscriptions(DEFAULT_REFRESH_CONCURRENCY);
+      let summary: BatchRefreshSummary;
+      try {
+        summary = await subs.refreshAllSubscriptions(DEFAULT_REFRESH_CONCURRENCY);
+      } catch (err) {
+        if (!this.disposed && this.subs === subs) { this.toast('订阅刷新失败，请重试'); }
+        return;
+      }
       if (this.disposed || this.subs !== subs) { return; }
       const memoryOnly: number = summary.memoryOnly ?? 0;
       if (summary.succeeded + memoryOnly > 0) {
-        this.refreshProxyData();
-        this.notifyPoolChangedSafe();
-        this.publish();
+        this.publishRefreshedPool(subs, true);
       }
-      this.toast(memoryOnly > 0
-        ? '订阅已保存 ' + summary.succeeded.toString() + '/' + summary.total.toString() + '，仅本次更新 ' + memoryOnly.toString()
-        : formatBatchRefreshSummary(summary.succeeded, summary.total));
-      if (summary.succeeded + memoryOnly > 0) {
-        // Direct mode: pre-warm a bounded probe pass after fresh nodes arrive.
-        this.kickStandbyPoolScreenQuiet().catch((err: Object): void => {
-          CoreServices.logger.warn(TAG, 'standby pool pre-warm failed: ' + this.errText(err));
-        });
-      }
+      let message: string = memoryOnly > 0 || summary.registrySaveFailed === true
+        ? '节点缓存已更新 ' + summary.succeeded.toString() + '/' + summary.total.toString()
+        : formatBatchRefreshSummary(summary.succeeded, summary.total);
+      if (memoryOnly > 0) { message += '，仅本次更新 ' + memoryOnly.toString(); }
+      this.toast(summary.registrySaveFailed === true ? message + '，订阅信息保存失败' : message);
       return;
     }
-    const active: SubscriptionRecord | null = subs.getActive();
-    if (active !== null) {
-      await this.refreshSubscription(active.id);
-      // Direct mode: let a fresh subscription's nodes light up without the
-      // user having to open the node list first.
-      this.kickStandbyPoolScreenQuiet().catch((err: Object): void => {
-        CoreServices.logger.warn(TAG, 'standby pool pre-warm failed: ' + this.errText(err));
-      });
-    }
+    await this.refreshSubscription(records[0].id, true);
   }
 
   async activateSubscription(id: string): Promise<void> {

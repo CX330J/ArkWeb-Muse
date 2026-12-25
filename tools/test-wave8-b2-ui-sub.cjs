@@ -435,19 +435,25 @@ async function testManualRefreshResults() {
   assert.equal(summary.succeeded, 1);
   assert.equal(summary.memoryOnly, 1);
   assert.equal(summary.failed, 2);
-  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['refreshSubscription', 'refreshActiveSubscription'], {
+  const warnings = [];
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', [
+    'publishRefreshedPool', 'refreshSubscription', 'refreshActiveSubscription'
+  ], {
     ...declarations('app/CoordinatorHelpers.ets', ['isSubscriptionCacheFallback', 'formatSubscriptionRefreshToast']),
-    redactUrlSecrets: value => value ? 'redacted' : '', DEFAULT_REFRESH_CONCURRENCY: 3
+    ...declarations('proxy/core/ProxyRecoveryPolicy.ets', ['formatBatchRefreshSummary']),
+    redactUrlSecrets: value => value ? 'redacted' : '', DEFAULT_REFRESH_CONCURRENCY: 3,
+    TAG: 'test', CoreServices: { logger: { warn: (tag, text) => warnings.push(text) } }
   });
   const messages = [];
   let notified = 0;
   let published = 0;
+  let prewarmed = 0;
   const subject = Object.assign(new Subject(), {
     subs: { hasRefreshableSource: () => true, list: () => [{ id: 'one' }, { id: 'two' }],
       refreshAllSubscriptions: async () => summary },
     proxyManager: { ensureCoreLoaded: () => true }, toast: message => messages.push(message),
     refreshProxyData() {}, notifyPoolChangedSafe() { notified++; }, publish() { published++; },
-    async kickStandbyPoolScreenQuiet() {}
+    async kickStandbyPoolScreenQuiet() { prewarmed++; }
   });
   for (const [result, text, expected] of [[cached, /保留本地缓存/, 0], [{ ok: false, error: 'private' }, /失败/, 0],
     [volatile, /本次运行/, 1], [fresh, /已更新/, 2]]) {
@@ -457,15 +463,130 @@ async function testManualRefreshResults() {
     assert.equal(published, expected);
     assert.equal(notified, expected);
   }
+  assert.equal(prewarmed, 0, 'per-card refresh does not request standby warming');
   await subject.refreshActiveSubscription();
   assert.match(messages.at(-1), /1\/3.*仅本次更新 1/);
   assert.equal(notified, 3);
+  assert.equal(prewarmed, 1);
+  subject.subs.refreshAllSubscriptions = async () => { throw Error('private'); };
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /失败/);
+  assert.equal(prewarmed, 1);
+  subject.subs.refreshAllSubscriptions = async () => ({ total: 2, succeeded: 0, failed: 2 });
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /失败/);
+  assert.equal(prewarmed, 1);
+  subject.subs.refreshAllSubscriptions = async () => ({ total: 2, succeeded: 2, registrySaveFailed: true });
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /节点缓存已更新 2\/2，订阅信息保存失败/);
+  assert.equal(prewarmed, 2);
+  subject.subs.list = () => [{ id: 'one' }];
+  for (const result of [cached, { ok: true, error: 'private' }, { ok: false, error: 'private' }]) {
+    subject.subs.refreshSubscription = async () => result;
+    await subject.refreshActiveSubscription();
+    assert.equal(prewarmed, 2, 'cached and failed requests do not schedule a fresh-pool probe');
+  }
+  subject.subs.refreshSubscription = async () => { throw Error('private'); };
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /失败/);
+  assert.equal(prewarmed, 2);
+  subject.proxyManager.ensureCoreLoaded = () => false;
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /内核加载失败/);
+  assert.equal(prewarmed, 2);
+  subject.proxyManager.ensureCoreLoaded = () => true;
+  subject.subs.refreshSubscription = async () => ({ ok: true, registrySaveFailed: true });
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /节点缓存已更新，订阅信息保存失败/);
+  assert.equal(prewarmed, 3);
   subject.subs.hasRefreshableSource = () => false;
   await subject.refreshActiveSubscription();
   assert.match(messages.at(-1), /重新导入/);
-  assert.equal(notified, 3);
+  assert.equal(notified, 5);
+  assert.equal(published, 5);
+  assert.equal(prewarmed, 3);
+  subject.subs.hasRefreshableSource = () => true;
+  const requested = [];
+  for (const result of [fresh, volatile]) {
+    subject.subs.refreshSubscription = async id => { requested.push(id); return result; };
+    await subject.refreshActiveSubscription();
+  }
+  assert.deepEqual(requested, ['one', 'one']);
+  assert.deepEqual([published, notified, prewarmed], [7, 7, 5]);
+  const messageCount = messages.length;
+  for (const batch of [false, true]) {
+    for (const dispose of [false, true]) {
+      const original = subject.subs;
+      original.list = () => batch ? [{ id: 'one' }, { id: 'two' }] : [{ id: 'one' }];
+      original.refreshSubscription = original.refreshAllSubscriptions = async () => {
+        if (dispose) subject.disposed = true;
+        else subject.subs = {};
+        return batch ? { total: 2, succeeded: 2 } : fresh;
+      };
+      await subject.refreshActiveSubscription();
+      subject.disposed = false;
+      subject.subs = original;
+    }
+  }
+  assert.deepEqual([published, notified, prewarmed, messages.length], [7, 7, 5, messageCount]);
+  subject.subs.list = () => [];
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /请先添加/);
+  assert.deepEqual([published, notified, prewarmed], [7, 7, 5]);
+  subject.subs.list = () => [{ id: 'one' }];
+  subject.subs.refreshSubscription = async () => fresh;
+  subject.kickStandbyPoolScreenQuiet = async () => { throw Error('private'); };
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /已更新/);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /private/);
   assert.doesNotMatch(messages.join(''), /private/);
   console.log('PASS explicit cache fallback, memory-only, batch and paste-only outcomes');
+}
+
+async function testQuietPrewarmLifecycle() {
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['kickStandbyPoolScreenQuiet'], {
+    ProxyRuntimeState: { IDLE: 'idle' }
+  });
+  async function run(change = () => {}, stage = 'ready') {
+    const actions = [];
+    const subject = Object.assign(new Subject(), {
+      subs: {}, pageVisible: true, disposed: false, policy: true, directPrewarmGeneration: 1,
+      proxySnapshot: { state: 'idle' }, runKey: 'current',
+      shouldStartDirectPrewarm() { return this.policy && this.proxySnapshot.state === 'idle'; },
+      proxyManager: {
+        async ensureStandbyProbeKernelReady() {
+          actions.push('ready');
+          if (stage === 'ready') change(subject);
+          return true;
+        },
+        screeningRunKey: () => subject.runKey,
+        async triggerSilentPoolScreenNow() {
+          actions.push('probe');
+          if (stage === 'probe') change(subject);
+          return 1;
+        }
+      },
+      refreshProxyData() { actions.push('refresh'); }, publish() { actions.push('publish'); }
+    });
+    if (stage === 'start') change(subject);
+    await subject.kickStandbyPoolScreenQuiet();
+    return actions;
+  }
+  assert.deepEqual(await run(), ['ready', 'probe', 'refresh', 'publish']);
+  for (const change of [subject => { subject.disposed = true; }, subject => { subject.pageVisible = false; },
+    subject => { subject.proxySnapshot.state = 'running'; }, subject => { subject.policy = false; }]) {
+    assert.deepEqual(await run(change, 'start'), []);
+    assert.deepEqual(await run(change), ['ready']);
+  }
+  for (const change of [subject => { subject.subs = {}; }, subject => { subject.directPrewarmGeneration++; },
+    subject => { subject.proxySnapshot.activeSubscriptionId = 'other'; }]) {
+    assert.deepEqual(await run(change), ['ready']);
+    assert.deepEqual(await run(change, 'probe'), ['ready', 'probe']);
+  }
+  assert.deepEqual(await run(subject => { subject.runKey = ''; }), ['ready']);
+  assert.deepEqual(await run(subject => { subject.runKey = 'other'; }, 'probe'), ['ready', 'probe']);
+  console.log('PASS quiet prewarm respects lifecycle, policy, registry replacement and late probe ownership');
 }
 
 async function testLateNodeProbe() {
@@ -517,5 +638,6 @@ async function testLateNodeProbe() {
   console.log('PASS late probe cannot paint or persist a badge after a run change');
 }
 
-Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults(), testLateNodeProbe()])
+Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults(),
+  testQuietPrewarmLifecycle(), testLateNodeProbe()])
   .catch(error => { console.error(error); process.exitCode = 1; });
