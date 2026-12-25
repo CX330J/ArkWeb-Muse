@@ -19,7 +19,7 @@ SOURCE = '88d7da505b91eafc2b9d9411274ffa6810fae7f9'
 TARGETS = {
     'ChatGPT': 'a1f2a2f13a3d423e0045095f8b959312b6a35e0e',
     'Gemini': '765e81558fd25f6aa3f32d528d849a976649cf1f',
-    'Omni': '098aba4de87db5dd3e76dd3e95dbe8aec5aaa3ce',
+    'Omni': 'a1b821c6336b8b3f78359a366d8d0207f11e3d60',
 }
 INDEX = ROOT / 'docs/muse-port-index.md'
 ETS = 'entry/src/main/ets/'

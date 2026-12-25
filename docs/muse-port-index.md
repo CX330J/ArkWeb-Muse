@@ -1,6 +1,6 @@
 # Muse 逐提交移植索引
 
-Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
+Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `a1b821c`。
 
 基准、状态码、适配文件和验收步骤见 [执行规格](muse-port-spec.md)。
 

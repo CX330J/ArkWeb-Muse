@@ -1,6 +1,6 @@
 # Muse → ChatGPT / Gemini / Omni：逐提交移植规格
 
-Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
+Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `a1b821c`。
 
 **三仓均未改动。先做出口阻断和证明时限，再迁移缓存与界面；不要按历史顺序整批 cherry-pick。** 以下派发单以产品快照为准。主模型另审本地 `2c52c23` 与 `1f0c9a9`：既要核对请求是否真正发出，也要防止未发包的候选被当成已耗尽。
 
@@ -27,7 +27,7 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 |---|---|---|---|
 |ChatGPT|原生 `:1719/1725/1731` 重设 `resumeBy`，先补重复暂停测试；`Deadline:47` 只关闭并清理。|`PM:7516` 进入切换，`:7639` 取候选值，`:7648` 写回；`:7866` 复核最终读回，`:6198/6272` 查共享请求和最低预算。保留现有取消隔离。|`entryability/EntryAbility.ets:366/427` → `app/AppCoordinator.ets:6968`，`:2088` 刷新；`ui/proxy/NodeExplorerView.ets:1715` 固定“显示全部节点”；`proxy/config/ConfigBuilder.ets:199` 核群组边界。|
 |Gemini|原生 `:1711` 已保留首次截止，先跑负测，避免反向覆盖；`Deadline:48` 补重复结束。|`PM:7493/7602/7622` 改候选样本；保留 `recordVerifiedActiveRoute`，但将恢复预算限制在本轮余量；`:7837` 查终读，`:6076/6107` 查探测。|`entryability/EntryAbility.ets:431/462` → `app/GeminiCoordinator.ets:7173`，`:2200` 刷新；`ui/proxy/NodeExplorerView.ets:1590`、`proxy/config/ConfigBuilder.ets:207`。|
-|Omni|原生 `:1843/1852/1862` 的通用暂停与 `:1868` 带键暂停分测，保留 `pausedIngressKey` 匹配；`Deadline:63` 补重复结束。|`PM:7686/7823/7835` 改候选样本；另查 `:7623/7660/7665`，`:7958` 查终读，`:6237/6287` 为 `probeDelay/probeDelayRaw`；保留 `:2745/2769` 的 Wi-Fi 预启动撤权次序。|`entryability/EntryAbility.ets:481/502` → `app/GeminiCoordinator.ets:7295`，`:2075` 刷新；`ui/proxy/NodeExplorerView.ets:1647`、`proxy/config/ConfigBuilder.ets:208`。三个服务分别验证。|
+|Omni|原生 `:1843/1852/1862` 的通用暂停与 `:1868` 带键暂停分测，保留 `pausedIngressKey` 匹配；`Deadline:63` 补重复结束。|`PM:7686/7823/7835` 改候选样本；另查 `:7623/7660/7665`，`:7958` 查终读，`:6237/6287` 为 `probeDelay/probeDelayRaw`；保留 `:2745/2769` 的 Wi-Fi 预启动撤权次序。|`entryability/EntryAbility.ets:490/510` → `app/GeminiCoordinator.ets:7295`，`:2075` 刷新；`ui/proxy/NodeExplorerView.ets:1664`、`proxy/config/ConfigBuilder.ets:208`。三个服务分别验证。|
 
 本地追加单（不属于上述 30 条）：`2c52c23` 为 `proxy/core/ProxyProbeScheduler.ets` 增加独立的 `HANDOFF_RESERVE`，在 PM 中仅允许不写缓存的切网备用探测使用短预算，并在 `writeRoute` 最后读回后再查截止。目标仓应先测本仓窗口与最低门槛的关系，不直接复制枚举值。用 `tools/test-muse-slow-chain-probes.cjs` 的真实调度器加 HTTP 替身重放：普通链式 1499/1500、备用 799/800、切网 25+1075、备用证明 699/700/701 ms。`e74b61d`、`54abd57`、`70e93a2` 是配套测试参考，不能代替目标仓回归。
 
@@ -49,11 +49,13 @@ Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin
 
 历史视图依据 `docs/task-progress-2026-12-21.md` 的 O1–O4，以最后一组有记录的推广基准 `839b9e5071e91b84b95563f7523abaf88fa12558` 为左开边界。它不是四仓的 Git 共同祖先。右边界是 Muse 产品快照 `fb5f496` 加原五个测试提交，固定为 `88d7da505b91eafc2b9d9411274ffa6810fae7f9`；不递归比较本规格自身。历史记录只用来划范围，不据此推定任何功能已移植。
 
-|目标|只读 origin/main（原取证时核对的 SHA）|原取证时的工作区风险，未纳入 blob 比较|
+|目标|固定的本地 `refs/remotes/origin/main`（非实时远端）|工作区风险，未纳入 blob 比较|
 |---|---|---|
 |ChatGPT|`a1f2a2f13a3d423e0045095f8b959312b6a35e0e`|`AGENTS.md` 有改动|
 |Gemini|`765e81558fd25f6aa3f32d528d849a976649cf1f`|`AGENTS.md`、`entry/build-profile.json5` 有改动|
-|Omni|`098aba4de87db5dd3e76dd3e95dbe8aec5aaa3ce`|本地 `f227ece` 落后 149 条，协调器、会话隔离、构建配置和测试等存在未提交修改。不得基于旧工作区实施或覆盖本地内容。|
+|Omni|`a1b821c6336b8b3f78359a366d8d0207f11e3d60`|本地 `f227ece` 落后 165 条。此前发现协调器、会话隔离、构建配置和测试等未提交修改，不得基于旧工作区实施或覆盖本地内容。|
+
+一审复跑时，Omni 跟踪引用从 `098aba4` 前进 16 条。新树的 `EntryAbility` 增加了前台预热代次，`NodeExplorerView` 为搜索和选择增加了序号，`GeminiWebHost` 为重载和初次重试增加了序号。复核 A、E、F 单时保留这些失效保护；旧行号不能直接套用。10 个目标测试入口和 `ProxyManager.ets` 的 blob 未变。
 
 从 Muse 本工作树运行，Python 3.11、Git、本地三仓历史即可。默认兄弟仓根目录 `F:/xiangmu`，可用 `--repos-root` 指定。代码仅用本地 Git 读取对象；不下载、签出、启动应用或改写任何索引。
 

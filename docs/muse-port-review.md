@@ -1,10 +1,10 @@
 # Muse 原工作树：测试修复与移植交付报告
 
-Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `098aba4`。
+Muse `fb5f496` 最近 30 条，89 条文件记录，57 个路径。目标 origin/main：ChatGPT `a1f2a2f` · Gemini `765e815` · Omni `a1b821c`。
 
 **一审修订：279 条父树复算通过，慢链 18/18，Muse 回归 42/42，等待 Codex-C 二审和复测。** 本轮从 `03be27d` 接续，原工作树 `D:\castor-logs\codex-castor\worktrees\muse-06-port-matrix`、分支 `codex/muse-06-port-matrix`，只做本地提交。[执行规格](muse-port-spec.md) · [逐条提交清单](muse-port-index.md) · [只读复核工具](../tools/muse_port_matrix.py)。
 
-相对产品基线 `fb5f496`，`git diff --name-only fb5f496...HEAD` 共 **20 个路径**：3 份文档、2 份 ArkTS、1 个 Python 工具、14 个 Node 测试。`980cc43..e31eeff` 的 5 个提交、15 个路径只对应旧的中间区间。本轮相对 `03be27d` 仅改规格、报告、矩阵工具和 `ProxyManager.ets` 注释；索引及 14 个 Node 测试保持原样。产品快照不含 `2c52c23` 的备用探测准入及终读截止修复，也不含 `1f0c9a9` 的未发包候选重入修复。
+相对产品基线 `fb5f496`，`git diff --name-only fb5f496...HEAD` 共 **20 个路径**：3 份文档、2 份 ArkTS、1 个 Python 工具、14 个 Node 测试。`980cc43..e31eeff` 的 5 个提交、15 个路径只对应旧的中间区间。本轮相对 `03be27d` 改动 3 份文档、矩阵工具和 `ProxyManager.ets` 注释；索引只更新快照行，14 个 Node 测试保持原样。产品快照不含 `2c52c23` 的备用探测准入及终读截止修复，也不含 `1f0c9a9` 的未发包候选重入修复。
 
 ## 官方文档依据
 
@@ -73,9 +73,11 @@ Git 官方手册 `git-rev-list --parents`、`git-ls-tree -r -z` 和 `git-diff-tr
 
 ### 复核与派发
 
+`ddd7c22` 后重跑时，Omni 本地跟踪引用从 `098aba4` 前进到 `a1b821c`，旧矩阵按预期报 `Omni origin/main moved`。对比两个固定树的 38 个变更路径，历史视图有 63 条提交涉及 14 个变动目标路径；最近视图只涉及 `9842291` 的 Web 宿主、`04372cf` 的 Ability、`46a9b69` 与 `87c2174` 的节点列表。两个视图的分类均未变化。复核新落点后同步仓内快照，未改外仓、未放宽引用检查。旧快照的历史取证结果不代表本轮联网核验。
+
 `python -B tools/muse_port_matrix.py --recent` 按产品树比较；不带参数保留 274 条历史产品提交及原五条测试的合并视图。`6810dfc` 在两个视图中的最终 blob 仅两项不同，正是本地修改过的 `test-handoff-proof-race.cjs`、`test-wave8-b1-edge-fixes.cjs`。`e95bdb1 --ranges` 的 ChatGPT/Gemini/Omni 分别为 707/715/710 个区间，逆序应用至目标行序列后均与产品最终版一致。五类错误参数、漏派、重复派发、快照行漂移、索引变动、目标引用漂移均被拒绝。自动检查验证清单和对象，不证明各函数行为等价。
 
-按[派发单](muse-port-spec.md) A → B → C → D 实施：ChatGPT 先查重复暂停与停止屏障；Gemini 保留现有原生首次截止和默认网络验证；Omni 以 `098aba4` 为准，先解决旧工作区和未提交修改，再区分通用暂停与带键暂停。三仓 C 项均要防止独立证明成功后仍把候选测速写回。每仓另审 `2c52c23` 与 `1f0c9a9`。隐藏页同网仍可能不发首轮备用请求；是否提前启动属策略决策，不在此次修复内。
+按[派发单](muse-port-spec.md) A → B → C → D 实施：ChatGPT 先查重复暂停与停止屏障；Gemini 保留现有原生首次截止和默认网络验证；Omni 以 `a1b821c` 为准，先解决旧工作区和未提交修改，再区分通用暂停与带键暂停。三仓 C 项均要防止独立证明成功后仍把候选测速写回。每仓另审 `2c52c23` 与 `1f0c9a9`。隐藏页同网仍可能不发首轮备用请求；是否提前启动属策略决策，不在此次修复内。
 
 ## 原五组修复记录
 
