@@ -793,9 +793,9 @@ class BatchRefreshState {
   generations: Array<number> = [];
 }
 
-interface RefreshPublication {
-  pool: number;
-  yaml: number;
+class RefreshPublication {
+  pool: number = 0;
+  yaml: number = 0;
 }
 
 export class Subscriptions {
@@ -1414,7 +1414,8 @@ export class Subscriptions {
     }
     const generation: number = this.beginRequest(target.id);
     const result: SubscriptionOpResult = await this.fetchInto(target, generation);
-    if (this.publications.get(id)?.yaml === generation && await this.persist() !== RegistryWrite.DURABLE) {
+    const ownsYaml = (): boolean => this.publications.get(id)?.yaml === generation;
+    if (ownsYaml() && await this.persist(ownsYaml) !== RegistryWrite.DURABLE) {
       result.registrySaveFailed = true;
     }
     // Cache may have changed (or fallen back to disk): refresh the pool.
@@ -1485,7 +1486,7 @@ export class Subscriptions {
       this.publications.get(target.id)?.yaml === state.generations[index]);
     const ownsPool = (): boolean => targets.some((target: SubscriptionRecord, index: number): boolean =>
       this.publications.get(target.id)?.pool === state.generations[index]);
-    const saved: boolean = !ownsYaml() || await this.persist() === RegistryWrite.DURABLE;
+    const saved: boolean = !ownsYaml() || await this.persist(ownsYaml) === RegistryWrite.DURABLE;
     if (ownsPool()) { await this.getPooledData(); }
     const outcomes: Array<SubscriptionOpResult> = [];
     for (let index = 0; index < total; index++) {
@@ -1772,17 +1773,24 @@ export class Subscriptions {
       return { ok: false, error: 'subscription response contained no usable proxy nodes' };
     }
     const cacheWritten: boolean = await this.writeRawYaml(record.id, parsed.rawYaml, parsed.data);
-    if (!current()) { return stale; }
+    if (!current() && (!cacheWritten || this.records.indexOf(record) < 0)) { return stale; }
     if (!cacheWritten && this.records.indexOf(record) < 0) {
       return { ok: false, error: '订阅缓存未能保存，请检查可用空间后重试' };
     }
-    this.dataCache.set(record.id, parsed.data);
-    this.publications.set(record.id, {
-      pool: generation,
-      yaml: cacheWritten ? generation : (this.publications.get(record.id)?.yaml ?? 0)
-    });
-    // Fresh node data for this provider: immediately invalidate the merge.
-    this.invalidatePoolCache();
+    const published: RefreshPublication = this.publications.get(record.id) ?? new RefreshPublication();
+    if (cacheWritten && generation > published.yaml) {
+      published.yaml = generation;
+      record.updatedAt = Date.now();
+      record.nodeCount = parsed.data.proxies.length;
+      record.updateIntervalHours = parsed.updateIntervalHours;
+    }
+    if (generation > published.pool) {
+      published.pool = generation;
+      this.dataCache.set(record.id, parsed.data);
+      this.invalidatePoolCache();
+    }
+    this.publications.set(record.id, published);
+    if (!current()) { return stale; }
     if (!cacheWritten) {
       // The fresh data is usable for this session (memory cache), but the
       // on-disk last-known-good cache is unchanged. Do NOT advance updatedAt:
@@ -1796,9 +1804,6 @@ export class Subscriptions {
         error: 'cache write failed; kept previous cache'
       };
     }
-    record.updatedAt = Date.now();
-    record.nodeCount = parsed.data.proxies.length;
-    record.updateIntervalHours = parsed.updateIntervalHours;
     return { ok: true, record: record, data: parsed.data };
   }
 
@@ -1923,7 +1928,7 @@ export class Subscriptions {
     const generation: number | undefined = this.requestGenerations.get(id);
     try {
       await this.queueFile(path, () => this.replaceFile(path, yaml, id, generation));
-      if (this.requestGenerations.get(id) !== generation) { return false; }
+      if (this.requestGenerations.get(id) !== generation) { return this.requestGenerations.has(id); }
       this.invalidatePoolCache();
       if (data !== undefined) {
         await this.writeParsedCache(id, yaml, data);

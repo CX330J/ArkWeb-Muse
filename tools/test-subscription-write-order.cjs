@@ -254,6 +254,53 @@ test('a failed manual fallback cannot orphan a published batch YAML, even if the
     assert.equal(restart.getActive().nodeCount, 2);
   }
 });
+test('a completed rename still owns its metadata if superseded during raw or parsed file acknowledgement', async () => {
+  for (const phase of ['raw', 'parsed']) {
+    for (const replacement of ['fallback', 'fresh', 'memory']) {
+      disk.clear();
+      const { subs, snapshots, persisted, release } = await heldRegistry('A', 'B');
+      release();
+      subs.dataCache.set('A', parsed('old'));
+      const entered = deferred(), resume = deferred(), last = deferred();
+      SubscriptionLoader.fetchAndParse = async url => url.endsWith('/B') ? last.promise : response('fresh');
+      const io = kit['@kit.CoreFileKit'].fileIo;
+      const rename = io.rename;
+      const pauseAt = phase === 'raw' ? subs.cachePath('A') : subs.parsedCachePath('A');
+      io.rename = async (from, to) => {
+        await rename(from, to);
+        if (to === pauseAt) { entered.resolve(); await resume.promise; }
+      };
+      try {
+        const batch = subs.refreshAllSubscriptions(2);
+        await entered.promise;
+        assert.equal(disk.get(subs.cachePath('A')), response('fresh').rawYaml);
+        const next = response('newer');
+        next.data.proxies.push(node('other'));
+        if (replacement === 'memory') next.rawYaml = '';
+        SubscriptionLoader.fetchAndParse = async () => replacement === 'fallback' ? { ok: false } : next;
+        const manual = subs.refreshSubscription('A');
+        await settle();
+        resume.resolve();
+        const result = await manual;
+        last.resolve({ ok: false });
+        const summary = await batch;
+        assert.equal(result.fromCache === true, replacement === 'fallback');
+        assert.equal(result.memoryOnly === true, replacement === 'memory');
+        assert.equal(summary.succeeded, 0);
+        assert.equal(summary.poolChanged === true, replacement === 'fallback');
+        assert.equal(subs.dataCache.get('A').proxies[0].name, replacement === 'fallback' ? 'fresh' : 'newer');
+        assert.equal(subs.getActive().nodeCount, replacement === 'fresh' ? 2 : 1);
+        assert.equal(disk.get(subs.cachePath('A')), replacement === 'fresh' ? next.rawYaml : response('fresh').rawYaml);
+        assert.equal(snapshots.length, 1);
+        await assertRestored(subs, persisted, ['A', 'B'], 'A');
+      } finally {
+        resume.resolve();
+        last.resolve({ ok: false });
+        io.rename = rename;
+      }
+    }
+  }
+});
 test('only surviving publications own the batch save and pool notification', async () => {
   for (const replacement of ['fresh', 'memory', 'removed', 'fallback']) {
     disk.clear();
