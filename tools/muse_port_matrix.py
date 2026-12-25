@@ -163,6 +163,7 @@ def populate(records, repos, ranges, revision):
                 if ranges and state in ('D', 'B', 'E') and name.endswith(('.ets', '.cpp', '.h', '.cjs', '.ts', '.go')):
                     result['ranges'] = line_ranges(repos[app], final, blobs[name])
                 change['targets'][app] = result
+    return targets
 
 
 def verify_snapshots(repos):
@@ -202,7 +203,40 @@ def snapshot_text(recent):
             f'目标 origin/main：{refs}。')
 
 
-def verify_docs(inventory, recent):
+def suite_names(document, label):
+    rows = re.findall(rf'^ *{re.escape(label)} = (.+)$', document, re.MULTILINE)
+    if len(rows) != 1 or not re.fullmatch(r"'[a-z0-9-]+'(?:, *'[a-z0-9-]+')*", rows[0]):
+        raise ValueError(f'invalid test list: {label}')
+    return re.findall(r"'([a-z0-9-]+)'", rows[0])
+
+
+def verify_test_plan(inventory, spec, review, targets):
+    expected = []
+    for item in inventory:
+        if item['priority'] != 'T0':
+            continue
+        change, = item['changes']
+        match = re.fullmatch(r'tools/test-([a-z0-9-]+)\.cjs', change['file'])
+        if not match or not change['final'] or change['after'] != change['final']:
+            raise ValueError('unexpected T0 test blob: ' + item['sha'])
+        expected.append((item['sha'][:7], match[1]))
+    for name, document in [('spec', spec), ('review', review)]:
+        rows = re.findall(r'^\|`([0-9a-f]{7})` `([a-z0-9-]+)`\|', document, re.MULTILINE)
+        if rows != expected:
+            raise ValueError('T0 commit/test mismatch in ' + name)
+    if suite_names(review, '$focus') != [case for _, case in expected]:
+        raise ValueError('T0 runner mismatch in review')
+    common = suite_names(spec, '$common')
+    for app, blobs in targets.items():
+        cases = common + suite_names(spec, app)
+        if len(common) != 6 or len(cases) != 10 or len(set(cases)) != len(cases):
+            raise ValueError(f'expected 6 common and 4 distinct extra tests for {app}')
+        for case in cases:
+            if f'tools/test-{case}.cjs' not in blobs:
+                raise ValueError(f'missing test in pinned {app} tree: {case}')
+
+
+def verify_docs(inventory, recent, targets):
     if INDEX.read_text(encoding='utf-8') != index_text(inventory, recent):
         raise ValueError('index drift: compare --index output before approval')
     spec = (INDEX.parent / 'muse-port-spec.md').read_text(encoding='utf-8')
@@ -213,6 +247,7 @@ def verify_docs(inventory, recent):
     assigned = Counter(re.findall(r'`([0-9a-f]{7})`', assignments))
     if assigned != Counter(item['sha'][:7] for item in recent):
         raise ValueError('dispatch coverage drift: assign each recent commit exactly once')
+    verify_test_plan(inventory, spec, review, targets)
 
 
 def index_text(records, recent, focused=False):
@@ -260,7 +295,7 @@ def main():
         records = [item for item in records if item['sha'].startswith(args.commit)]
         if len(records) != 1:
             parser.error('expected one unique SHA in the pinned range')
-    populate(records, repos, args.ranges, PRODUCT if args.recent else SOURCE)
+    targets = populate(records, repos, args.ranges, PRODUCT if args.recent else SOURCE)
     if args.commit or args.json:
         print(json.dumps(records, indent=2, ensure_ascii=False))
     elif args.index:
@@ -280,7 +315,7 @@ def main():
                 raise ValueError('incomplete parent comparison: ' + item['sha'])
         if args.recent:
             populate(inventory, repos, False, SOURCE)
-        verify_docs(inventory, recent)
+        verify_docs(inventory, recent, targets)
         print(snapshot_text(recent))
         print(len(records), 'commits', dict(Counter(item['priority'] for item in records)))
         for app, repo in repos.items():
