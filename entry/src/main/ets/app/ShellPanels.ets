@@ -664,8 +664,9 @@ export struct SubscriptionSheetHost {
       isChainedMode: this.ui.proxySnapshot.mode === ProxyMode.CHAINED
         || this.ui.chainConfig.enabled,
       enabledSubscriptionIds: this.ui.enabledSubscriptionIds,
-      onRefreshSubscription: (id: string): void => {
-        this.coordinator?.refreshSubscription(id);
+      onRefreshSubscription: async (id: string): Promise<void> => {
+        if (this.coordinator === null) { throw new Error('服务未初始化'); }
+        await this.coordinator.refreshSubscription(id);
       },
       onActivateSubscription: (id: string): void => {
         this.coordinator?.activateSubscription(id);

@@ -36,7 +36,6 @@ import {
 import {
   EMPTY_SUBSCRIPTION_HEADER,
   computePooledNodeCount,
-  didSubscriptionRefreshComplete,
   isAcceptableSubscriptionUrl,
   isSubscriptionEnabledInPool,
   requiresSubscriptionReimport,
@@ -155,7 +154,7 @@ export struct SubscriptionSheet {
   @StorageProp(PROXY_UI_DARK_KEY) darkMode: boolean = isProxyUiDark();
 
   // ---- interaction callbacks (host wires these to the manager) ------------
-  onRefreshSubscription: (id: string) => void = () => {};
+  onRefreshSubscription: (id: string) => Promise<void> = async (): Promise<void> => {};
   onActivateSubscription: (id: string) => void = () => {};
   onDeleteSubscription: (id: string) => void = () => {};
   /** Include/exclude one subscription in the chained transit pool. */
@@ -173,6 +172,7 @@ export struct SubscriptionSheet {
   @State errorText: string = '';
   /** Subscription id whose refresh spinner is live ('' = none). */
   @State private refreshingId: string = '';
+  @State private refreshError: string = '';
   /**
    * Optimistic chained-pool selection.
    *
@@ -190,9 +190,6 @@ export struct SubscriptionSheet {
    */
   @State private optimisticActiveId: string = '';
 
-  /** Node count / timestamp captured when the refresh started (completion). */
-  private refreshStartCount: number = -1;
-  private refreshStartUpdatedAt: number = -1;
   private refreshTimer: number = -1;
   private formScroller: Scroller = new Scroller();
   /** Safety timeout that retires the optimistic 普通 selection. */
@@ -215,8 +212,7 @@ export struct SubscriptionSheet {
     if (this.optimisticActiveId !== '') { this.optimisticActiveId = ''; }
     if (this.poolSelectionLocal) { this.poolSelectionLocal = false; }
     if (this.poolEnabledIds.length > 0) { this.poolEnabledIds = []; }
-    this.refreshStartCount = -1;
-    this.refreshStartUpdatedAt = -1;
+    if (this.refreshError !== '') { this.refreshError = ''; }
     // A reused/re-appeared instance gets a fresh pump after teardown.
     if (this.scrollBooster.isDisposed()) {
       this.scrollBooster = new DisplaySync120HzBooster();
@@ -277,16 +273,8 @@ export struct SubscriptionSheet {
           }
         });
     }
-    this.refreshStartCount = -1;
-    this.refreshStartUpdatedAt = -1;
   }
 
-  /**
-   * Host snapshot arrived: a node-count OR timestamp change (or a deleted
-   * record) means the refresh completed, so the per-row spinner can stop.
-   * `updatedAt` covers the common "same node count, fresh credentials" case
-   * that used to keep the spinner alive until the safety timeout.
-   */
   private onSubscriptionsChanged(): void {
     if (this.disposed || this.refreshingId.length === 0) {
       return;
@@ -294,20 +282,17 @@ export struct SubscriptionSheet {
     for (let i = 0; i < this.subscriptions.length; i++) {
       const record: SubscriptionRecord = this.subscriptions[i];
       if (record.id === this.refreshingId) {
-        if (didSubscriptionRefreshComplete(this.refreshStartCount,
-          this.refreshStartUpdatedAt, record)) {
-          this.finishRefresh();
-        }
         return;
       }
     }
     this.finishRefresh();
   }
 
-  private beginRefresh(record: SubscriptionRecord): void {
+  private async beginRefresh(record: SubscriptionRecord): Promise<void> {
     if (this.disposed || this.submitting || this.refreshingId.length > 0) {
       return;
     }
+    if (this.refreshError !== '') { this.refreshError = ''; }
     if (requiresSubscriptionReimport(record)) {
       // Route local-only entries to the existing import form, never to fetch.
       this.addSource = AddSourceKind.PASTE;
@@ -320,9 +305,6 @@ export struct SubscriptionSheet {
     }
     const epoch: number = this.lifecycleEpoch;
     const operation: number = ++this.refreshEpoch;
-    this.refreshStartCount = record.nodeCount;
-    this.refreshStartUpdatedAt = record.updatedAt;
-    // Paint the spinner on the tap frame, then start the host refresh.
     animateAt120Hz(this.getUIContext(), PILL_ANIM_MS,
       curves.responsiveSpringMotion(0.3, 0.9), (): void => {
         if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.refreshEpoch && this.refreshingId !== record.id) {
@@ -330,18 +312,23 @@ export struct SubscriptionSheet {
         }
       });
     this.clearRefreshTimer();
-    // The host gives no completion callback; nodeCount @Watch normally clears
-    // the spinner, and this safety window covers a no-op refresh.
     const timer: number = setTimeout(() => {
       if (this.disposed || epoch !== this.lifecycleEpoch || operation !== this.refreshEpoch || this.refreshTimer !== timer) { return; }
-      this.refreshTimer = -1;
-      this.refreshEpoch++;
-      if (this.refreshingId !== '') {
-        this.refreshingId = '';
-      }
+      this.refreshError = '等待刷新超时，结果尚未确认';
+      this.finishRefresh();
     }, REFRESH_SPINNER_TIMEOUT_MS);
     this.refreshTimer = timer;
-    this.onRefreshSubscription(record.id);
+    try {
+      await this.onRefreshSubscription(record.id);
+    } catch (err) {
+      if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.refreshEpoch) {
+        this.refreshError = '订阅刷新失败，请重试';
+      }
+    } finally {
+      if (!this.disposed && epoch === this.lifecycleEpoch && operation === this.refreshEpoch) {
+        this.finishRefresh();
+      }
+    }
   }
 
   /** Confirms before deleting a subscription (name shown in the dialog). */
@@ -642,7 +629,8 @@ export struct SubscriptionSheet {
 
   /** Card identity key — every rendered state that changes the UI is in it. */
   private cardKey(record: SubscriptionRecord): string {
-    return record.id + '_' + record.nodeCount.toString()
+    return record.id + '_' + record.updatedAt.toString() + '_' + record.nodeCount.toString()
+      + '_' + subscriptionRefreshActionLabel(record)
       + '_' + (this.isPoolEnabled(record.id) ? 'e' : 'd')
       + '_' + (this.isStandardActive(record.id) ? 'a' : 'i')
       + '_' + (record.id === this.refreshingId ? 'r' : 'i')
@@ -913,6 +901,9 @@ export struct SubscriptionSheet {
               .accessibilityText(this.subscriptions.length > 0
                 ? this.headerSummaryText() : EMPTY_SUBSCRIPTION_HEADER)
 
+            if (this.refreshError.length > 0) {
+              ErrorBanner({ message: this.refreshError })
+            }
             if (this.subscriptions.length === 0) {
               Text('暂无订阅')
                 .fontSize(BODY)

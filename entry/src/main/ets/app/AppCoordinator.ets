@@ -291,7 +291,6 @@ import {
   formatSubscriptionActivatedToast,
   formatSubscriptionRefreshToast,
   hasImportedNodes,
-  isSubscriptionCacheFallback,
   ManualDirectDisableOutcome,
   ManualProxyRequirement,
   mapPurityNamesToPlain,
@@ -5223,25 +5222,35 @@ export class AppCoordinator {
 
   async refreshSubscription(id: string): Promise<void> {
     const subs: Subscriptions | null = this.subs;
-    if (subs === null) {
+    if (this.disposed || subs === null) { return; }
+    if (!subs.hasRefreshableSource(id)) {
+      this.toast('无可用订阅链接，请重新导入');
       return;
     }
-    this.proxyManager.ensureCoreLoaded();
-    const result: SubscriptionOpResult = await subs.refreshSubscription(id);
-    this.refreshProxyData();
-    // P2-19: `ok` with an error means the provider fetch failed and the
-    // last-known-good local cache was kept — the provider did NOT update.
-    // Never claim 已更新, and never reload the kernel for a cache fallback.
-    const errorText: string = result.error !== undefined ? result.error : '';
-    const cacheFallback: boolean = isSubscriptionCacheFallback(result.ok, errorText);
-    if (result.ok && !cacheFallback) {
-      // The merged pool changes even when a NON-active provider is refreshed,
-      // so the live kernel must reload for any successful refresh.
-      this.notifyPoolChangedSafe();
+    if (!this.proxyManager.ensureCoreLoaded()) {
+      this.toast('订阅刷新失败：内核加载失败');
+      return;
     }
-    // The error may embed a provider URL / token: redact before the toast.
-    this.toast(formatSubscriptionRefreshToast(result.ok, redactUrlSecrets(errorText)));
-    this.publish();
+    let result: SubscriptionOpResult;
+    try {
+      result = await subs.refreshSubscription(id);
+    } catch (err) {
+      if (!this.disposed && this.subs === subs) { this.toast('订阅刷新失败，请重试'); }
+      return;
+    }
+    if (this.disposed || this.subs !== subs) { return; }
+    if (result.ok && result.fromCache !== true && (result.error === undefined || result.memoryOnly === true)) {
+      this.refreshProxyData();
+      this.notifyPoolChangedSafe();
+      this.publish();
+    }
+    if (result.memoryOnly === true) {
+      this.toast('订阅仅在本次运行中更新，缓存写入失败');
+    } else if (result.fromCache === true) {
+      this.toast('订阅更新失败，已保留本地缓存');
+    } else {
+      this.toast(formatSubscriptionRefreshToast(result.ok, redactUrlSecrets(result.error ?? '')));
+    }
   }
 
   /**
@@ -5255,25 +5264,29 @@ export class AppCoordinator {
     if (subs === null) {
       return;
     }
-    this.proxyManager.ensureCoreLoaded();
     const records: Array<SubscriptionRecord> = subs.list();
+    if (!records.some((record: SubscriptionRecord): boolean => subs.hasRefreshableSource(record.id))) {
+      this.toast(records.length === 0 ? '请先添加订阅' : '无可用订阅链接，请重新导入');
+      return;
+    }
     if (records.length > 1) {
+      if (!this.proxyManager.ensureCoreLoaded()) {
+        this.toast('订阅刷新失败：内核加载失败');
+        return;
+      }
       const summary: BatchRefreshSummary =
         await subs.refreshAllSubscriptions(DEFAULT_REFRESH_CONCURRENCY);
-      this.refreshProxyData();
-      if (summary.succeeded > 0) {
-        // Every airport feeds the merged pool, so any successful update
-        // requires a live kernel reload.
+      if (this.disposed || this.subs !== subs) { return; }
+      const memoryOnly: number = summary.memoryOnly ?? 0;
+      if (summary.succeeded + memoryOnly > 0) {
+        this.refreshProxyData();
         this.notifyPoolChangedSafe();
+        this.publish();
       }
-      // P2-19: `summary.succeeded` counts ONLY fresh provider updates —
-      // summarizeBatchResults() already classifies every `ok + error` cache
-      // fallback as failed, so 已刷新全部 N 个订阅 can never be claimed for a
-      // stale cache. A zero-success round stays the neutral 订阅刷新失败 (the
-      // summary cannot prove that a cache exists for every provider).
-      this.toast(formatBatchRefreshSummary(summary.succeeded, summary.total));
-      this.publish();
-      if (summary.succeeded > 0) {
+      this.toast(memoryOnly > 0
+        ? '订阅已保存 ' + summary.succeeded.toString() + '/' + summary.total.toString() + '，仅本次更新 ' + memoryOnly.toString()
+        : formatBatchRefreshSummary(summary.succeeded, summary.total));
+      if (summary.succeeded + memoryOnly > 0) {
         // Direct mode: pre-warm a bounded probe pass after fresh nodes arrive.
         this.kickStandbyPoolScreenQuiet().catch((err: Object): void => {
           CoreServices.logger.warn(TAG, 'standby pool pre-warm failed: ' + this.errText(err));

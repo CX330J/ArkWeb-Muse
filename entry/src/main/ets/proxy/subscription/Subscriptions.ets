@@ -80,6 +80,7 @@ export interface SubscriptionOpResult {
   ok: boolean;
   /** True only when a failed refresh returned the unchanged local cache. */
   fromCache?: boolean;
+  memoryOnly?: boolean;
   record?: SubscriptionRecord;
   data?: ParsedSubscriptionData;
   error?: string;
@@ -97,6 +98,7 @@ export interface BatchRefreshSummary {
   succeeded: number;
   failed: number;
   failedNames: Array<string>;
+  memoryOnly?: number;
 }
 
 /**
@@ -128,6 +130,7 @@ export function summarizeBatchResults(names: Array<string>,
   outcomes: Array<SubscriptionOpResult>): BatchRefreshSummary {
   const total: number = names.length;
   let succeeded: number = 0;
+  let memoryOnly: number = 0;
   const failedNames: Array<string> = [];
   for (let i = 0; i < total; i++) {
     if (i >= outcomes.length) {
@@ -135,9 +138,10 @@ export function summarizeBatchResults(names: Array<string>,
       continue;
     }
     const result: SubscriptionOpResult = outcomes[i];
-    if (result.ok && result.error === undefined) {
+    if (result.ok && result.fromCache !== true && result.memoryOnly !== true && result.error === undefined) {
       succeeded++;
     } else {
+      if (result.ok && result.memoryOnly === true) { memoryOnly++; }
       failedNames.push(names[i]);
     }
   }
@@ -145,6 +149,7 @@ export function summarizeBatchResults(names: Array<string>,
     total: total,
     succeeded: succeeded,
     failed: failedNames.length,
+    memoryOnly: memoryOnly,
     failedNames: failedNames
   };
   return summary;
@@ -1413,8 +1418,9 @@ export class Subscriptions {
     }
     const summary: BatchRefreshSummary = summarizeBatchResults(names, outcomes);
     if (summary.succeeded > 0) {
-      // One registry flush + one pool rebuild for the whole batch.
       await this.persist();
+    }
+    if (summary.succeeded + (summary.memoryOnly ?? 0) > 0) {
       await this.getPooledData();
     }
     return summary;
@@ -1689,6 +1695,7 @@ export class Subscriptions {
       // full interval while a restart would still load the OLD nodes.
       return {
         ok: true,
+        memoryOnly: true,
         record: record,
         data: parsed.data,
         error: 'cache write failed; kept previous cache'

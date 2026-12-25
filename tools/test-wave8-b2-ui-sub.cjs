@@ -255,7 +255,7 @@ function testExplorerEmptyState() {
 testActiveNodeIdentity();
 testExplorerEmptyState();
 
-function testSubscriptionSheet() {
+async function testSubscriptionSheet() {
   const logic = declarations('ui/proxy/SubscriptionSheetLogic.ets', [
     'SUBSCRIPTION_REFRESH_TIMEOUT_MS', 'requiresSubscriptionReimport',
     'subscriptionRefreshActionLabel', 'didSubscriptionRefreshComplete'
@@ -266,13 +266,12 @@ function testSubscriptionSheet() {
   assert.equal(logic.subscriptionRefreshActionLabel(urlRecord), '刷新');
   assert.equal(logic.subscriptionRefreshActionLabel(pasted), '重新导入');
   assert.equal(logic.requiresSubscriptionReimport({ ...pasted, url: ' ' }), true);
-  assert.equal(logic.didSubscriptionRefreshComplete(5, 100, urlRecord), false);
-  assert.equal(logic.didSubscriptionRefreshComplete(5, 99, urlRecord), true);
 
   let now = 0;
   let timerId = 0;
   const timers = new Map();
   let requests = 0;
+  const pending = [];
   let scrolls = 0;
   const Subject = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
     'beginRefresh', 'onSubscriptionsChanged', 'clearRefreshTimer', 'finishRefresh', 'setErrorText'
@@ -294,9 +293,12 @@ function testSubscriptionSheet() {
   Object.assign(subject, {
     disposed: false, submitting: false, refreshingId: '', refreshEpoch: 0, lifecycleEpoch: 0,
     refreshTimer: -1, subscriptions: [urlRecord], getUIContext() {},
-    formScroller: { scrollEdge() { scrolls++; } }, onRefreshSubscription() { requests++; }
+    formScroller: { scrollEdge() { scrolls++; } }, onRefreshSubscription() {
+      requests++;
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+    }
   });
-  subject.beginRefresh(urlRecord);
+  const first = subject.beginRefresh(urlRecord);
   assert.equal(subject.refreshingId, 'url');
   const staleCallback = [...timers.values()][0].callback;
   subject.beginRefresh({ ...urlRecord, id: 'other' });
@@ -309,18 +311,35 @@ function testSubscriptionSheet() {
   assert.equal(subject.refreshingId, 'url', 'spinner survives the twenty-second loader timeout');
   subject.subscriptions = [{ ...urlRecord, updatedAt: 101 }];
   subject.onSubscriptionsChanged();
-  assert.equal(subject.refreshingId, '', 'same-count credential rotation ends busy state');
+  assert.equal(subject.refreshingId, 'url', 'unrelated metadata cannot acknowledge this operation');
+  pending.shift().resolve();
+  await first;
+  assert.equal(subject.refreshingId, '', 'completion releases changed and unchanged rows alike');
   assert.equal(timers.size, 0, 'completion clears the safety timer');
 
-  subject.beginRefresh(urlRecord);
+  const slow = subject.beginRefresh(urlRecord);
   staleCallback();
   assert.equal(subject.refreshingId, 'url', 'old timeout cannot clear a newer operation');
   advance(logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS);
   assert.equal(subject.refreshingId, '', 'failure or no host update ends at the safety ceiling');
-  subject.beginRefresh(urlRecord);
+  assert.match(subject.refreshError, /超时/);
+  const retry = subject.beginRefresh(urlRecord);
+  pending.shift().reject(new Error('old failure'));
+  await slow;
+  assert.equal(subject.refreshingId, 'url', 'a late rejection cannot retire a retry');
+  assert.equal(subject.refreshError, '');
+  pending.shift().reject(new Error('private fixture'));
+  await retry;
+  assert.equal(subject.refreshingId, '');
+  assert.equal(timers.size, 0);
+  assert.match(subject.refreshError, /失败/);
+  assert.doesNotMatch(subject.refreshError, /private fixture/);
+  const deleted = subject.beginRefresh(urlRecord);
   subject.subscriptions = [];
   subject.onSubscriptionsChanged();
   assert.equal(subject.refreshingId, '', 'deleted row releases its spinner');
+  pending.shift().resolve();
+  await deleted;
 
   const requestsBeforePaste = requests;
   subject.errorText = 'old error';
@@ -339,5 +358,47 @@ function testSubscriptionSheet() {
   console.log('PASS B2 refresh completion, 25-second safety, stale timers and paste re-import UX');
 }
 
-testSubscriptionSheet();
-testAutoRefreshPool().catch(error => { console.error(error); process.exitCode = 1; });
+async function testManualRefreshResults() {
+  const { summarizeBatchResults } = declarations('proxy/subscription/Subscriptions.ets', ['summarizeBatchResults']);
+  const fresh = { ok: true };
+  const cached = { ok: true, fromCache: true };
+  const volatile = { ok: true, memoryOnly: true, error: 'disk' };
+  const summary = summarizeBatchResults(['fresh', 'cached', 'volatile'], [fresh, cached, volatile]);
+  assert.equal(summary.succeeded, 1);
+  assert.equal(summary.memoryOnly, 1);
+  assert.equal(summary.failed, 2);
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['refreshSubscription', 'refreshActiveSubscription'], {
+    ...declarations('app/CoordinatorHelpers.ets', ['isSubscriptionCacheFallback', 'formatSubscriptionRefreshToast']),
+    redactUrlSecrets: value => value ? 'redacted' : '', DEFAULT_REFRESH_CONCURRENCY: 3
+  });
+  const messages = [];
+  let notified = 0;
+  let published = 0;
+  const subject = Object.assign(new Subject(), {
+    subs: { hasRefreshableSource: () => true, list: () => [{ id: 'one' }, { id: 'two' }],
+      refreshAllSubscriptions: async () => summary },
+    proxyManager: { ensureCoreLoaded: () => true }, toast: message => messages.push(message),
+    refreshProxyData() {}, notifyPoolChangedSafe() { notified++; }, publish() { published++; },
+    async kickStandbyPoolScreenQuiet() {}
+  });
+  for (const [result, text, expected] of [[cached, /保留本地缓存/, 0], [{ ok: false, error: 'private' }, /失败/, 0],
+    [volatile, /本次运行/, 1], [fresh, /已更新/, 2]]) {
+    subject.subs.refreshSubscription = async () => result;
+    await subject.refreshSubscription('one');
+    assert.match(messages.at(-1), text);
+    assert.equal(published, expected);
+    assert.equal(notified, expected);
+  }
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /1\/3.*仅本次更新 1/);
+  assert.equal(notified, 3);
+  subject.subs.hasRefreshableSource = () => false;
+  await subject.refreshActiveSubscription();
+  assert.match(messages.at(-1), /重新导入/);
+  assert.equal(notified, 3);
+  assert.doesNotMatch(messages.join(''), /private/);
+  console.log('PASS explicit cache fallback, memory-only, batch and paste-only outcomes');
+}
+
+Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults()])
+  .catch(error => { console.error(error); process.exitCode = 1; });

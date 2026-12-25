@@ -146,7 +146,7 @@ export class SubscriptionUpdater {
           // Cache fallback is usable data, but it is not a pool update and
           // must never restart the kernel or report a successful refresh.
           if (result.fromCache !== true) { updatedAny = true; }
-          if (result.error === undefined) {
+          if (result.fromCache !== true && result.memoryOnly !== true && result.error === undefined) {
             freshAny = true;
           }
           if (result.error !== undefined) {
