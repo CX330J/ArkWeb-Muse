@@ -2306,7 +2306,7 @@ export class AppCoordinator {
     // A handoff clears live probe results immediately, but the visible node
     // list can keep its last tested values until the new network settles.
     // This display-only fallback never feeds route verification or the gate.
-    const retainBadges: boolean = this.proxySnapshot.networkTransitionPending &&
+    const retainBadges: boolean = this.proxySnapshot.networkTransitionPending === true &&
       this.lastDelayMode === this.proxySnapshot.mode &&
       this.lastDelaySubscriptionId === this.proxySnapshot.activeSubscriptionId;
     const displayDelays: Map<string, number> = projectDisplayDelays(loadedNodes, measured,
