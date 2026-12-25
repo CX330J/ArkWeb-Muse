@@ -207,6 +207,7 @@ export struct SubscriptionSheet {
   private poolEpoch: number = 0;
 
   aboutToAppear(): void {
+    if (this.disposed) { this.clearImportForm(); }
     this.disposed = false;
     if (this.submitting) { this.submitting = false; }
     if (this.refreshingId !== '') { this.refreshingId = ''; }
@@ -223,7 +224,6 @@ export struct SubscriptionSheet {
   aboutToDisappear(): void {
     this.disposed = true;
     this.lifecycleEpoch++;
-    this.clearImportForm();
     this.scrollBooster.dispose();
     this.clearRefreshTimer();
     this.clearOptimisticTimer();
@@ -909,7 +909,10 @@ export struct SubscriptionSheet {
           .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .accessibilityText('关闭订阅管理')
-          .onClick(() => this.onClose())
+          .onClick(() => {
+            this.clearImportForm();
+            this.onClose();
+          })
       }
       .width('100%')
       .padding({ left: 16, right: 12, top: 14, bottom: 6 })

@@ -312,11 +312,17 @@ async function testSubscriptionSheet() {
   const pending = [];
   let scrolls = 0;
   const frames = [];
+  class DisplaySync120HzBooster {
+    dispose() { this.disposed = true; }
+    isDisposed() { return this.disposed === true; }
+  }
   const Subject = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
     'beginRefresh', 'onSubscriptionsChanged', 'clearRefreshTimer', 'finishRefresh', 'setErrorText',
-    'hasImportTarget', 'clearImportForm'
+    'hasImportTarget', 'clearImportForm', 'aboutToAppear', 'aboutToDisappear',
+    'clearOptimisticTimer', 'clearPoolOptimisticTimer'
   ], {
     ...logic, REFRESH_SPINNER_TIMEOUT_MS: logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS,
+    DisplaySync120HzBooster,
     AddSourceKind: { PASTE: 'paste' }, Edge: { Bottom: 'bottom' }, PILL_ANIM_MS: 1,
     animateAt120Hz: (context, duration, curve, callback) => callback(),
     curves: { responsiveSpringMotion() {} },
@@ -440,6 +446,36 @@ async function testSubscriptionSheet() {
   assert.equal(scrolls, beforeCancel, 'cancelling before layout prevents a stale scroll');
   assert.equal(timers.size, 0);
   const sheet = read('ui/proxy/SubscriptionSheet.ets');
+  const stateFields = new Set([...sheet.matchAll(/@State\s+(?:private\s+)?(\w+):/g)].map(match => match[1]));
+  assert.ok(stateFields.has('inputPaste') && stateFields.has('refreshingId'));
+  Object.assign(subject, {
+    subscriptions: [urlRecord], poolEnabledIds: [], optimisticTimer: -1, poolOptimisticTimer: -1,
+    scrollBooster: new DisplaySync120HzBooster()
+  });
+  const previous = subject.beginRefresh(urlRecord);
+  Object.assign(subject, { inputPaste: 'draft', inputUrl: 'draft', inputName: 'draft', reimportId: pasted.id });
+  const closing = new Proxy(subject, {
+    set(target, key, value) {
+      assert.equal(stateFields.has(key), false, 'state write during teardown: ' + key);
+      return Reflect.set(target, key, value);
+    }
+  });
+  closing.aboutToDisappear();
+  assert.equal(timers.size, 0);
+  assert.equal(subject.scrollBooster.isDisposed(), true);
+  subject.aboutToAppear();
+  assert.equal(subject.scrollBooster.isDisposed(), false);
+  assert.deepEqual([subject.inputPaste, subject.inputUrl, subject.inputName, subject.reimportId], ['', '', '', '']);
+  const reopened = subject.beginRefresh(urlRecord);
+  pending.shift().reject(Error('late rejection'));
+  await previous;
+  assert.equal(subject.refreshingId, urlRecord.id);
+  assert.equal(subject.refreshError, '');
+  pending.shift().resolve();
+  await reopened;
+  assert.equal(subject.refreshingId, '');
+  assert.equal(timers.size, 0);
+  assert.match(sheet, /\.accessibilityText\('关闭订阅管理'\)\s*\.onClick\(\(\) => \{\s*this\.clearImportForm\(\);\s*this\.onClose\(\);/);
   assert.match(sheet, /Text\(subscriptionRefreshActionLabel\(record, true\)\)/);
   assert.match(sheet, /\.accessibilityText\(subscriptionRefreshActionLabel\(record\) \+ '订阅 '/);
   assert.match(sheet, /\.onClick\(\(\) => this\.beginRefresh\(record\)\)/);
