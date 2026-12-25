@@ -248,7 +248,7 @@ process.on('beforeExit', () => {
     const started = now;
     const accepted = await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration));
     assert.deepEqual(scenario.requests.map(row => row.timeout), [1075], 'the reserve must actually reach the controller');
-    assert.deepEqual(scenario.proofs.map(row => [row.at - started, row.timeout]), [[0, 1800], [1100, 8500]]);
+    assert.deepEqual(scenario.proofs.map(row => [row.at - started, row.timeout]), [[0, 1800], [1100, 700]]);
     assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names);
     assert.deepEqual(scenario.writes, scenario.names);
     assert.equal(accepted, recoveryMs < 700, 'recovery latency: ' + recoveryMs);
@@ -284,7 +284,7 @@ process.on('beforeExit', () => {
     const started = now;
     const accepted = await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration));
     assert.deepEqual(scenario.requests.map(row => row.timeout), [1425]);
-    assert.deepEqual(scenario.proofs.map(row => row.at - started), [0, 1500]);
+    assert.deepEqual(scenario.proofs.map(row => [row.at - started, row.timeout]), [[0, 1900], [1500, 400]]);
     assert.equal(accepted, recoveryMs < 400, 'same-network recovery latency: ' + recoveryMs);
     assert.equal(now - started, 1500 + Math.min(recoveryMs, 400));
     assert.deepEqual([...new Set(manager.getMeasuredDelays().values())], accepted ? [399] : []);
@@ -292,6 +292,29 @@ process.on('beforeExit', () => {
     assert.equal(scenario.active(), 0);
   }
   console.log('PASS same-network reserves publish only an independent proof strictly before the 400 ms remainder');
+  for (const late of [
+    { sameNetwork: false, primaryMs: 1700, recoveryMs: 101, wallLimit: 1800, label: 'cross-bearer' },
+    { sameNetwork: true, primaryMs: 1800, recoveryMs: 101, wallLimit: 1900, label: 'same-network' }
+  ]) {
+    const scenario = await fixture(2, false, [8500, 90]);
+    const manager = scenario.m;
+    const plan = handoffPlan(scenario, { sameNetwork: late.sameNetwork });
+    let proofIndex = 0;
+    manager.probeWebRoute = async () => {
+      proofIndex++;
+      const duration = proofIndex === 1 ? late.primaryMs : late.recoveryMs;
+      await wait(duration);
+      return proofIndex === 1 ? -1 : late.recoveryMs;
+    };
+    const started = now;
+    assert.equal(await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration)), false,
+      late.label + ' recovery cannot extend the original hard cutoff');
+    assert.equal(now - started, late.wallLimit + 1, late.label + ' late recovery reaches exactly one ms beyond the cutoff');
+    assert.equal(manager.getMeasuredDelays().size, 0, late.label + ' late proof is not recorded as a sample');
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS late cross-bearer and same-network recovery cannot extend the absolute handoff cutoff');
   {
     const scenario = await fixture(2, false, [8500, 90], [5000, 100]);
     const manager = scenario.m;

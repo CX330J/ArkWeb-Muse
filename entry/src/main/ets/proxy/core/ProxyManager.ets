@@ -8353,16 +8353,18 @@ export class ProxyManagerImpl implements IProxyManager {
         measured = best.delay;
         // A candidate delay is never an exit proof. The first write has
         // finished and the gate stays closed through both controller reads.
-        const recoveryBudget: number = Math.max(200, Math.min(800,
-          handoffWallLimit - Math.max(0, Date.now() - started)));
+        const handoffDeadlineAt: number = started + handoffWallLimit;
+        const recoveryBudget: number = Math.min(800, handoffDeadlineAt - Date.now());
+        if (recoveryBudget <= 0) { return false; }
         const recoveryDeadline: HandoffProofDeadline =
-          new HandoffProofDeadline(Date.now(), recoveryBudget, recoveryBudget);
+          new HandoffProofDeadline(started, handoffWallLimit, handoffWallLimit);
         let verified: number = -1;
         try {
           verified = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, netId,
-            STARTUP_PROBE_TIMEOUT_MS, recoveryDeadline);
+            recoveryBudget, recoveryDeadline);
         } finally { recoveryDeadline.finish(); }
-        if (!current() || !validLatency(verified)) { return false; }
+        if (!current() || recoveryDeadline.isExpired() || Date.now() > handoffDeadlineAt ||
+          !validLatency(verified)) { return false; }
         measured = verified;
         // Only a successful alternative on this network distinguishes a
         // failed first route from a bearer that was not yet usable.
