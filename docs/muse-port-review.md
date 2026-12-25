@@ -48,6 +48,8 @@ python -B tools/muse_port_matrix.py
 
 ## 自审与接续
 
+**100 次模型响应检查点已触及。** 截至本次写入，记录中有 100 个不同的 `response_id`、99 次已返回的工具调用，仍为 1 个 `turn_id`；最大单次输入 182416 tokens，未触及 250K。若继续，请回到原工作树 `D:\castor-logs\codex-castor\worktrees\muse-06-port-matrix` 的 `codex/muse-06-port-matrix`，从 `git status -sb` 和 `git log --oneline fb5f496..HEAD` 核对实际状态，再由主模型审核，不推送。`7d4216b` 已含完整测试、矩阵、规格与初版报告，本次仅补计数。
+
 |维度|发现与处置|
 |---|---|
 |① 非单一真相|`tools/test-network-handoff.cjs:100` 的夹具由多个脚本按源码边界提取。会长：下一次调整夹具时先将共享部分显式导出，再逐一回归调用者；本轮保留原边界。|
