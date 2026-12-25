@@ -4,12 +4,32 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 const lib = require('./audit_lib.cjs');
 const scroll = require('./02_three_app_scroll_stress.cjs');
 const runner = require('./run_all_audits.cjs');
 const { bundle, ability } = lib.APPS.muse;
 const parse = text => lib.parseLaunch(text, bundle, ability);
+
+test('every CLI prioritizes dry-run without executables on PATH, device contact or output creation', () => {
+  const scripts = [...runner.MODULE_DEFINITIONS.map(item => item.file), 'run_all_audits.cjs', '../arkweb-stress.cjs'];
+  const output = path.join(os.tmpdir(), 'audit-not-created-' + process.pid);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'path'));
+  env.PATH = '';
+  for (const script of scripts) {
+    const run = spawnSync(process.execPath, [path.resolve(__dirname, script), '--dry-run', '--output', output],
+      { windowsHide: true, encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout);
+    assert.equal(report.passed, true);
+    assert.equal(report.deviceTouched, false);
+    assert.equal(report.runtime.rafP99Ms, lib.UNAVAILABLE);
+    assert.ok(Object.values(report.runtime).every(value => value === lib.UNAVAILABLE));
+    assert.equal(fs.existsSync(output), false);
+    assert.ok(!run.stdout.includes(lib.DEFAULT_TARGET));
+  }
+});
 
 test('worktree, nested non-existing and case-aliased outputs are refused before creation', () => {
   assert.equal(lib.REPO_ROOT, path.resolve(__dirname, '../..'));

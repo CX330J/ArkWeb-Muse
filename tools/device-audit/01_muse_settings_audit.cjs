@@ -496,6 +496,7 @@ function finalize(result) {
 }
 
 async function main(args) {
+  if (args.includes('--dry-run')) return require('./run_all_audits.cjs').dryRun(args);
   const target = lib.resolveTarget(args);
   const outputDir = lib.resolveOutputRoot(args);
   const hdc = lib.createHdc(target);

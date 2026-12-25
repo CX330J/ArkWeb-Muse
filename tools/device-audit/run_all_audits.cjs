@@ -147,6 +147,12 @@ function dryRun(args) {
     return 'expression compiled only; runtime unavailable';
   }));
 
+  checks.push(checkResult('offline:stress-summary', () => {
+    const summary = require('../arkweb-stress.cjs').summarize([]);
+    if (summary.longFrameCountOver50ms !== null || summary.peakRssKb !== null) throw new lib.AuditError('EMPTY_STRESS_METRIC');
+    return 'empty trace and RSS remain unavailable';
+  }));
+
   checks.push(checkResult('safety:destructive-policy', () => {
     const expected = ['退出登录', '删除账号', '清空数据', '重置'];
     const missing = expected.filter(label => !lib.DESTRUCTIVE_LABELS.includes(label));
@@ -159,6 +165,12 @@ function dryRun(args) {
     startedAt: startedAt,
     finishedAt: new Date().toISOString(),
     deviceTouched: false,
+    runtime: {
+      coldTotalMs: lib.UNAVAILABLE, hotTotalMs: lib.UNAVAILABLE, settingsBackChain: lib.UNAVAILABLE,
+      mixedConversation: lib.UNAVAILABLE, rafP95Ms: lib.UNAVAILABLE, rafP99Ms: lib.UNAVAILABLE,
+      rafMaxMs: lib.UNAVAILABLE, rafLongOver50Ms: lib.UNAVAILABLE, bufferFrames: lib.UNAVAILABLE,
+      droppedFrames: lib.UNAVAILABLE, rssKb: lib.UNAVAILABLE
+    },
     checks: checks,
     passed: checks.every(check => check.status === 'PASS'),
     passedCount: checks.filter(check => check.status === 'PASS').length,

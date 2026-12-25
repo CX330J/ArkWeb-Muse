@@ -148,6 +148,7 @@ function writeReports(output, state) {
 }
 
 async function main(args, dependencies = {}) {
+  if (args.includes('--dry-run')) return require('./device-audit/run_all_audits.cjs').dryRun(args);
   const config = configuration(args);
   const now = dependencies.now || Date.now;
   const pause = dependencies.wait || wait;
@@ -442,7 +443,7 @@ if (require.main === module) {
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
   main(process.argv.slice(2), { signal: controller.signal }).then(state => {
     if (controller.signal.aborted) process.exitCode = 130;
-    else if (state.results.some(result => result.failures.length)) process.exitCode = 1;
+    else if (state.mode !== 'dry-run' && state.results.some(result => result.failures.length)) process.exitCode = 1;
   }).catch(error => { console.error(error.message); process.exitCode = 1; }).finally(() => {
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
   });
