@@ -42,8 +42,8 @@ async function replay(context, problem = '') {
     if (page === 'accounts') return tree([...tabs, node('新建独立美区账号', 350), node('无痕浏览', 390), node('打开通用设置', 430)]);
     if (page === 'general') return tree([node('返回多开账号', 400), node('后台推送', 450), node('解除绑定', 500),
       node(drawers[0] ? '收起本地诊断日志' : '查看本地诊断日志', 550), node('清空', 600),
-      ...(drawers[0] ? [node('仅本地记录脱敏事件与耗时', 800)] : [])]);
-    if (page === 'advanced') return tree([...tabs, node('链式代理', 400), node('智能筛选', 450), node('高级设置', 500)]);
+      ...(drawers[0] ? [node('仅本地记录脱敏事件与耗时', 800), node('12:34:56 [OK] fixture', 870)] : [])]);
+    if (page === 'advanced') return tree([...tabs, node('链式代理', 400), node('智能筛选', 450), node('筛选偏好', 500)]);
     if (page === 'proxy') return tree([...tabs, node(drawers[1] ? '收起网络自动切换设置' : '展开网络自动切换规则', 650),
       node(drawers[2] ? '自动切换，状态，收起' : '自动切换，状态，调整', 700), node('自动选优切换', 750),
       node((drawers[3] ? '收起' : '展开') + '节点列表，共2个节点', 800),
@@ -102,6 +102,68 @@ test('ambiguous open and close actions cannot initiate a drawer tap', async () =
   const record = await lib.checkDrawer(lib.MUSE_DRAWERS.diagnostics, root.children[0], () => root, () => assert.fail('unsafe tap'));
   assert.equal(record.stateChanged, false);
 });
+
+for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only-settings', 'empty-account', 'empty-log', 'no-filter', 'initial-open']) {
+  test('non-Muse sweep requires independent action and restoration evidence: ' + scenario, async context => {
+    let page = '多开账号';
+    const tabs = ['多开账号', '代理网络', '高级代理', '关闭控制中枢'];
+    const rows = ['网络切换', '自动优选巡检', '本地诊断日志', '节点列表'];
+    const buttons = ['规则', '调整', '查看', '展开'];
+    const open = rows.map(() => scenario === 'initial-open');
+    const content = [['蜂窝网络'], ['自动测速间隔'], ['仅本地记录脱敏事件与耗时', '刷新',
+      scenario === 'empty-log' ? '暂无代理诊断事件' : '12:34:56 [OK] sample'], ['搜索节点', '仅看可用']];
+    const layout = () => {
+      if (page === '关闭控制中枢') return tree([node('控制悬浮条', 80)]);
+      const children = tabs.map((value, index) => node(value, index * 45));
+      if (page === '多开账号') {
+        const actions = scenario === 'only-settings' ? ['通用设置'] : scenario === 'empty-account' ? ['暂无账号'] :
+          ['新建账号', '无痕浏览', '通用设置', '暂无账号'];
+        children.push(...actions.map((value, index) => node(value, 250 + index * 50)));
+      } else if (page === '代理网络') {
+        rows.forEach((value, index) => {
+          const top = 220 + index * 230;
+          children.push(node(value, top), node(open[index] ? '收起' : buttons[index], top, { row: index }));
+          if (open[index]) children.push(...content[index].map((label, offset) => node(label, top + 50 + offset * 45)));
+        });
+      } else {
+        children.push(node('链式代理', 250), node('智能筛选', 300));
+        if (page === '智能筛选') children.push(node('筛选偏好', 350));
+      }
+      return tree(children);
+    };
+    const stub = (name, method) => context.mock.method(lib, name, method);
+    stub('wait', async () => {});
+    stub('swipe', async () => {});
+    stub('getDisplaySize', async () => ({ width: 600, height: 1200 }));
+    stub('startApp', async () => ({ ok: true }));
+    stub('waitForPid', async () => '42');
+    stub('snapshotFaultlogs', async () => ({}));
+    stub('safeDumpLayout', async () => ({ root: layout() }));
+    stub('clickNode', async (hdc, entry) => {
+      const { text, row } = entry.attributes;
+      if (tabs.includes(text)) {
+        if (scenario !== 'noop-tab' || text === '关闭控制中枢') page = text;
+      } else if (text === '智能筛选') {
+        if (scenario !== 'no-filter') page = text;
+      } else {
+        assert.ok(Number.isInteger(row));
+        if (scenario !== 'noop-drawer' && !(scenario === 'stuck-nodes' && row === 3 && open[row])) open[row] = !open[row];
+      }
+      return true;
+    });
+    const result = await sweep.runOneApp(lib.APPS[scenario === 'initial-open' ? 'gemini' : 'chatgpt'], { hdc: {} });
+    assert.equal(result.status, ['valid', 'initial-open'].includes(scenario) ? 'completed' : 'completed-with-gaps', JSON.stringify(result.controls));
+    if (scenario === 'empty-log') {
+      assert.equal(result.diagnostics.entriesVisible, 0);
+      assert.equal(result.diagnostics.zeroPii, lib.UNAVAILABLE);
+    }
+    if (scenario === 'noop-drawer') assert.ok(result.controls.every(item => item.status !== 'settled'));
+    if (scenario === 'noop-tab') assert.deepEqual(result.hub.tabsVisited, ['多开账号']);
+    if (['only-settings', 'empty-account'].includes(scenario)) assert.equal(result.accounts.complete, false);
+    if (scenario === 'initial-open') assert.ok(open.every(Boolean));
+    assert.ok(!JSON.stringify(result).includes('[OK] sample'));
+  });
+}
 
 test('three distinct Web levels and two native levels, four returns and four restored drawers', async context => {
   const { result, backs } = await replay(context);

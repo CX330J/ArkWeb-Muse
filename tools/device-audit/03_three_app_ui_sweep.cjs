@@ -19,8 +19,7 @@ const MODULE_ID = '03_ui_sweep';
 
 function textValueSet(root) {
   const values = new Set();
-  for (const entry of lib.walkLayout(root)) {
-    if (entry.inWeb || !entry.visible) continue;
+  for (const entry of lib.findNodes(root, item => !item.inWeb)) {
     for (const value of lib.textOf(entry.attributes)) {
       values.add(value);
     }
@@ -36,6 +35,15 @@ function scanPii(values) {
     }
   }
   return [...patterns];
+}
+
+function diagnosticEvidence(open, closed) {
+  const extra = [...open].filter(value => !closed.has(value));
+  const samples = extra.filter(value => /\d{2}:\d{2}:\d{2}\s+\[(?:OK|ERR)\]\s+\S/.test(value));
+  const findings = scanPii(extra);
+  const visible = extra.some(value => value.startsWith('仅本地记录脱敏事件与耗时'));
+  return { entriesVisible: samples.length, piiPatternsDetected: findings, sanitizedCopyLinePresent: visible,
+    zeroPii: findings.length ? false : visible && samples.length ? true : lib.UNAVAILABLE };
 }
 
 async function ensureVisible(hdc, screen, state, matcher, maxSwipes) {
@@ -119,7 +127,7 @@ async function runOneApp(app, context) {
     if (!node || !await lib.clickNode(hdc, node)) throw new lib.AuditError('ACTION_UNAVAILABLE');
     await lib.wait(1000);
     await refresh();
-    return { status: state ? 'settled' : 'layout-unavailable', tapToSettleMs: Date.now() - tapAt };
+    return { status: 'observed', tapToSettleMs: Date.now() - tapAt };
   }
 
   async function hubVisible() {
@@ -163,60 +171,43 @@ async function runOneApp(app, context) {
           }
         }
         if (!tab) return false;
-        const transition = await tapAndSettle(tab);
-        const content = contentMatcher ? lib.findNodeByText(state.root, contentMatcher) : true;
-        const verified = transition.status === 'settled' && Boolean(content);
+        const alreadyVisible = Boolean(lib.findNodeByText(state.root, contentMatcher));
+        await tapAndSettle(tab);
+        const verified = Boolean(lib.findNodeByText(state.root, contentMatcher)) && (!alreadyVisible || label === '多开账号');
         (record.hub.tabResults ||= []).push({ label: label, status: verified ? 'verified' : 'content-unconfirmed' });
         if (verified) record.hub.tabsVisited.push(label);
         return verified;
       }
       async function exerciseControl(id, matcher, expandedMatcher, clickMatcher, rowAnchor) {
         const located = await ensureVisible(hdc, screen, state, matcher);
-        if (!located.node) {
-          record.controls.push({ id: id, status: 'not-found' });
-          return null;
-        }
         state = located.state;
-        let initialTarget = rowAnchor
-          ? (lib.findRowAction(state.root, rowAnchor, clickMatcher) || located.node)
-          : (clickMatcher ? (lib.findNodeByText(state.root, clickMatcher) || located.node) : located.node);
-        if (/收起|▴/.test(lib.textOf(initialTarget.attributes || {}).join(' '))) {
-          // Normalize a drawer left expanded by a previous pass.
-          await tapAndSettle(initialTarget);
-        }
-        const beforeTextCount = textValueSet(state.root).size;
-        const target = rowAnchor
-          ? (lib.findRowAction(state.root, rowAnchor, clickMatcher) || located.node)
-          : (clickMatcher ? (lib.findNodeByText(state.root, clickMatcher) || located.node) : located.node);
-        const expand = await tapAndSettle(target);
-        const expandedValues = textValueSet(state.root);
-        const expandedContent = Boolean(lib.findNodeByText(state.root, expandedMatcher));
-        const expanded = expandedContent && (expandedValues.size > beforeTextCount + 1 ||
-          lib.countLabelsMatching(state.summary, label => expandedMatcher.test(label)) > 0);
-        let collapsed = lib.UNAVAILABLE;
-        const collapseNode = rowAnchor
-          ? (lib.findRowAction(state.root, rowAnchor, clickMatcher) || lib.findNodeByText(state.root, matcher))
-          : lib.findNodeByText(state.root, clickMatcher || matcher);
-        if (collapseNode) {
-          const collapse = await tapAndSettle(collapseNode);
-          if (collapse.status === 'settled') {
-            const afterAction = rowAnchor
-              ? lib.findRowAction(state.root, rowAnchor, clickMatcher)
-              : lib.findNodeByText(state.root, clickMatcher || matcher);
-            const afterText = afterAction ? lib.textOf(afterAction.attributes || {}).join(' ') : '';
-            collapsed = /(?:^|\s)(?:规则|调整|查看|展开)(?: ▾)?(?:\s|$)/.test(afterText) &&
-              !lib.findNodeByText(state.root, expandedMatcher);
-          }
-        }
-        const entry = {
-          id: id,
-          status: expand.status === 'settled' && expanded && collapsed === true ? 'settled' : 'verification-failed',
-          expanded: expanded,
-          collapsed: collapsed,
-          tapToSettleMs: expand.tapToSettleMs
+        const action = () => rowAnchor ? lib.findRowAction(state.root, rowAnchor, clickMatcher) : lib.findNodeByText(state.root, matcher);
+        const read = () => {
+          const node = action();
+          const values = textValueSet(state.root);
+          const open = node && lib.textOf(node.attributes).some(value => /收起|▴/.test(value));
+          const content = [...values].some(value => expandedMatcher.test(value));
+          return { node, values, open, verified: Boolean(node && open === content) };
         };
+        const entry = { id, status: 'not-found', expanded: false, restored: false };
         record.controls.push(entry);
-        return { entry: entry, expandedValues: expandedValues };
+        const before = read();
+        if (!located.node || !before.node) return null;
+        entry.status = 'state-unconfirmed';
+        if (!before.verified) return null;
+        entry.initiallyExpanded = before.open;
+        const first = await tapAndSettle(before.node);
+        entry.tapToSettleMs = first.tapToSettleMs;
+        const changed = read();
+        if (!changed.node || changed.open === before.open) return null;
+        await tapAndSettle(changed.node);
+        const restored = read();
+        entry.expanded = changed.verified && (before.open || changed.open);
+        entry.collapsed = changed.verified && (!before.open || !changed.open);
+        entry.restored = restored.verified && restored.open === before.open;
+        if (!entry.expanded || !entry.collapsed || !entry.restored) return null;
+        entry.status = 'settled';
+        return { expandedValues: before.open ? before.values : changed.values, closedValues: before.open ? changed.values : before.values };
       }
 
       async function museDrawer(header) {
@@ -229,25 +220,21 @@ async function runOneApp(app, context) {
         const control = await lib.checkDrawer(header, located.node, () => state.root, async node => {
           const transition = await tapAndSettle(node);
           if (diagnostics && !after) after = textValueSet(state.root);
-          return transition;
+          return { ...transition, status: 'settled' };
         });
         if (control.stateChanged) control.status = 'settled';
         record.controls.push(control);
         if (diagnostics && control.stateChanged) {
           const [open, closed] = control.initiallyExpanded ? [before, after] : [after, before];
-          const extra = [...open].filter(value => !closed.has(value) && !/^(?:查看|收起)本地诊断日志$/.test(value));
-          const findings = scanPii(extra);
-          const visible = extra.some(value => value.startsWith('仅本地记录脱敏事件与耗时'));
-          record.diagnostics = { entriesVisible: extra.length, piiPatternsDetected: findings,
-            zeroPii: visible ? findings.length === 0 : lib.UNAVAILABLE, sanitizedCopyLinePresent: visible };
+          record.diagnostics = diagnosticEvidence(open, closed);
         }
       }
 
       // ---- 多开账号 tab ----
-      const accountsTab = await visitTab('多开账号', /新建独立美区账号|打开无痕会话|打开通用设置|通用设置|暂无账号/);
+      const accountsTab = await visitTab('多开账号', /^(新建独立美区账号|新建账号|打开无痕会话|无痕浏览|打开通用设置|通用设置|暂无账号)$/);
       if (accountsTab) {
         const accountOperations = [
-          { id: 'create', labels: ['新建独立美区账号'] },
+          { id: 'create', labels: ['新建独立美区账号', '新建账号'] },
           { id: 'incognito', labels: ['打开无痕会话', '无痕浏览'] },
           { id: 'general-settings', labels: ['打开通用设置', '通用设置'] }
         ];
@@ -275,96 +262,37 @@ async function runOneApp(app, context) {
       }
 
       // ---- 代理网络 tab ----
-      const proxyTab = await visitTab('代理网络', /代理开关|代理状态|网络切换状态|节点列表/);
+      const proxyTab = await visitTab('代理网络', /代理开关|代理状态|网络切换|节点列表/);
       if (proxyTab) {
         if (app.id === 'muse') {
           await museDrawer(lib.MUSE_DRAWERS.network);
           await museDrawer(lib.MUSE_DRAWERS.schedule);
         } else {
           await exerciseControl('network-switch', /^网络切换$/, /收起网络自动切换设置|蜂窝网络/, /^(规则(?: ▾)?|收起(?: ▴)?)$/, /^网络切换$/);
-          await exerciseControl('auto-schedule', /^自动优选巡检$|自动切换/, /自动测速间隔|切换冷却时间/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$|自动切换/);
+          await exerciseControl('auto-schedule', /^自动优选巡检$/, /自动测速间隔|切换冷却时间/, /^(调整(?: ▾)?|收起(?: ▴)?)$/, /^自动优选巡检$/);
         }
         const networkValues = [...textValueSet(state.root)].join('\n');
         record.networkSwitch = {
           manualOverrideHintPresent: /手动操作优先|已手动覆盖/.test(networkValues),
           manualOverridePolicy: 'detected-only'
         };
-        const diagBefore = textValueSet(state.root);
-        const diag = app.id === 'muse' ? null : await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
-        if (diag) {
-          const newValues = [...diag.expandedValues].filter(value => !diagBefore.has(value) && !/^(?:查看|收起)本地诊断日志$/.test(value));
-          const piiPatternsDetected = scanPii(newValues);
-          record.diagnostics = {
-            entriesVisible: newValues.length,
-            piiPatternsDetected: piiPatternsDetected,
-            zeroPii: newValues.length > 0 ? piiPatternsDetected.length === 0 : lib.UNAVAILABLE,
-            sanitizedCopyLinePresent: newValues.some(value => value.indexOf('仅本地记录脱敏事件与耗时') >= 0)
-          };
+        if (app.id !== 'muse') {
+          const diag = await exerciseControl('diagnostics', /^本地诊断日志$/, /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, /^(查看(?: ▾)?|收起(?: ▴)?)$/, /^本地诊断日志$/);
+          if (diag) record.diagnostics = diagnosticEvidence(diag.expandedValues, diag.closedValues);
         }
-        const nodeHeader = app.id === 'muse' ? value => lib.MUSE_DRAWERS.nodes.open.test(value) || lib.MUSE_DRAWERS.nodes.close.test(value) : /^节点列表/;
-        const nodeLocated = await ensureVisible(hdc, screen, state, nodeHeader, 10);
-        if (nodeLocated.node) {
-          state = nodeLocated.state;
-          const nodeAction = () => app.id === 'muse'
-            ? lib.findNodeByText(state.root, nodeHeader)
-            : lib.findRowAction(state.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) || lib.findNodeByText(state.root, /^节点列表/);
-          let action = nodeAction();
-          if (!action) throw new lib.AuditError('NODE_HEADER_UNAVAILABLE');
-          const actionText = lib.textOf(action.attributes || {}).join(' ');
-          const wasOpen = /收起|▴/.test(actionText);
-          if (wasOpen) {
-            // Normalize a previously expanded drawer before measuring expansion.
-            await tapAndSettle(action);
-            action = nodeAction();
-            if (!action || /收起|▴/.test(lib.textOf(action.attributes).join(' '))) throw new lib.AuditError('NODE_COLLAPSE_UNCONFIRMED');
-          }
-          const expand = await tapAndSettle(action);
-          const actionAfterExpand = nodeAction();
-          const expandedAtTap = /收起|▴/.test(lib.textOf((actionAfterExpand || action).attributes || {}).join(' ')) ||
-            lib.countLabelsMatching(state.summary, label => /搜索节点|仅看可用|地区筛选/.test(label)) > 0;
-          const valuesAtExpand = [...textValueSet(state.root)];
-          const textInputAtExpand = lib.walkLayout(state.root)
-            .some(entry => !entry.inWeb && /textinput/i.test(String(entry.attributes.type || '')));
-          // The expanded toolbar can start below the sheet fold; small
-          // upward nudges expose the search row without skipping past it.
-          const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
-          const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
-          let searchNode = lib.findNodeByText(state.root, /搜索节点/);
-          for (let attempt = 0; attempt < 6 && !searchNode; attempt += 1) {
-            await lib.swipe(hdc, width * 0.5, height * 0.64, width * 0.5, height * 0.50, 800);
-            await lib.wait(400);
-            await refresh();
-            searchNode = lib.findNodeByText(state.root, /搜索节点/);
-          }
-          const values = [...new Set(valuesAtExpand.concat([...textValueSet(state.root)]))];
-          const search = values.some(value => value === '搜索节点') || textInputAtExpand;
-          const availableOnly = values.some(value => value.indexOf('仅看可用') >= 0);
-          const regionFilterCount = values.filter(value => /^地区筛选 /.test(value)).length;
-          const latencyPillCount = values.filter(value => /^测速节点 |^节点 .*延迟 /.test(value)).length;
-          const expanded = expandedAtTap || search || availableOnly || regionFilterCount > 0;
-          let collapsed = lib.UNAVAILABLE;
-          if (app.id === 'muse' && !wasOpen) {
-            const close = lib.findNodeByText(state.root, lib.MUSE_DRAWERS.nodes.close);
-            if (close) await tapAndSettle(close);
-            collapsed = Boolean(close && lib.findNodeByText(state.root, lib.MUSE_DRAWERS.nodes.open));
-          }
-          record.controls.push({
-            id: 'node-list',
-            status: collapsed === false ? 'restore-unconfirmed' : expand.status,
-            expanded: expanded,
-            collapsed,
-            tapToSettleMs: expand.tapToSettleMs
-          });
+        const header = lib.MUSE_DRAWERS.nodes;
+        const muse = app.id === 'muse';
+        const nodes = await exerciseControl('node-list', muse ? value => header.open.test(value) || header.close.test(value) : /^节点列表/,
+          /搜索节点|仅看可用|地区筛选/, /^(展开(?: ▾)?|收起(?: ▴)?)$/, muse ? null : /^节点列表/);
+        if (nodes) {
+          const values = [...nodes.expandedValues];
+          const search = values.some(value => value.startsWith('搜索节点'));
+          const availableOnly = values.some(value => value.startsWith('仅看可用'));
           record.nodeList = {
-            expanded: expanded,
-            toolbarComplete: search && availableOnly,
-            searchControl: search,
-            availableOnlyControl: availableOnly,
-            regionFilterCount: regionFilterCount,
-            latencyPillCount: latencyPillCount
+            expanded: true, toolbarComplete: search && availableOnly, searchControl: search, availableOnlyControl: availableOnly,
+            regionFilterCount: values.filter(value => /^地区筛选 /.test(value)).length,
+            latencyPillCount: values.filter(value => /^测速节点 |^节点 .*延迟 /.test(value)).length
           };
-        } else {
-          record.controls.push({ id: 'node-list', status: 'not-found' });
         }
       }
 
@@ -376,12 +304,10 @@ async function runOneApp(app, context) {
         const topValues = textValueSet(state.root);
         const segments = ['链式代理', '智能筛选'].filter(label => [...topValues].some(value => value === label));
         const filterSegment = lib.findNodeByText(state.root, /^智能筛选$/);
-        let smartFilterOpened = false;
         if (filterSegment) {
           await tapAndSettle(filterSegment);
-          smartFilterOpened = true;
         }
-        const advancedLocated = await ensureVisible(hdc, screen, state, /可用节点目标数|自动选优评分权重|^(?:开始智能筛选|筛选|停止筛选|停止|一键智能筛选)$|高级设置/, 6);
+        const advancedLocated = await ensureVisible(hdc, screen, state, /可用节点目标数|自动选优评分权重|^(?:开始智能筛选|筛选|停止筛选|停止|一键智能筛选|筛选偏好)$/, 6);
         if (advancedLocated.node) {
           state = advancedLocated.state;
         }
@@ -391,7 +317,7 @@ async function runOneApp(app, context) {
           .filter(label => values.has(label)).length;
         record.advanced = {
           segmentsPresent: segments,
-          smartFilterOpened: smartFilterOpened,
+          smartFilterOpened: Boolean(filterSegment && advancedLocated.node),
           smartFilterControlsPresent: ['筛选', '开始智能筛选', '停止', '停止筛选', '一键智能筛选', '筛选偏好'].filter(label => values.has(label)),
           cardsPresent: cards,
           poolTargetPresent: [...values].some(value => value.indexOf('可用节点目标数') >= 0),
@@ -427,7 +353,8 @@ async function runOneApp(app, context) {
         await lib.wait(500);
       }
       await refresh();
-      record.hub.closed = Boolean(state && state.root && !lib.findNodeByText(state.root, /^多开账号$|^代理网络$|^高级代理$/));
+      record.hub.closed = Boolean(!lib.findNodeByText(state.root, /^多开账号$|^代理网络$|^高级代理$/) &&
+        (lib.findCapsuleNode(state.root) || lib.findNodeByText(state.root, /^(?:打开)?代理设置$/)));
     }
   } catch (error) {
     record.status = 'failed';
@@ -441,7 +368,7 @@ async function runOneApp(app, context) {
   if (record.status === 'running') {
     const gaps = record.controls.filter(item => item.status !== 'settled').length +
       (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + record.newFaultlogs.length +
-      (record.accounts && record.accounts.complete === false ? 1 : 0) +
+      (record.accounts?.complete && record.controls.length === 4 && record.advanced.smartFilterOpened ? 0 : 1) +
       (record.diagnostics && record.diagnostics.zeroPii !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded && record.nodeList.toolbarComplete === false ? 1 : 0) +
