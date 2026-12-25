@@ -630,7 +630,13 @@ function parseLaunch(text, bundle, ability) {
   if (!identified || !known || !Number.isFinite(totalTimeMs)) {
     return { ...rejected, commandOk: acknowledged || (identified && known), status: 'launch_unverified' };
   }
-  return { ok: true, commandOk: true, timingValid: true, status: 'launched', mode, totalTimeMs, waitTimeMs: duration('WaitTime') };
+  return { ok: true, commandOk: true, timingValid: true, status: 'launched', bundle, ability, mode, totalTimeMs, waitTimeMs: duration('WaitTime') };
+}
+
+function validLaunch(receipt, app) {
+  return Boolean(app && receipt?.ok === true && receipt.timingValid === true && receipt.bundle === app.bundle &&
+    receipt.ability === app.ability && ['Cold', 'Hot'].includes(receipt.mode) &&
+    Number.isSafeInteger(receipt.totalTimeMs) && receipt.totalTimeMs >= 0);
 }
 
 async function startApp(hdc, bundle, ability) {
@@ -1056,10 +1062,10 @@ function faultCount(record) {
 
 function boundsOf(attributes) {
   const raw = String((attributes && attributes.bounds) || '');
-  const match = raw.match(/\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/);
+  const match = raw.match(/^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/);
   if (!match) return null;
   const values = match.slice(1).map(Number);
-  if (values[2] <= values[0] || values[3] <= values[1]) return null;
+  if (!values.every(Number.isSafeInteger) || values[2] <= values[0] || values[3] <= values[1]) return null;
   return values;
 }
 
@@ -1159,15 +1165,17 @@ function scrollSurface(root) {
 function conversationSurface(root) {
   const surface = scrollSurface(root);
   if (surface.state !== 'scrollable-web') return { surface };
-  const logs = findNodes(root, entry => entry.inWeb && entry.attributes.role === 'log' && String(entry.attributes.scrollable) === 'true');
+  const logs = findNodes(root, entry => entry.inWeb && entry.attributes.role === 'log');
   const rejected = { surface: { state: 'conversation-unverified' } };
-  if (logs.length !== 1) return rejected;
+  if (logs.length !== 1 || String(logs[0].attributes.scrollable) !== 'true') return rejected;
   const { node, attributes } = logs[0];
   const session = attributes.conversationId ?? attributes['data-conversation-id'];
   if (typeof session !== 'string' || !session.trim()) return rejected;
   const [left, top, right, bottom] = boundsOf(attributes);
-  if (top < surface.top || bottom > surface.top + surface.height || bottom - top < 320 || left < 0 ||
-      right > boundsOf(root.attributes)[2]) return rejected;
+  const web = findNodes(root, entry => entry.isWebRoot)[0];
+  const webBounds = boundsOf(web.attributes);
+  if (top < surface.top || bottom > surface.top + surface.height || bottom - top < 320 || left < webBounds[0] ||
+      right > webBounds[2]) return rejected;
   const entries = walkLayout(node).filter(entry => entry.visible && entry.node !== node);
   const turns = entries.filter(entry => /^(user|assistant)$/.test(entry.attributes.messageRole ?? entry.attributes['data-message-role']));
   if (!turns.length) return rejected;
@@ -1666,6 +1674,7 @@ module.exports = {
   exitCodeFor,
   parseLockError,
   parseLaunch,
+  validLaunch,
   startApp,
   pidFor,
   waitForPid,

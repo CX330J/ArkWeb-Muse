@@ -52,6 +52,34 @@ function summarizeMemory(samples) {
 }
 
 
+function stressEvidence(record, activeSeconds) {
+  const frames = record.frameMetrics || {};
+  const memory = record.memoryKb || {};
+  const app = lib.APPS[record.app];
+  const back = record.backgroundForeground || {};
+  const durationValid = Number.isFinite(activeSeconds) && activeSeconds > 0 && Number.isFinite(record.activeScrollMs) &&
+    record.activeScrollMs >= activeSeconds * 1000;
+  const businessLoadValid = durationValid && record.pageState === 'scrollable-web' && record.scrollActions?.flings >= 2 &&
+    ['sameSession', 'mixedContent', 'downDisplacement', 'upDisplacement', 'bottomReached', 'topReached']
+      .every(key => record.businessEvidence?.[key] === true);
+  const nativeCollectionValid = durationValid && record.processSurvived === true && !record.unexpectedProcessExit &&
+    !record.unexpectedProcessChange && /^[1-9]\d*$/.test(record.pidStart) && record.pidEnd === record.pidStart &&
+    String(memory.pid) === String(record.pidStart) && Number.isSafeInteger(memory.rssSamples) && memory.rssSamples >= 2 &&
+    [memory.rssStart, memory.rssPeak, memory.rssEnd].every(value => Number.isSafeInteger(value) && value >= 0 && value <= memory.rssPeak) &&
+    memory.rssDelta === memory.rssEnd - memory.rssStart && !frames.traceWindowNote && !frames.reason &&
+    Number.isSafeInteger(frames.frames) && frames.frames >= 2 && Number.isFinite(frames.durationMs) &&
+    frames.durationMs >= Math.max(1000, record.activeScrollMs / 2) && Number.isFinite(frames.medianFps) && frames.medianFps >= 0 &&
+    [frames.p95FrameMs, frames.p99FrameMs, frames.maxFrameMs].every(value => Number.isFinite(value) && value >= 0) &&
+    frames.p95FrameMs <= frames.p99FrameMs && frames.p99FrameMs <= frames.maxFrameMs &&
+    Number.isSafeInteger(frames.longFrameCountOver50ms) && frames.longFrameCountOver50ms >= 0 && frames.longFrameCountOver50ms < frames.frames;
+  const roundTrip = back.roundTrips === 1 && back.processSurvivedBackground === true &&
+    [back.pidBefore, back.pidWhileBackground, back.pidAfter].every(pid => pid === record.pidStart) &&
+    lib.validLaunch(back.relaunch, app) && back.relaunch.mode === 'Hot';
+  const stressValid = nativeCollectionValid && businessLoadValid && lib.validLaunch(record.launch, app) && roundTrip &&
+    lib.faultCount(record) === 0 && record.newFaultlogs?.length === 0;
+  return { nativeCollectionValid, businessLoadValid, stressValid };
+}
+
 async function scrollBurst(hdc, surface, direction, count, velocity, actions) {
   const fromY = surface.top + surface.height * (direction === 'down' ? 0.74 : 0.26);
   const toY = surface.top + surface.height * (direction === 'down' ? 0.26 : 0.74);
@@ -271,10 +299,11 @@ async function runOneApp(app, context) {
     await lib.wait(3500);
     const afterPid = await lib.pidFor(hdc, app.bundle);
     const resumed = await inspect();
-    record.businessEvidence.sameSession &&= resumed.session === layout.session && resumed.surface.state === 'scrollable-web';
-    record.businessLoadValid &&= record.businessEvidence.sameSession;
+    record.businessEvidence.sameSession &&= resumed.session === layout.session && resumed.limit === layout.limit &&
+      JSON.stringify(resumed.surface) === JSON.stringify(layout.surface);
+    record.businessEvidence.mixedContent &&= resumed.mixedContent === true;
     const survived = Boolean(beforePid && beforePid === backgroundPid && beforePid === afterPid);
-    const roundTrips = survived && relaunch.timingValid === true && relaunch.mode === 'Hot' ? 1 : 0;
+    const roundTrips = survived && record.businessEvidence.sameSession && lib.validLaunch(relaunch, app) && relaunch.mode === 'Hot' ? 1 : 0;
     record.backgroundForeground = {
       pidBefore: beforePid || lib.UNAVAILABLE,
       pidWhileBackground: backgroundPid || lib.UNAVAILABLE,
@@ -318,15 +347,10 @@ async function runOneApp(app, context) {
   const faultsAfter = await lib.snapshotFaultlogs(hdc);
   record.faults = { before: faultsBefore, after: faultsAfter };
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
-  record.nativeCollectionValid = Boolean(record.processSurvived && !record.frameMetrics.traceWindowNote &&
-    Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(record.memoryKb.rssDelta) &&
-    record.memoryKb.rssSamples >= 2 && record.activeScrollMs >= activeSeconds * 1000);
-  record.stressValid = record.nativeCollectionValid && record.businessLoadValid && record.newFaultlogs?.length === 0;
-  record.status = record.newFaultlogs?.length > 0 || !record.processSurvived
-    ? 'completed-with-failures'
-    : (record.stressValid === true && !record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && launch.timingValid === true &&
-       record.backgroundForeground.roundTrips && record.backgroundForeground.relaunch.timingValid === true &&
-       Number.isFinite(record.memoryKb.rssDelta) ? 'completed' : 'completed-with-gaps');
+  Object.assign(record, stressEvidence(record, activeSeconds));
+  record.status = record.backgroundForeground.relaunch?.status === 'blocked_screen_locked' ? 'blocked_screen_locked' :
+    record.newFaultlogs?.length > 0 || !record.processSurvived ? 'completed-with-failures' :
+      record.stressValid ? 'completed' : 'completed-with-gaps';
   record.finishedAt = new Date().toISOString();
   log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ' pid=' + record.pidStart + '->' + record.pidEnd + ' rssPeak=' + record.memoryKb.rssPeak);
   return record;
@@ -433,7 +457,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run, runOneApp, summarizeMemory };
+module.exports = { id: MODULE_ID, run, runOneApp, summarizeMemory, stressEvidence };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

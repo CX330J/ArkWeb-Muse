@@ -221,7 +221,7 @@ function mockScroll(context, pages, pids) {
   context.mock.method(Date, 'now', () => clock);
   stub('wait', async delay => { clock += delay; });
   let launches = 0;
-  stub('startApp', async () => ({ ok: true, timingValid: true, mode: ++launches === 1 ? 'Cold' : 'Hot', totalTimeMs: 123 }));
+  stub('startApp', async () => ({ ok: true, timingValid: true, bundle, ability, mode: ++launches === 1 ? 'Cold' : 'Hot', totalTimeMs: 123 }));
   stub('getDisplaySize', async () => ({ width: 1200, height: 2600 }));
   stub('waitForPid', async () => '42');
   stub('pidFor', async () => pids.shift() ?? '42');
@@ -262,23 +262,49 @@ test('login and recovery controls never qualify as conversation load', async con
   assert.deepEqual(fake.commands, []);
 });
 
-for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'same-pid-new-chat', 'missing-id', 'no-trace', 'faults-denied']) {
+test('a second log or a log outside its Web viewport is not a conversation target', () => {
+  const page = conversation();
+  const web = page.children[0];
+  const log = { attributes: { ...web.attributes, type: 'List', bounds: '[0,200][1000,2200]' }, children: web.children };
+  delete web.attributes.role;
+  web.children = [log];
+  assert.equal(lib.conversationSurface(page).surface.state, 'conversation-unverified');
+  log.attributes.bounds = web.attributes.bounds;
+  assert.equal(lib.conversationSurface(page).surface.state, 'scrollable-web');
+  web.children.push({ attributes: { role: 'log', bounds: '[200,300][800,400]' } });
+  assert.equal(lib.conversationSurface(page).surface.state, 'conversation-unverified');
+});
+
+for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'same-pid-new-chat', 'missing-id', 'no-trace',
+  'faults-denied', 'short-window', 'missing-p99', 'home-range', 'home-media', 'home-identity', 'home-locked']) {
   test('native collection and mixed-load evidence are independent: ' + scenario, async context => {
     const positions = Array.from({ length: 50 }, (_, index) => scenario === 'stationary' ? 0 :
       index % 2 ? (scenario === 'partial-travel' ? 3000 : 10000) : 0);
     const pages = positions.map((position, index) => conversation(position, scenario === 'missing-id' ? '' :
       scenario === 'same-pid-new-chat' && index > 3 ? 'other' : 'private-session', scenario !== 'no-media'));
     const fake = mockScroll(context, pages, []);
+    if (scenario === 'home-range' || scenario === 'home-media') {
+      context.mock.method(lib, 'inputKey', async () => {
+        const page = conversation(0, 'private-session', scenario !== 'home-media');
+        if (scenario === 'home-range') page.children[0].attributes.scrollHeight += 100;
+        lib.safeDumpLayout.mock.mockImplementation(async () => ({ root: page }));
+      });
+    }
+    if (scenario === 'home-identity' || scenario === 'home-locked') lib.startApp.mock.mockImplementationOnce(async () =>
+      parse(scenario === 'home-identity' ? 'start ability successfully.\nStartMode: Hot\nTotalTime: 12' : 'Error Code: 10106102'), 1);
     if (scenario === 'faults-denied') lib.snapshotFaultlogs.mock.mockImplementation(async () => ({ supported: false }));
     fake.outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-test-'));
     fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '),
       text: command.startsWith('rm -f ') ? '' : 'OpenRecording done' });
     fake.hdc.receive = async () => {};
-    context.mock.method(lib, 'parseFrameTraceFile', () => ({ available: true, frames: 301, medianFps: 60, durationMs: 5000 }));
+    context.mock.method(lib, 'parseFrameTraceFile', () => ({ available: true, frames: 301, medianFps: 60,
+      durationMs: scenario === 'short-window' ? 1500 : 5000, p95FrameMs: 18, p99FrameMs: scenario === 'missing-p99' ? undefined : 24,
+      maxFrameMs: 51, longFrameCountOver50ms: 1 }));
     try {
       const result = await scroll.runOneApp(lib.APPS.muse, fake);
-      assert.equal(result.nativeCollectionValid, !['no-trace', 'missing-id', 'same-pid-new-chat'].includes(scenario));
-      assert.equal(result.businessLoadValid, ['valid', 'no-trace', 'faults-denied'].includes(scenario));
+      assert.equal(result.nativeCollectionValid, !['no-trace', 'missing-id', 'same-pid-new-chat', 'short-window', 'missing-p99'].includes(scenario));
+      assert.equal(result.businessLoadValid, ['valid', 'no-trace', 'faults-denied', 'short-window', 'missing-p99', 'home-identity', 'home-locked'].includes(scenario));
+      if (scenario === 'home-locked') assert.equal(lib.exitCodeFor(result), 3);
       assert.equal(result.stressValid, scenario === 'valid');
       assert.equal(result.status === 'completed', scenario === 'valid');
       assert.ok(!JSON.stringify(result).includes('private-session'));
