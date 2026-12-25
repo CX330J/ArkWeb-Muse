@@ -537,21 +537,41 @@ function parseLockError(text) {
   return null;
 }
 
-async function startApp(hdc, bundle, ability) {
-  const text = await hdc.shell('aa start -b ' + bundle + ' -a ' + ability, { allowFailure: true });
+function parseLaunch(text, bundle, ability) {
+  const source = String(text || '');
   const locked = parseLockError(text);
   if (locked) {
     return { ok: false, status: locked.status, errorCode: locked.errorCode };
   }
-  if (/error:|failed/i.test(text)) {
-    const codeMatch = String(text).match(/Error Code:\s*(\d+)/);
-    return {
-      ok: false,
-      status: 'launch_failed',
-      errorCode: codeMatch ? Number(codeMatch[1]) : null
-    };
+  const fields = new Map();
+  for (const line of source.split(/\r?\n/)) {
+    const match = line.trim().match(/^(StartMode|BundleName|AbilityName|TotalTime|WaitTime)\s*:\s*(.*)$/);
+    if (!match) continue;
+    if (fields.has(match[1])) return { ok: false, status: 'ambiguous_launch' };
+    fields.set(match[1], match[2]);
   }
-  return { ok: true, status: 'launched' };
+  const mode = fields.get('StartMode');
+  const known = mode === 'Cold' || mode === 'Hot';
+  if (/error\s*(?:code)?\s*:|\[fail\]|\bfail(?:ed|ure)?\b|does not support/i.test(source) ||
+      (!known && !/start ability successfully/i.test(source)) ||
+      (fields.has('BundleName') && fields.get('BundleName') !== bundle) ||
+      (fields.has('AbilityName') && fields.get('AbilityName') !== ability)) {
+    const code = source.match(/Error Code:\s*(\d+)/i);
+    return { ok: false, status: 'launch_failed', errorCode: code ? Number(code[1]) : null };
+  }
+  function duration(key) {
+    const match = fields.get(key)?.match(/^(\d+)\s*(?:ms)?$/i);
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : UNAVAILABLE;
+  }
+  return {
+    ok: true, status: 'launched', mode: known ? mode : UNAVAILABLE,
+    totalTimeMs: known ? duration('TotalTime') : UNAVAILABLE, waitTimeMs: duration('WaitTime')
+  };
+}
+
+async function startApp(hdc, bundle, ability) {
+  const text = await hdc.shell('aa start -b ' + bundle + ' -a ' + ability + ' -W', { allowFailure: true });
+  return parseLaunch(text, bundle, ability);
 }
 
 async function pidFor(hdc, bundle) {
@@ -559,8 +579,8 @@ async function pidFor(hdc, bundle) {
   if (!text.ok) {
     return '';
   }
-  const candidates = text.text.trim().split(/\s+/);
-  return candidates.find(value => /^\d+$/.test(value)) || '';
+  const pid = text.text.trim();
+  return /^[1-9]\d*$/.test(pid) ? pid : '';
 }
 
 async function waitForPid(hdc, bundle, timeoutMs) {
@@ -600,13 +620,13 @@ function parseProcStatus(text) {
   const source = String(text || '');
   const number = pattern => {
     const match = source.match(pattern);
-    return match ? Number(match[1]) : null;
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null;
   };
   return {
-    rssKb: number(/VmRSS:\s*(\d+)\s*kB/),
-    hwmKb: number(/VmHWM:\s*(\d+)\s*kB/),
-    vmSwapKb: number(/VmSwap:\s*(\d+)\s*kB/),
-    threads: number(/Threads:\s*(\d+)/)
+    rssKb: number(/^VmRSS:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    hwmKb: number(/^VmHWM:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    vmSwapKb: number(/^VmSwap:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    threads: number(/^Threads:[ \t]*(\d+)[ \t]*$/m)
   };
 }
 
@@ -632,7 +652,7 @@ async function sampleMemory(targetOrHdc, pid) {
   const hdc = typeof targetOrHdc === 'string' ? createHdc(targetOrHdc) : targetOrHdc;
   const numericPid = String(pid === undefined || pid === null ? '' : pid).trim();
   const result = {
-    pid: /^\d+$/.test(numericPid) ? Number(numericPid) : UNAVAILABLE,
+    pid: /^[1-9]\d*$/.test(numericPid) ? Number(numericPid) : UNAVAILABLE,
     sampledAt: new Date().toISOString(),
     rssKb: UNAVAILABLE,
     hwmKb: UNAVAILABLE,
@@ -641,7 +661,7 @@ async function sampleMemory(targetOrHdc, pid) {
     pssTotalKb: UNAVAILABLE,
     source: 'hidumper --mem <pid> and /proc/<pid>/status'
   };
-  if (!/^\d+$/.test(numericPid)) {
+  if (result.pid === UNAVAILABLE) {
     result.reason = 'invalid-pid';
     return result;
   }
@@ -1456,6 +1476,7 @@ module.exports = {
   getDisplaySize,
   withStayAwake,
   parseLockError,
+  parseLaunch,
   startApp,
   pidFor,
   waitForPid,

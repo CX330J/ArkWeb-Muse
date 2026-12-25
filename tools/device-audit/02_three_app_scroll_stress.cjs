@@ -33,6 +33,23 @@ function emptyFrameMetrics(reason) {
   };
 }
 
+function summarizeMemory(samples) {
+  const first = samples[0];
+  const last = samples.at(-1);
+  const sameProcess = samples.filter(sample => sample.pid === first.pid);
+  const rss = lib.numericValues(sameProcess.map(sample => sample.rssKb));
+  const end = last.pid === first.pid ? last : {};
+  const rssEnd = end.rssKb ?? lib.UNAVAILABLE;
+  return {
+    pid: first.pid, samples: sameProcess.length, rssSamples: rss.length,
+    rssStart: first.rssKb, rssPeak: rss.length ? Math.max(...rss) : lib.UNAVAILABLE, rssEnd,
+    rssDelta: Number.isFinite(first.rssKb) && Number.isFinite(rssEnd) ? rssEnd - first.rssKb : lib.UNAVAILABLE,
+    pssStartKb: first.pssTotalKb, pssEndKb: end.pssTotalKb ?? lib.UNAVAILABLE,
+    pssKb: end.pssTotalKb ?? lib.UNAVAILABLE, threadsEnd: end.threads ?? lib.UNAVAILABLE,
+    source: 'starting PID only; sampled /proc/<pid>/status VmRSS and hidumper --mem PSS'
+  };
+}
+
 async function scrollBurst(hdc, screen, direction, count, velocity) {
   const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
   const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
@@ -111,20 +128,8 @@ async function runOneApp(app, context) {
     const endPid = await lib.pidFor(hdc, app.bundle);
     record.pidEnd = endPid || lib.UNAVAILABLE;
     record.processSurvived = Boolean(pidStart && endPid && pidStart === endPid);
-    const endMemory = await lib.sampleMemory(hdc, endPid || pidStart);
-    const rssValues = lib.numericValues(memorySamples.concat([endMemory]).map(sample => sample.rssKb));
-    const pssValues = lib.numericValues(memorySamples.concat([endMemory]).map(sample => sample.pssTotalKb));
-    record.memoryKb = {
-      rssStart: startMemory.rssKb,
-      rssPeak: rssValues.length > 0 ? Math.max(...rssValues) : lib.UNAVAILABLE,
-      rssEnd: endMemory.rssKb,
-      pssKb: endMemory.pssTotalKb !== lib.UNAVAILABLE ? endMemory.pssTotalKb : (pssValues.length > 0 ? Math.max(...pssValues) : lib.UNAVAILABLE),
-      pssStartKb: startMemory.pssTotalKb,
-      pssEndKb: endMemory.pssTotalKb,
-      samples: memorySamples.length + 1,
-      threadsEnd: endMemory.threads,
-      source: 'hidumper --mem <pid> + /proc/<pid>/status'
-    };
+    memorySamples.push(await lib.sampleMemory(hdc, endPid));
+    record.memoryKb = summarizeMemory(memorySamples);
     const faultsAfter = await lib.snapshotFaultlogs(hdc);
     record.faults = { before: faultsBefore, after: faultsAfter };
     record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
@@ -146,7 +151,6 @@ async function runOneApp(app, context) {
     const deadline = startedAt + activeSeconds * 1000;
     let nextMemoryAt = startedAt + 3000;
     let cycle = 0;
-    let currentPid = pidStart;
     while (Date.now() < deadline) {
       cycle += 1;
       // Alternate short up/down flings; every third cycle runs a full
@@ -171,11 +175,11 @@ async function runOneApp(app, context) {
           record.status = 'process-exited-during-scroll';
           break;
         }
-        if (pidNow !== currentPid) {
+        if (pidNow !== pidStart) {
           record.unexpectedProcessChange = true;
-          currentPid = pidNow;
+          break;
         }
-        const sample = await lib.sampleMemory(hdc, currentPid);
+        const sample = await lib.sampleMemory(hdc, pidStart);
         memorySamples.push(sample);
         nextMemoryAt = Date.now() + 3000;
       }
@@ -237,37 +241,25 @@ async function runOneApp(app, context) {
     const relaunch = await lib.startApp(hdc, app.bundle, app.ability);
     await lib.wait(3500);
     const afterPid = await lib.pidFor(hdc, app.bundle);
+    const survived = Boolean(beforePid && beforePid === backgroundPid && beforePid === afterPid);
+    const roundTrips = survived && relaunch.ok && relaunch.mode === 'Hot' ? 1 : 0;
     record.backgroundForeground = {
       pidBefore: beforePid || lib.UNAVAILABLE,
       pidWhileBackground: backgroundPid || lib.UNAVAILABLE,
       pidAfter: afterPid || lib.UNAVAILABLE,
       relaunchStatus: relaunch.ok ? 'launched' : relaunch.status,
-      processSurvivedBackground: Boolean(beforePid && afterPid && beforePid === afterPid),
-      roundTrips: 1
+      relaunch, processSurvivedBackground: survived, roundTrips
     };
-    record.scrollActions.backgroundForegroundRoundTrips = 1;
+    record.scrollActions.backgroundForegroundRoundTrips = roundTrips;
   } catch (error) {
     record.backgroundForeground = { status: 'failed', reason: error && error.code ? error.code : 'BACKGROUND_ROUNDTRIP_FAILED' };
   }
 
   const endPid = await lib.pidFor(hdc, app.bundle);
   record.pidEnd = endPid || lib.UNAVAILABLE;
-  const endMemory = await lib.sampleMemory(hdc, endPid || pidStart);
-  memorySamples.push(endMemory);
-  const rssValues = lib.numericValues(memorySamples.map(sample => sample.rssKb));
-  const pssValues = lib.numericValues(memorySamples.map(sample => sample.pssTotalKb));
-  record.memoryKb = {
-    rssStart: startMemory.rssKb,
-    rssPeak: rssValues.length > 0 ? Math.max(...rssValues) : lib.UNAVAILABLE,
-    rssEnd: endMemory.rssKb,
-    pssKb: endMemory.pssTotalKb !== lib.UNAVAILABLE ? endMemory.pssTotalKb : (pssValues.length > 0 ? Math.max(...pssValues) : lib.UNAVAILABLE),
-    pssStartKb: startMemory.pssTotalKb,
-    pssEndKb: endMemory.pssTotalKb,
-    samples: memorySamples.length,
-    threadsEnd: endMemory.threads,
-    source: 'hidumper --mem <pid> + /proc/<pid>/status'
-  };
-  record.processSurvived = Boolean(pidStart && endPid && pidStart === endPid) && !record.unexpectedProcessExit;
+  memorySamples.push(await lib.sampleMemory(hdc, endPid));
+  record.memoryKb = summarizeMemory(memorySamples);
+  record.processSurvived = pidStart === endPid && !record.unexpectedProcessExit && !record.unexpectedProcessChange;
   const frameAfter = await lib.sampleFrameMetrics(hdc, app.bundle, {
     pid: endPid || pidStart,
     windowHint: app.windowHint,
@@ -293,9 +285,11 @@ async function runOneApp(app, context) {
   const faultsAfter = await lib.snapshotFaultlogs(hdc);
   record.faults = { before: faultsBefore, after: faultsAfter };
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
-  record.status = record.newFaultlogs.length > 0 || record.unexpectedProcessExit || record.unexpectedProcessChange
+  record.status = record.newFaultlogs.length > 0 || !record.processSurvived
     ? 'completed-with-findings'
-    : (typeof record.frameMetrics.medianFps === 'number' ? 'completed' : 'completed-with-gaps');
+    : (Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(launch.totalTimeMs) &&
+       record.backgroundForeground.roundTrips && Number.isFinite(record.backgroundForeground.relaunch.totalTimeMs) &&
+       Number.isFinite(record.memoryKb.rssDelta) ? 'completed' : 'completed-with-gaps');
   record.finishedAt = new Date().toISOString();
   log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ' pid=' + record.pidStart + '->' + record.pidEnd + ' rssPeak=' + record.memoryKb.rssPeak);
   return record;
@@ -411,7 +405,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run: run };
+module.exports = { id: MODULE_ID, run, summarizeMemory };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

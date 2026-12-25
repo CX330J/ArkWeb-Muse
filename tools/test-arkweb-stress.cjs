@@ -105,6 +105,11 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       const command = args[3];
       if (command.startsWith('bm dump')) return { stdout: command.includes('missing') ? 'error: bundle not found' : '{"versionCode":123}' };
       if (command.startsWith('aa start') && command.includes('rejected')) return { stdout: 'error: start ability rejected' };
+      if (command.startsWith('aa start')) {
+        assert.match(command, / -W$/);
+        const hot = calls.at(-2)?.args[3] === 'uitest uiInput keyEvent Home';
+        return { stdout: 'StartMode: ' + (hot ? 'Hot' : 'Cold') + '\nTotalTime: ' + (hot ? 88 : 453) + '\nWaitTime: 987' };
+      }
       if (command.startsWith('pidof')) return { stdout: (++pidReads === 1 ? '200' : '201') };
       if (command === 'uname -m') return { stdout: 'x86_64' };
       if (command.startsWith('cat /proc/') && command.endsWith('/status')) return { stdout: 'VmRSS: 4242 kB' };
@@ -127,6 +132,9 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.ok(state.results[1].elapsedMs >= 60000);
     assert.ok(state.results[1].elapsedMs < 75000);
     assert.equal(state.results[1].summary.renderExits, null);
+    assert.equal(state.results[1].launches[0].totalTimeMs, 453);
+    assert.equal(state.results[1].summary.medianHotTotalMs, 88);
+    assert.equal(state.results[1].summary.peakRssKb, 4242);
     assert.equal(state.results[2].status, 'failed'); assert.equal(state.results[2].failures[0], 'LAUNCH_REJECTED');
     assert.equal(state.events.filter(event => event.type === 'intentional-cold-start').length, 2);
     assert.ok(state.events.some(event => event.type === 'scenario-complete' && event.scenario === 'capsule-proxy-panel'));

@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const readline = require('node:readline');
+const audit = require('./device-audit/audit_lib.cjs');
 const { spawnSync, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const execute = promisify(execFile);
@@ -91,13 +92,16 @@ function summarize(samples) {
   const intervals = samples.flatMap(sample => sample.frames?.intervalsMs || []);
   const fps = numericValues(samples.map(sample => sample.frames?.fps));
   const rss = numericValues(samples.map(sample => sample.rssKb));
+  const hotTimes = numericValues(samples.filter(sample => sample.backgroundForegroundScenario === true &&
+    sample.relaunch?.mode === 'Hot').map(sample => sample.relaunch.totalTimeMs));
   const renderCounts = numericValues(samples.map(sample => sample.renderExits));
   return {
     samples: samples.length, frameSamples: intervals.length, frameTraceSamples: samples.filter(sample => sample.frames?.available).length,
     medianAppBufferFps: percentile(fps, 0.5), p95FrameIntervalMs: percentile(intervals, 0.95),
     p99FrameIntervalMs: percentile(intervals, 0.99), longestFrameIntervalMs: intervals.length ? Math.max(...intervals) : null,
     over33MsRate: intervals.length ? intervals.filter(value => value > 33.34).length / intervals.length : null,
-    peakRssKb: rss.length ? Math.max(...rss) : null,
+    rssSamples: rss.length, peakRssKb: rss.length ? Math.max(...rss) : null,
+    hotSamples: hotTimes.length, medianHotTotalMs: percentile(hotTimes, 0.5),
     capsuleProxyAttempts: samples.filter(sample => typeof sample.capsuleProxyScenario === 'boolean').length,
     capsuleProxyPasses: samples.filter(sample => sample.capsuleProxyScenario === true).length,
     backgroundRoundTrips: samples.filter(sample => sample.backgroundForegroundScenario === true).length,
@@ -127,14 +131,16 @@ function findCapsule(nodes) {
 function writeReports(output, state) {
   const rows = state.results.map(result => ({ app: result.app, phase: result.phase, round: result.round, status: result.status,
     elapsedSeconds: Math.round(result.elapsedMs / 1000), overshootSeconds: Math.max(0, Math.round((result.elapsedMs - result.budgetMs) / 1000)),
-    failures: result.failures.length, ...(result.summary || summarize(result.samples)) }));
+    failures: result.failures.length,
+    medianColdTotalMs: percentile(numericValues((result.launches || []).filter(item => item.mode === 'Cold').map(item => item.totalTimeMs)), 0.5),
+    ...(result.summary || summarize(result.samples)) }));
   const columns = [...new Set(rows.flatMap(row => Object.keys(row)))];
   const csvCell = value => {
     const text = String(value ?? '');
     return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   };
   fs.writeFileSync(path.join(output, 'summary.csv'), columns.join(',') + '\n' + rows.map(row => columns.map(key => csvCell(row[key])).join(',')).join('\n'));
-  const displayColumns = ['app', 'phase', 'round', 'status', 'elapsedSeconds', 'failures', 'samples', 'frameSamples', 'medianAppBufferFps', 'p95FrameIntervalMs', 'over33MsRate', 'peakRssKb', 'unexpectedRestarts', 'renderExits'];
+  const displayColumns = ['app', 'phase', 'round', 'status', 'elapsedSeconds', 'failures', 'samples', 'medianColdTotalMs', 'medianHotTotalMs', 'frameSamples', 'medianAppBufferFps', 'p95FrameIntervalMs', 'p99FrameIntervalMs', 'longestFrameIntervalMs', 'over33MsRate', 'peakRssKb', 'unexpectedRestarts', 'renderExits'];
   const table = '<div class=table-wrap><table><thead><tr>' + displayColumns.map(key => '<th>' + escapeHtml(key) + '</th>').join('') + '</tr></thead><tbody>' + rows.map(row => '<tr>' + displayColumns.map(key => '<td>' + escapeHtml(row[key] ?? 'unavailable') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
   // Hierarchy: completion and failures first; numerical evidence second; metric scope third.
   // Uses a restrained system font, neutral surfaces and a readable 68ch text measure.
@@ -188,8 +194,13 @@ async function main(args, dependencies = {}) {
   };
   const input = (...values) => shell('uitest uiInput ' + values.join(' '));
   const pidFor = async bundle => {
-    const candidates = (await shell('pidof ' + bundle)).trim().split(/\s+/);
-    return candidates.find(value => /^\d+$/.test(value)) || '';
+    const pid = (await shell('pidof ' + bundle)).trim();
+    return /^[1-9]\d*$/.test(pid) ? pid : '';
+  };
+  const launch = async app => {
+    const receipt = await audit.startApp({ shell }, app.bundle, app.ability);
+    if (!receipt.ok) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
+    return receipt;
   };
   const artifacts = async (app, suffix) => {
     const filename = app.id + '-' + suffix + '.png';
@@ -280,13 +291,11 @@ async function main(args, dependencies = {}) {
         if (!localBuild.localHapSha256) event(app, 'local-artifact-unavailable');
         event(app, 'intentional-cold-start');
         await shell('aa force-stop ' + app.bundle);
-        const launchStart = now();
-        const started = await shell('aa start -b ' + app.bundle + ' -a ' + app.ability);
-        if (/error:|fail(?:ed|ure)/i.test(started)) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
+        const started = await launch(app);
+        (result.launches ??= []).push(started);
         await pause(6000);
         let previousPid = await pidFor(app.bundle);
         if (!previousPid) throw Object.assign(Error('Launch process missing'), { code: 'LAUNCH_PROCESS_MISSING' });
-        result.startToProcessObservedMs = now() - launchStart;
         const windows = await optional('window-list', 'hidumper -s WindowManagerService -a -a');
         const windowLine = windows.split(/\r?\n/).find(line => line.trim().split(/\s+/)[2] === previousPid);
         const windowName = windowLine?.trim().split(/\s+/)[0] || app.window;
@@ -305,13 +314,13 @@ async function main(args, dependencies = {}) {
                 event(app, 'unexpected-process-change');
               }
               try { sample.screenshot = await artifacts(app, phase + '-' + cycle); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
-              await shell('aa start -b ' + app.bundle + ' -a ' + app.ability);
+              await launch(app);
               await pause(4000);
               sample.pid = await pidFor(app.bundle);
               if (!sample.pid) throw Object.assign(Error('Process recovery failed'), { code: 'PROCESS_RECOVERY_FAILED' });
             }
             const memory = await optional('rss', 'cat /proc/' + sample.pid + '/status');
-            sample.rssKb = Number(memory.match(/VmRSS:\s*(\d+)/)?.[1]) || null;
+            sample.rssKb = audit.parseProcStatus(memory).rssKb;
             const useTrace = cycle % config.traceEvery === 1 || config.traceEvery === 1;
             let tracing = false;
             try {
@@ -340,9 +349,10 @@ async function main(args, dependencies = {}) {
             if (cycle % 3 === 0) sample.capsuleProxyScenario = await capsuleCycle(app);
             if (cycle % 4 === 0) {
               await input('keyEvent', 'Home'); await pause(2000);
-              await shell('aa start -b ' + app.bundle + ' -a ' + app.ability); await pause(1500);
-              sample.backgroundForegroundScenario = true;
-              event(app, 'scenario-complete', { scenario: 'background-foreground' });
+              sample.relaunch = await launch(app);
+              await pause(1500);
+              sample.backgroundForegroundScenario = sample.relaunch.mode === 'Hot' && await pidFor(app.bundle) === sample.pid;
+              event(app, sample.backgroundForegroundScenario ? 'scenario-complete' : 'scenario-unavailable', { scenario: 'background-foreground' });
             }
             const hitch = windowName && /^[A-Za-z0-9_.-]+$/.test(windowName)
               ? await optional('window-hitches', 'hidumper -s RenderService -a "' + windowName + ' hitchs"') : '';
@@ -379,7 +389,8 @@ async function main(args, dependencies = {}) {
         }
         const summary = summarize(result.samples);
         result.status = result.failures.length ? 'completed-with-failures' :
-          (!summary.frameTraceSamples || !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
+          (started.mode !== 'Cold' || !Number.isFinite(started.totalTimeMs) || !summary.hotSamples || !summary.rssSamples ||
+           !summary.frameTraceSamples || !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
       } catch (error) {
         const code = errorCode(error); result.failures.push(code); result.status = 'failed';
         if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;

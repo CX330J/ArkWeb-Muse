@@ -268,6 +268,15 @@ function buildSummaryMarkdown(bundle) {
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const app of stress.apps) lines.push(summaryRowForApp(app));
     lines.push('');
+    lines.push('| App | Initial mode | TotalTime ms | Home return mode | TotalTime ms | Same-PID hot return | RSS samples | RSS change kB |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const app of stress.apps) {
+      const back = app.backgroundForeground;
+      const values = [app.app, app.launch?.mode, app.launch?.totalTimeMs, back?.relaunch?.mode,
+        back?.relaunch?.totalTimeMs, back?.roundTrips, app.memoryKb?.rssSamples, app.memoryKb?.rssDelta];
+      lines.push('| ' + values.map(value => value ?? lib.UNAVAILABLE).join(' | ') + ' |');
+    }
+    lines.push('', 'aa -W TotalTime: Cold ends at first draw, Hot at foreground; neither measures Web readiness. RSS peak is sampled, not VmHWM.', '');
     const gatedApps = stress.apps.filter(app => app.pageState === 'proxy-gate');
     if (gatedApps.length > 0) {
       lines.push('Proxy gate blocked web-conversation stress for: ' + gatedApps.map(app => app.app).join(', ') + '. Those rows record memory/process state only; no scroll metrics were fabricated.');
