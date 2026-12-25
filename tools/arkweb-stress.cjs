@@ -151,6 +151,7 @@ function findCapsule(nodes) {
 }
 
 function writeReports(output, state) {
+  const reportStatus = stressStatus(state);
   const rows = state.results.map(result => ({ app: result.app, phase: result.phase, round: result.round, status: result.status,
     elapsedSeconds: Math.round(result.elapsedMs / 1000), overshootSeconds: Math.max(0, Math.round((result.elapsedMs - result.budgetMs) / 1000)),
     failures: result.failures.length,
@@ -166,8 +167,16 @@ function writeReports(output, state) {
   const table = '<div class=table-wrap><table><thead><tr>' + displayColumns.map(key => '<th>' + escapeHtml(key) + '</th>').join('') + '</tr></thead><tbody>' + rows.map(row => '<tr>' + displayColumns.map(key => '<td>' + escapeHtml(row[key] ?? 'unavailable') + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
   // Hierarchy: completion and failures first; numerical evidence second; metric scope third.
   // Uses a restrained system font, neutral surfaces and a readable 68ch text measure.
-  fs.writeFileSync(path.join(output, 'report.html'), '<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>ArkWeb stability</title><style>body{font:16px/1.5 system-ui;margin:0;padding:24px;color:#18212b;background:#f5f6f7}main{max-width:1440px;margin:auto}p{max-width:68ch}h1{font-size:28px;margin:0 0 16px}.table-wrap{overflow:auto;background:white;border-radius:8px}table{border-collapse:collapse;white-space:nowrap;font-size:14px}td,th{padding:12px 16px;border-bottom:1px solid #d7dce1;text-align:left}th{font-weight:600}</style><main><h1>ArkWeb stability</h1><p>Status: ' + escapeHtml(state.finishedAt ? 'completed' : 'in progress') + '. Failed or unavailable scenarios remain recorded in checkpoint.json and events.jsonl.</p>' + table + '<p>reference is an optional short run of the same installed build, not a historical performance baseline. Frame intervals count main app buffer submissions during scripted motion, not display or renderer FPS. Missing metrics are unavailable. Renderer exits require reliable per-app attribution and are unavailable in this runner. Intentional cold starts are recorded separately from unexpected process changes. A local HAP checksum identifies the local artifact; it does not prove that exact bytes are installed.</p></main></html>');
+  fs.writeFileSync(path.join(output, 'report.html'), '<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>ArkWeb stability</title><style>body{font:16px/1.5 system-ui;margin:0;padding:24px;color:#18212b;background:#f5f6f7}main{max-width:1440px;margin:auto}p{max-width:68ch}h1{font-size:28px;margin:0 0 16px}.table-wrap{overflow:auto;background:white;border-radius:8px}table{border-collapse:collapse;white-space:nowrap;font-size:14px}td,th{padding:12px 16px;border-bottom:1px solid #d7dce1;text-align:left}th{font-weight:600}</style><main><h1>ArkWeb stability</h1><p>Status: ' + escapeHtml(reportStatus) + '. Failed or unavailable scenarios remain recorded in checkpoint.json and events.jsonl.</p>' + table + '<p>reference is an optional short run of the same installed build, not a historical performance baseline. Frame intervals count main app buffer submissions during scripted motion, not display or renderer FPS. Missing metrics are unavailable. Renderer exits require reliable per-app attribution and are unavailable in this runner. Intentional cold starts are recorded separately from unexpected process changes. A local HAP checksum identifies the local artifact; it does not prove that exact bytes are installed.</p></main></html>');
   return rows;
+}
+
+function stressStatus(state) {
+  if (state.cleanup?.failures?.length) return 'blocked-cleanup';
+  if (state.results.some(result => result.status === 'interrupted')) return 'interrupted';
+  if (!state.finishedAt) return 'running';
+  if (state.cleanup?.complete !== true) return 'blocked-cleanup';
+  return audit.combinedStatus(state.results.map(result => ({ status: audit.finalStatus(result) })));
 }
 
 async function main(args, dependencies = {}) {
@@ -204,6 +213,7 @@ async function main(args, dependencies = {}) {
     fs.appendFileSync(path.join(output, 'events.jsonl'), JSON.stringify(entry) + '\n');
   };
   const save = async () => {
+    state.status = stressStatus(state);
     await publishCheckpoint(checkpoint, state);
     writeReports(output, state);
   };
@@ -487,7 +497,7 @@ async function main(args, dependencies = {}) {
   state.finishedAt = state.cleanup.complete ? new Date(now()).toISOString() : null;
   await save();
   const rows = writeReports(output, state);
-  console.log(JSON.stringify({ event: 'complete', output, failures: rows.reduce((sum, row) => sum + row.failures, 0) }));
+  console.log(JSON.stringify({ event: 'complete', status: state.status, failures: rows.reduce((sum, row) => sum + row.failures, 0) }));
   return state;
 }
 
@@ -497,9 +507,8 @@ if (require.main === module) {
   const interrupt = () => controller.abort();
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
   main(process.argv.slice(2), { signal: controller.signal }).then(state => {
-    if (controller.signal.aborted) process.exitCode = 130;
-    else if (state.mode !== 'dry-run' && state.results.some(result => result.failures.length)) process.exitCode = 1;
-  }).catch(error => { console.error(error.message); process.exitCode = 1; }).finally(() => {
+    process.exitCode = controller.signal.aborted && !state.cleanup?.failures?.length ? 130 : audit.exitCodeFor(state);
+  }).catch(error => { console.error(errorCode(error)); process.exitCode = 1; }).finally(() => {
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
   });
 }

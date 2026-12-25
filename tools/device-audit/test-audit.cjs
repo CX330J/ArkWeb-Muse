@@ -230,7 +230,7 @@ for (const reason of ['代理不可用', '正在加载网页…', 'opaque', 'mis
     assert.equal(record.stressValid, false);
     assert.equal(record.rafMetrics, lib.UNAVAILABLE);
     assert.equal(record.status, reason === '代理不可用' ? 'blocked_proxy_gate' : 'blocked_page_unverified');
-    assert.equal(runner.overallStatus({ scrollStress: record }), 'completed-with-gaps');
+    assert.equal(runner.overallStatus({ scrollStress: record }), record.status);
   });
 }
 
@@ -279,7 +279,7 @@ test('PID change stops gestures, never issues Home and never merges restarted RS
   assert.ok(flings.length >= 18);
   assert.equal(flings[0], 'uitest uiInput fling 600 1680 600 720 5000 140');
   assert.equal(fake.commands.some(command => /Home|trace_finish/.test(command)), false);
-  assert.equal(record.status, 'completed-with-findings');
+  assert.equal(record.status, 'completed-with-failures');
   assert.equal(record.processSurvived, false);
   assert.equal(record.memoryKb.rssPeak, 91);
   assert.equal(record.memoryKb.rssEnd, lib.UNAVAILABLE);
@@ -296,4 +296,25 @@ test('nonzero shell exits, cleanup failures and missing modules cannot silently 
   assert.equal(runner.overallStatus({}), 'completed-with-gaps');
   assert.equal(runner.overallStatus({ museSettings: { status: 'ambiguous_launch' } }), 'completed-with-failures');
   assert.equal(runner.overallStatus({ scrollStress: { status: 'missing' } }), 'completed-with-gaps');
+});
+
+test('exit codes distinguish complete, gaps, failures and nested safety blocks', async () => {
+  const success = { status: 'completed' };
+  for (const [status, code] of [['completed', 0], ['completed-with-gaps', 2], ['partial', 2], ['failed', 1],
+    ['completed-with-failures', 1], ['blocked_screen_locked', 3], ['blocked_page_unverified', 3], ['interrupted', 130]]) {
+    assert.equal(lib.exitCodeFor({ status }), code);
+  }
+  assert.equal(lib.exitCodeFor({ ...success, apps: [{ ...success, errorCode: 'REMOTE_LAYOUT_CLEANUP_FAILED' }] }), 3);
+  assert.equal(lib.exitCodeFor({ ...success, privacyAudit: { clean: false } }), 3);
+  assert.equal(lib.exitCodeFor({ ...success, results: [{ ...success, failures: ['fixture'] }] }), 1);
+  for (const throws of [true, false]) {
+    const hdc = { tryShell: async command => {
+      if (throws && command.endsWith('600')) throw Error('fixture');
+      return { ok: !command.endsWith('600') };
+    } };
+    const wrapped = await lib.withStayAwake('fixture', async () => success, { hdc });
+    assert.equal(wrapped.power.restored600, false);
+    assert.equal(lib.finalStatus({ ...success, power: wrapped.power }), 'blocked-power');
+    assert.equal(lib.exitCodeFor({ status: 'failed', power: wrapped.power }), 3);
+  }
 });

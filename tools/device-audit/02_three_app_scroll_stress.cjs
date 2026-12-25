@@ -234,11 +234,12 @@ async function runOneApp(app, context) {
         } catch (error) {
           record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
         } finally {
-          fs.rmSync(localTrace, { force: true });
+          try { fs.rmSync(localTrace, { force: true }); } catch { throw new lib.AuditError('LOCAL_TRACE_CLEANUP_FAILED'); }
         }
       }
     }
   } catch (error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     record.stressValid = false;
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
     if (tracing) await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
@@ -275,6 +276,7 @@ async function runOneApp(app, context) {
     };
     record.scrollActions.backgroundForegroundRoundTrips = roundTrips;
   } catch (error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     record.backgroundForeground = { status: 'failed', reason: error && error.code ? error.code : 'BACKGROUND_ROUNDTRIP_FAILED' };
   }
 
@@ -313,7 +315,7 @@ async function runOneApp(app, context) {
     record.memoryKb.rssSamples >= 2 && record.activeScrollMs >= activeSeconds * 1000);
   record.stressValid = record.nativeCollectionValid && record.businessLoadValid && !record.newFaultlogs.length;
   record.status = record.newFaultlogs.length > 0 || !record.processSurvived
-    ? 'completed-with-findings'
+    ? 'completed-with-failures'
     : (record.stressValid === true && !record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && launch.timingValid === true &&
        record.backgroundForeground.roundTrips && record.backgroundForeground.relaunch.timingValid === true &&
        Number.isFinite(record.memoryKb.rssDelta) ? 'completed' : 'completed-with-gaps');
@@ -379,22 +381,11 @@ async function run(context) {
       });
     }
   }
-  if (moduleResult.status === 'running') {
-    const finished = results.filter(item => ['completed', 'completed-with-findings', 'completed-with-gaps'].includes(item.status)).length;
-    const gated = results.filter(item => item.status === 'blocked_proxy_gate' || item.status === 'blocked_page_unverified').length;
-    const withGaps = results.filter(item => item.status === 'completed-with-gaps' || item.status === 'completed-with-findings').length;
-    if (gated === results.length) {
-      moduleResult.status = results.every(item => item.status === 'blocked_proxy_gate') ? 'blocked_proxy_gate' : 'blocked_page_unverified';
-    } else if (finished + gated === results.length) {
-      moduleResult.status = (gated > 0 || withGaps > 0) ? 'completed-with-gaps' : 'completed';
-    } else {
-      moduleResult.status = finished > 0 ? 'partial' : 'failed';
-    }
-  }
+  moduleResult.status = lib.combinedStatus(results);
   moduleResult.finishedAt = new Date().toISOString();
   moduleResult.summary = {
     appsRequested: lib.APP_ORDER.length,
-    appsCompleted: results.filter(item => ['completed', 'completed-with-findings', 'completed-with-gaps'].includes(item.status)).length,
+    appsCompleted: results.filter(item => item.status === 'completed').length,
     appsWithNewFaultlogs: results.filter(item => (item.newFaultlogs || []).length > 0).length,
     appsSurvived: results.filter(item => item.processSurvived === true).length,
     appsProxyGated: results.filter(item => item.status === 'blocked_proxy_gate').length,
@@ -402,6 +393,7 @@ async function run(context) {
   };
   const clean = lib.sanitizeDeep(moduleResult);
   clean.privacy.violations = lib.findPrivacyViolations(JSON.stringify(clean));
+  clean.status = lib.finalStatus(clean);
   return clean;
 }
 
@@ -428,10 +420,11 @@ async function main(args) {
     result = { module: MODULE_ID, target: target, status: 'failed', errorCode: error && error.code ? error.code : 'UNEXPECTED_ERROR', apps: [] };
   }
   result.power = power;
+  result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '02_scroll_stress.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));
   console.log(JSON.stringify({ event: 'module-complete', module: MODULE_ID, status: result.status, output: file }));
-  if (thrown) throw thrown;
+  if (thrown && !result.status.startsWith('blocked')) throw thrown;
   return result;
 }
 
@@ -439,7 +432,7 @@ module.exports = { id: MODULE_ID, run, runOneApp, summarizeMemory };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
-    if (result.status === 'failed') process.exitCode = 1;
+    process.exitCode = lib.exitCodeFor(result);
   }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;

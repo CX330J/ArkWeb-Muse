@@ -237,6 +237,8 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       const phase = state.results[0];
       if (kind !== 'none') {
         assert.equal(phase.status, 'blocked-cleanup');
+        assert.equal(state.status, 'blocked-cleanup');
+        assert.match(fs.readFileSync(path.join(output, 'report.html'), 'utf8'), /Status: blocked-cleanup/);
         assert.equal(phase.complete, false);
         assert.equal(state.finishedAt, null);
         assert.equal(state.cleanup.failures[0].label, (kind === 'all' ? 'layout' : kind) + '-cleanup');

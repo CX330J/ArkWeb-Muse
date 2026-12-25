@@ -519,6 +519,7 @@ function finalize(result) {
   const clean = lib.sanitizeDeep(result);
   const violations = lib.findPrivacyViolations(JSON.stringify(clean));
   clean.privacy.violations = violations;
+  clean.status = lib.finalStatus(clean);
   return clean;
 }
 
@@ -555,10 +556,11 @@ async function main(args) {
     };
   }
   result.power = power;
+  result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '01_muse_settings.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));
   console.log(JSON.stringify({ event: 'module-complete', module: MODULE_ID, status: result.status, output: file }));
-  if (thrown) throw thrown;
+  if (thrown && !result.status.startsWith('blocked')) throw thrown;
   return result;
 }
 
@@ -566,7 +568,7 @@ module.exports = { id: MODULE_ID, run: run, summarizeResult: summarizeResult };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
-    if (result.status === 'failed' || result.status === 'launch_failed') process.exitCode = 1;
+    process.exitCode = lib.exitCodeFor(result);
   }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;

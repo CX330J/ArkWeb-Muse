@@ -444,7 +444,8 @@ function createHdc(target, dependencies) {
       throw new AuditError('HDC_TIMEOUT', 'Device shell command timed out');
     }
     if (settings.allowFailure && parseLockError(text)) return text;
-    if (result.failed || (!settings.allowFailure && /\[Fail\]|^\s*error:|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/im.test(text))) {
+    if (result.failed || (command.startsWith('rm -f ') && !/^(?:OK)?$/i.test(text.trim())) ||
+        (!settings.allowFailure && /\[Fail\]|^\s*(?:error:|fail(?:ed|ure)?\b)|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/im.test(text))) {
       throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed');
     }
     return text;
@@ -527,6 +528,40 @@ async function getDisplaySize(hdc) {
   return { width: bounds[2] - bounds[0], height: bounds[3] - bounds[1] };
 }
 
+function combinedStatus(results) {
+  const statuses = results.map(item => item?.status);
+  for (const block of ['blocked-cleanup', 'blocked-power', 'blocked-privacy']) {
+    if (statuses.includes(block)) return block;
+  }
+  if (statuses.some(value => /^blocked[_-]/.test(value))) return statuses.find(value => /^blocked[_-]/.test(value));
+  if (statuses.some(value => ['failed', 'completed-with-failures', 'completed-with-findings', 'launch_failed', 'ambiguous_launch',
+    'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(value))) return 'completed-with-failures';
+  return statuses.length && statuses.every(value => value === 'completed') ? 'completed' : 'completed-with-gaps';
+}
+
+function finalStatus(result) {
+  const children = result.results || result.apps || Object.values(result.modules || {});
+  const nested = children.filter(item => item && typeof item === 'object').map(item => ({ status: finalStatus(item) }));
+  if (result.cleanup?.failures?.length || /CLEANUP_FAILED/.test(result.errorCode) ||
+      result.failures?.some(item => /CLEANUP_FAILED/.test(item?.code ?? item)) || nested.some(item => item.status === 'blocked-cleanup')) return 'blocked-cleanup';
+  if (result.power && result.power.restored600 !== true) return 'blocked-power';
+  if (result.privacyAudit?.clean === false || result.privacy?.violations?.length) return 'blocked-privacy';
+  const statuses = [{ status: result.status }, ...nested];
+  if (result.power && (!result.power.setmode602 || !result.power.wakeup || result.power.errors?.length)) statuses.push({ status: 'completed-with-gaps' });
+  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length) statuses.push({ status: 'failed' });
+  if (result.gaps?.length || result.stressValid === false) statuses.push({ status: 'completed-with-gaps' });
+  return combinedStatus(statuses);
+}
+
+function exitCodeFor(result) {
+  if (result.mode === 'dry-run') return result.passed ? 0 : 1;
+  const status = finalStatus(result);
+  if (status.startsWith('blocked')) return 3;
+  if (status === 'completed-with-failures') return 1;
+  if (result.status === 'interrupted') return 130;
+  return status === 'completed' ? 0 : 2;
+}
+
 async function withStayAwake(target, fn, options) {
   const settings = options || {};
   const hdc = settings.hdc || createHdc(target);
@@ -545,8 +580,8 @@ async function withStayAwake(target, fn, options) {
     const result = await fn({ hdc: hdc, power: power });
     return { result: result, power: power };
   } finally {
-    const restore = await hdc.tryShell('power-shell setmode 600');
-    power.restored600 = restore.ok;
+    const restore = await hdc.tryShell('power-shell setmode 600').catch(() => ({ ok: false, errorCode: 'RESTORE_COMMAND_FAILED' }));
+    power.restored600 = restore.ok === true;
     if (!restore.ok) {
       power.errors.push({ step: 'restore600', errorCode: restore.errorCode });
     }
@@ -1596,6 +1631,9 @@ module.exports = {
   getDeviceInfo,
   getDisplaySize,
   withStayAwake,
+  combinedStatus,
+  finalStatus,
+  exitCodeFor,
   parseLockError,
   parseLaunch,
   startApp,

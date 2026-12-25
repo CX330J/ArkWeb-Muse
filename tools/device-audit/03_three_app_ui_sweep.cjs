@@ -373,7 +373,8 @@ async function runOneApp(app, context) {
       (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded && record.nodeList.toolbarComplete === false ? 1 : 0) +
       (record.advanced && record.advanced.segmentsPresent && record.advanced.segmentsPresent.length < 2 ? 1 : 0);
-    record.status = gaps > 0 ? 'completed-with-gaps' : 'completed';
+    record.status = record.diagnostics.zeroPii === false || record.newFaultlogs.length ? 'completed-with-failures' :
+      gaps > 0 ? 'completed-with-gaps' : 'completed';
   } else if (record.status === 'hub-not-opened') {
     record.status = 'completed-with-gaps';
   }
@@ -423,15 +424,11 @@ async function run(context) {
       });
     }
   }
-  if (moduleResult.status === 'running') {
-    const completed = moduleResult.apps.filter(item => item.status === 'completed').length;
-    const withGaps = moduleResult.apps.filter(item => item.status === 'completed-with-gaps').length;
-    moduleResult.status = completed === moduleResult.apps.length ? 'completed' : (completed + withGaps > 0 ? 'completed-with-gaps' : 'failed');
-  }
+  moduleResult.status = lib.combinedStatus(moduleResult.apps);
   moduleResult.finishedAt = new Date().toISOString();
   moduleResult.summary = {
     appsRequested: lib.APP_ORDER.length,
-    appsCompleted: moduleResult.apps.filter(item => item.status === 'completed' || item.status === 'completed-with-gaps').length,
+    appsCompleted: moduleResult.apps.filter(item => item.status === 'completed').length,
     tabsVisitedTotal: moduleResult.apps.reduce((sum, item) => sum + ((item.hub && item.hub.tabsVisited) ? item.hub.tabsVisited.length : 0), 0),
     controlsExercised: moduleResult.apps.reduce((sum, item) => sum + (item.controls || []).length, 0),
     controlsSettled: moduleResult.apps.reduce((sum, item) => sum + (item.controls || []).filter(control => control.status === 'settled').length, 0),
@@ -440,6 +437,7 @@ async function run(context) {
   };
   const clean = lib.sanitizeDeep(moduleResult);
   clean.privacy.violations = lib.findPrivacyViolations(JSON.stringify(clean));
+  clean.status = lib.finalStatus(clean);
   return clean;
 }
 
@@ -464,10 +462,11 @@ async function main(args) {
     result = { module: MODULE_ID, target: target, status: 'failed', errorCode: error && error.code ? error.code : 'UNEXPECTED_ERROR', apps: [] };
   }
   result.power = power;
+  result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '03_ui_sweep.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));
   console.log(JSON.stringify({ event: 'module-complete', module: MODULE_ID, status: result.status, output: file }));
-  if (thrown) throw thrown;
+  if (thrown && !result.status.startsWith('blocked')) throw thrown;
   return result;
 }
 
@@ -475,7 +474,7 @@ module.exports = { id: MODULE_ID, run, runOneApp };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
-    if (result.status === 'failed') process.exitCode = 1;
+    process.exitCode = lib.exitCodeFor(result);
   }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;

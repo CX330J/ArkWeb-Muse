@@ -182,21 +182,11 @@ function dryRun(args) {
 }
 
 function moduleIsBlocked(moduleResult) {
-  return Boolean(moduleResult && moduleResult.status === 'blocked_screen_locked');
-}
-
-function moduleIsFailed(moduleResult) {
-  return Boolean(moduleResult && ['failed', 'launch_failed', 'ambiguous_launch', 'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(moduleResult.status));
+  return Boolean(moduleResult && /^blocked(?:-|_screen_locked)/.test(lib.finalStatus(moduleResult)));
 }
 
 function overallStatus(modules) {
-  const values = Object.values(modules);
-  if (values.some(moduleIsBlocked)) return 'blocked_screen_locked';
-  if (values.some(moduleIsFailed)) return 'completed-with-failures';
-  if (!values.length || values.some(item => item?.status !== 'completed')) {
-    return 'completed-with-gaps';
-  }
-  return 'completed';
+  return lib.combinedStatus(MODULE_DEFINITIONS.map(({ key }) => ({ status: lib.finalStatus(modules[key] || {}) })));
 }
 
 function summaryRowForApp(app) {
@@ -501,6 +491,7 @@ async function liveRun(args) {
   }
 
   bundle.status = fatal ? 'failed' : overallStatus(bundle.modules);
+  bundle.status = lib.finalStatus(bundle);
   bundle.generatedAt = new Date().toISOString();
   if (fatal) {
     bundle.limitations.push('Fatal orchestrator error: ' + (fatal.code || 'UNEXPECTED_ERROR') + '.');
@@ -535,20 +526,18 @@ async function liveRun(args) {
 
 async function main(args) {
   if (lib.hasFlag(args, 'dry-run')) {
-    dryRun(args);
-    return;
+    return dryRun(args);
   }
   if (lib.hasFlag(args, 'aggregate-only')) {
-    await aggregateOnly(args);
-    return;
+    return aggregateOnly(args);
   }
-  await liveRun(args);
+  return liveRun(args);
 }
 
 module.exports = { dryRun, aggregateOnly, liveRun, buildSummaryMarkdown, overallStatus, MODULE_DEFINITIONS };
 
 if (require.main === module) {
-  main(process.argv.slice(2)).catch(error => {
+  main(process.argv.slice(2)).then(result => { process.exitCode = lib.exitCodeFor(result); }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;
   });
