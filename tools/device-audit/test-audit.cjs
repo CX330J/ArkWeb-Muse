@@ -398,6 +398,39 @@ test('exit codes distinguish complete, gaps, failures and nested safety blocks',
   }
 });
 
+function moduleFixture(key) {
+  const snapshot = { source: 'fixture', totalEntries: 0, supported: true, entries: [] };
+  const controls = Object.values(lib.MUSE_DRAWERS).map(({ id }) => ({ id, stateChanged: true, status: 'settled' }));
+  const launch = (app, mode) => lib.parseLaunch(`BundleName: ${app.bundle}\nAbilityName: ${app.ability}\nStartMode: ${mode}\nTotalTime: 110`, app.bundle, app.ability);
+  const common = app => ({ app: app.id, bundle: app.bundle, status: 'completed', launch: launch(app, 'Cold'),
+    faults: { before: snapshot, after: snapshot }, newFaultlogs: [] });
+  if (key === 'museSettings') {
+    const returns = ['settings-web-back-3', 'settings-web-back-2', 'settings-web-back-1', 'native-settings-back'];
+    const ids = ['settings-web-level-1', 'settings-web-level-2', 'settings-web-level-3', ...returns.slice(0, 3),
+      'native-settings-open', ...controls.flatMap(({ id }) => [`control-${id}-expand`, `control-${id}-collapse`]), 'native-settings-back', 'hub-close'];
+    return { ...common(lib.APPS.muse), controls, settings: { webTrack: { levelsReached: 3, verifiedReturns: 3 },
+      nativeTrack: { levelsReached: 2, hubClosed: true }, backChain: returns.map(transitionId => ({ transitionId, returnedToPreviousLevel: true })) },
+      transitions: ids.map(id => ({ id, status: 'settled', visualFrameCount: 4, blankOrWhiteFlashFrames: 0,
+        visualFrameSamples: lib.FRAME_TIMES.map((atMs, index) => ({ atMs, index, meanLuma: 110, lumaStd: 25,
+          nearWhiteRatio: 0.2, nearBlackRatio: 0.1 })) })) };
+  }
+  const tabsVisited = ['多开账号', '代理网络', '高级代理'];
+  return { activeSecondsPerApp: 30, apps: Object.values(lib.APPS).map(app => key === 'scrollStress' ? {
+    ...common(app), stressValid: true, nativeCollectionValid: true, businessLoadValid: true, activeScrollMs: 30000,
+    scrollActions: { flings: 36 }, pageState: 'scrollable-web', pidStart: '42', pidEnd: '42', processSurvived: true,
+    businessEvidence: { sameSession: true, mixedContent: true, upDisplacement: true, downDisplacement: true, topReached: true, bottomReached: true },
+    backgroundForeground: { roundTrips: 1, processSurvivedBackground: true, pidBefore: '42', pidAfter: '42', pidWhileBackground: '42', relaunch: launch(app, 'Hot') },
+    memoryKb: { pid: 42, rssSamples: 3, rssStart: 123, rssEnd: 120, rssPeak: 130, rssDelta: -3 },
+    frameMetrics: { medianFps: 60, frames: 1800, durationMs: 29990, p95FrameMs: 17, p99FrameMs: 18, maxFrameMs: 21, longFrameCountOver50ms: 0 }
+  } : {
+    ...common(app), controls, hub: { hubOpened: true, closed: true, tabsVisited, tabResults: tabsVisited.map(label => ({ label, status: 'verified' })) },
+    diagnostics: { zeroPii: true, entriesVisible: 1, sanitizedCopyLinePresent: true, piiPatternsDetected: [] },
+    accounts: { complete: true, operationGroups: [{ id: 'create', matched: '新建账号' }, { id: 'incognito', matched: '无痕浏览' },
+      { id: 'general-settings', matched: '通用设置' }] }, nodeList: { expanded: true, toolbarComplete: true },
+    advanced: { smartFilterOpened: true, segmentsPresent: ['链式代理', '智能筛选'] }
+  }) };
+}
+
 test('offline orchestrator binds run, device, times and module identity; replay recomputes privacy and power', async context => {
   const output = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-aggregate-'));
   const args = ['--target', 'private-fixture-device', '--output', output];
@@ -416,12 +449,9 @@ test('offline orchestrator binds run, device, times and module identity; replay 
   for (const definition of runner.MODULE_DEFINITIONS) {
     const module = require('./' + definition.file);
     context.mock.method(module, 'run', async options => ({ module: module.id, target: options.target, status: 'completed',
-      privacy: { screenshotsRetained: false, rawTracesRetained: false },
-      ...(definition.key === 'museSettings' ? { app: 'muse', bundle, transitions: [{ visualFrameCount: 4,
-        visualFrameSamples: lib.FRAME_TIMES.map((atMs, index) => ({ atMs, index, meanLuma: 110, lumaStd: 25,
-          nearWhiteRatio: 0.2, nearBlackRatio: 0.1 })), blankOrWhiteFlashFrames: 0 }] } : {
-        apps: lib.APP_ORDER.map(app => ({ app, bundle: lib.APPS[app].bundle, status: 'completed',
-          stressValid: true, nativeCollectionValid: true, businessLoadValid: true })) }) }));
+      privacy: { screenshotsRetained: false, screenshotsTaken: false, rawTracesRetained: false, webSubtreeTextSerialized: false, rawLayoutsRetained: false,
+        nativeLabelsWhitelistedOnly: true, webTextRecorded: false, diagnosticTextSerialized: false, destructiveActionsTaken: 0 },
+      ...moduleFixture(definition.key) }));
   }
   try {
     await assert.rejects(runner.aggregateOnly(args), { code: 'RUN_MANIFEST_REQUIRED' });
@@ -432,10 +462,15 @@ test('offline orchestrator binds run, device, times and module identity; replay 
     for (const name of fs.readdirSync(output)) assert.ok(!fs.readFileSync(file(name), 'utf8').includes(args[1]));
     const original = read(first);
     const saved = fs.readFileSync(file(manifest), 'utf8');
+    const savedMarkdown = fs.readFileSync(file('audit_summary.md'), 'utf8');
+    fs.unlinkSync(file(first));
+    await assert.rejects(runner.aggregateOnly(args), { code: 'MODULE_REQUIRED' });
+    assert.equal(fs.readFileSync(file(manifest), 'utf8'), saved);
     for (const diff of [{ runId: 'stale' }, { target: 'wrong-device' }, { module: '03_ui_sweep' }, { finishedAt: '2020-01-01T00:00:00.000Z' }, { runId: null }]) {
       write(first, { ...original, ...diff });
       await assert.rejects(runner.aggregateOnly(args), { code: 'MODULE_IDENTITY_MISMATCH' });
       assert.equal(fs.readFileSync(file(manifest), 'utf8'), saved);
+      assert.equal(fs.readFileSync(file('audit_summary.md'), 'utf8'), savedMarkdown);
     }
     write(first, original);
     await assert.rejects(runner.aggregateOnly(['--target', 'wrong-device', '--output', output]), { code: 'RUN_IDENTITY_MISMATCH' });
@@ -444,6 +479,38 @@ test('offline orchestrator binds run, device, times and module identity; replay 
     write(first, stale.modules.museSettings);
     write(manifest, stale);
     await assert.rejects(runner.aggregateOnly(args), { code: 'MODULE_TIME_MISMATCH' });
+    fs.writeFileSync(file(manifest), saved);
+    write(first, original);
+    for (const [index, mutate, expected = 2] of [
+      [0, item => { item.transitions[0].visualFrameSamples = [{}, {}, {}, {}]; }],
+      [0, item => { item.settings.backChain[1].returnedToPreviousLevel = false; }],
+      [0, item => { item.transitions.pop(); }],
+      [1, item => { delete item.apps[0].businessEvidence.topReached; }],
+      [1, item => { item.apps[0].backgroundForeground.relaunch.bundle = 'other'; }],
+      [1, item => { item.apps[2].faults.before.supported = false; }],
+      [1, item => { item.apps[1].memoryKb = {}; }],
+      [1, item => { item.privacy = {}; }, 3],
+      [2, item => { item.apps[0].accounts.operationGroups.pop(); }],
+      [2, item => { item.apps[0].diagnostics.entriesVisible = 0; }],
+      [2, item => { item.apps[0].diagnostics.zeroPii = false; }, 1],
+      [2, item => { item.privacy.destructiveActionsTaken = 1; }, 3],
+      [2, item => { item.apps[2].controls[0].stateChanged = false; }],
+      [2, item => { item.apps[1].errorCode = 'REMOTE_FRAME_CLEANUP_FAILED'; }, 3]
+    ]) {
+      const name = runner.MODULE_DEFINITIONS[index].output;
+      const pristine = read(name);
+      const changed = structuredClone(pristine);
+      mutate(changed);
+      write(name, changed);
+      const report = await runner.aggregateOnly(args);
+      assert.equal(lib.exitCodeFor(report), expected, String(mutate));
+      assert.equal(read(manifest).status, report.status);
+      assert.ok(fs.readFileSync(file('audit_summary.md'), 'utf8').includes(`Overall status: **${report.status}**`));
+      write(name, pristine);
+    }
+    assert.equal((await runner.aggregateOnly(args)).status, 'completed');
+    write(manifest, { ...read(manifest), errorCode: 'HDC_TIMEOUT' });
+    for (let attempt = 0; attempt < 2; attempt++) assert.equal(lib.exitCodeFor(await runner.aggregateOnly(args)), 1);
     fs.writeFileSync(file(manifest), saved);
     write(first, { ...original, privacy: { screenshotsRetained: true } });
     const retained = await runner.aggregateOnly(args);
@@ -456,6 +523,11 @@ test('offline orchestrator binds run, device, times and module identity; replay 
     assert.equal((await runner.aggregateOnly(args)).privacyAudit.screenshotsRetained, true);
     fs.unlinkSync(file('.frames/test.jpeg'));
     fs.rmdirSync(file('.frames'));
+    fs.mkdirSync(file('unexpected'));
+    fs.writeFileSync(file('unexpected/layout.json'), '{}');
+    assert.equal((await runner.aggregateOnly(args)).status, 'blocked-privacy');
+    fs.unlinkSync(file('unexpected/layout.json'));
+    fs.rmdirSync(file('unexpected'));
     restore = false;
     const failed = await runner.liveRun(args);
     assert.notEqual(failed.target, baseline.target);

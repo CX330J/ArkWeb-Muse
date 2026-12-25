@@ -540,7 +540,7 @@ function combinedStatus(results) {
 }
 
 function finalStatus(result) {
-  const children = result.results || result.apps || Object.values(result.modules || {});
+  const children = [...(result.results || result.apps || []), ...Object.values(result.modules || {})];
   const nested = children.filter(item => item && typeof item === 'object').map(item => ({ status: finalStatus(item) }));
   if (result.cleanup?.failures?.length || /CLEANUP_FAILED/.test(result.errorCode) ||
       result.failures?.some(item => /CLEANUP_FAILED/.test(item?.code ?? item)) || nested.some(item => item.status === 'blocked-cleanup')) return 'blocked-cleanup';
@@ -548,8 +548,11 @@ function finalStatus(result) {
   if (result.privacyAudit?.clean === false || result.privacy?.violations?.length) return 'blocked-privacy';
   const statuses = [{ status: result.status }, ...nested];
   if (result.power && (!result.power.setmode602 || !result.power.wakeup || result.power.errors?.length)) statuses.push({ status: 'completed-with-gaps' });
-  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length || faultCount(result) > 0) statuses.push({ status: 'failed' });
-  if (result.faults && faultCount(result) === UNAVAILABLE) statuses.push({ status: 'completed-with-gaps' });
+  const faults = faultCount(result);
+  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length || faults > 0 ||
+      result.diagnostics?.zeroPii === false || (result.status === 'completed' && result.errorCode)) statuses.push({ status: 'failed' });
+  const incomplete = (result.apps || result.results || result.modules) && (!nested.length || nested.length !== children.length);
+  if ((result.faults && faults === UNAVAILABLE) || (result.status === 'completed' && incomplete)) statuses.push({ status: 'completed-with-gaps' });
   if (result.gaps?.length || result.stressValid === false) statuses.push({ status: 'completed-with-gaps' });
   return combinedStatus(statuses);
 }

@@ -502,22 +502,33 @@ async function run(context) {
 
   result.faults.after = await lib.snapshotFaultlogs(hdc);
   result.faults.newFaultlogs = lib.newFaultlogs(result.faults.before, result.faults.after, APP.bundle);
-  const gaps = [];
-  const { webTrack, nativeTrack, backChain } = result.settings;
-  if (webTrack.levelsReached !== 3) gaps.push('web-settings:' + webTrack.status);
-  if (nativeTrack.levelsReached !== 2) gaps.push('native-settings:' + nativeTrack.status);
-  if (!nativeTrack.hubClosed) gaps.push('hub-close');
-  if (backChain.length !== 4 || backChain.some(item => item.returnedToPreviousLevel !== true)) gaps.push('back-chain');
-  if (result.controls.length !== CONTROL_HEADERS.length + 1 || result.controls.some(item => !item.stateChanged)) gaps.push('controls');
-  if (result.transitions.some(item => item.status !== 'settled')) gaps.push('unsettled');
-  if (result.transitions.some(item => item.layoutOverlapDetected === true || item.blankOrWhiteFlashFrames > 0 || item.boundsJumpCount > 0)) gaps.push('visual-findings');
-  if (!result.faults.newFaultlogs || result.faults.newFaultlogs.length) gaps.push('faultlogs');
-  if (summarizeResult(result).visualChecksMissing) gaps.push('visual-samples');
-  result.gaps = gaps;
-  result.status = result.failures.length > 0 || gaps.length > 0 ? 'completed-with-gaps' : 'completed';
-  result.finishedAt = new Date().toISOString();
   result.summary = summarizeResult(result);
+  result.gaps = settingsGaps(result);
+  result.status = result.failures.length > 0 || result.gaps.length > 0 ? 'completed-with-gaps' : 'completed';
+  result.finishedAt = new Date().toISOString();
   return finalize(result);
+}
+
+function settingsGaps(result) {
+  const gaps = [];
+  const { webTrack = {}, nativeTrack = {}, backChain = [] } = result.settings || {};
+  const transitions = result.transitions || [];
+  const ids = new Set(transitions.map(item => item.id));
+  if (webTrack.levelsReached !== 3 || webTrack.verifiedReturns !== 3 ||
+      ![1, 2, 3].every(depth => ids.has('settings-web-level-' + depth))) gaps.push('web-settings');
+  if (nativeTrack.levelsReached !== 2 || !ids.has('native-settings-open')) gaps.push('native-settings');
+  if (nativeTrack.hubClosed !== true || !(ids.has('hub-close') || ids.has('hub-back-close'))) gaps.push('hub-close');
+  const returns = ['settings-web-back-3', 'settings-web-back-2', 'settings-web-back-1', 'native-settings-back'];
+  if (backChain.length !== returns.length || returns.some((id, index) => !ids.has(id) ||
+      backChain[index]?.transitionId !== id || backChain[index].returnedToPreviousLevel !== true)) gaps.push('back-chain');
+  if (result.controls?.length !== CONTROL_HEADERS.length + 1 || !Object.values(lib.MUSE_DRAWERS).every(({ id }) =>
+    result.controls.some(item => item.id === id && item.stateChanged === true) &&
+    ids.has('control-' + id + '-expand') && ids.has('control-' + id + '-collapse'))) gaps.push('controls');
+  if (ids.size !== transitions.length || transitions.some(item => item.status !== 'settled')) gaps.push('unsettled');
+  if (transitions.some(item => item.layoutOverlapDetected === true || item.blankOrWhiteFlashFrames > 0 || item.boundsJumpCount > 0)) gaps.push('visual-findings');
+  if (lib.faultCount(result) !== 0) gaps.push('faultlogs');
+  if (!result.summary.visualChecks || result.summary.visualChecksMissing) gaps.push('visual-samples');
+  return gaps;
 }
 
 function finalize(result) {
@@ -571,7 +582,7 @@ async function main(args) {
   return result;
 }
 
-module.exports = { id: MODULE_ID, run: run, summarizeResult: summarizeResult };
+module.exports = { id: MODULE_ID, run, summarizeResult, settingsGaps };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {

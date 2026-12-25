@@ -361,9 +361,10 @@ function privacyFor(modules, outputDir) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (entry.isSymbolicLink()) throw new lib.AuditError('UNVERIFIED_ARTIFACT_LINK');
       if (entry.isDirectory()) {
-        if (directory !== outputDir || ['.frames', '.traces'].includes(entry.name)) inspect(path.join(directory, entry.name));
+        inspect(path.join(directory, entry.name));
       } else if (/\.(?:png|jpe?g)$/i.test(entry.name)) privacy.screenshotsRetained = true;
       else if (/\.trace$/i.test(entry.name)) privacy.rawTracesRetained = true;
+      else if (/^(?:muse-audit-|arkweb-stress-layout-|layout|dumpLayout).*\.json$/i.test(entry.name)) privacy.rawLayoutsRetained = true;
     }
   };
   inspect(outputDir);
@@ -395,10 +396,50 @@ function timestamp(value) {
   return time;
 }
 
+function reviewModule(definition, item) {
+  const completed = item.status === 'completed';
+  const invalid = () => { throw new lib.AuditError('MODULE_CONTENT_MISMATCH'); };
+  if (completed && !item.privacy) invalid();
+  const privacy = item.privacy;
+  if (completed) {
+    const verified = definition.key === 'museSettings' ? privacy.webSubtreeTextSerialized === false &&
+      privacy.nativeLabelsWhitelistedOnly === true && privacy.rawLayoutsRetained === false && privacy.screenshotsRetained === false :
+      privacy.webTextRecorded === false && (definition.key === 'scrollStress' ? privacy.rawTracesRetained === false && privacy.screenshotsTaken === false :
+        privacy.diagnosticTextSerialized === false && privacy.destructiveActionsTaken === 0);
+    if (!verified) privacy.violations = [...new Set([...(privacy.violations || []), 'unverified-privacy'])];
+  }
+  if (definition.key === 'museSettings') {
+    if ((completed || item.app || item.bundle) && (item.app !== 'muse' || item.bundle !== lib.APPS.muse.bundle)) invalid();
+    const settings = require('./01_muse_settings_audit.cjs');
+    item.summary = settings.summarizeResult(item);
+    if (completed) {
+      item.gaps = [...new Set([...(item.gaps || []), ...settings.settingsGaps(item)])];
+      if (!lib.validLaunch(item.launch, lib.APPS.muse)) item.gaps.push('launch');
+    }
+  } else {
+    if ((completed || item.apps?.length) && (!Array.isArray(item.apps) || item.apps.length !== lib.APP_ORDER.length ||
+        lib.APP_ORDER.some((app, index) => item.apps[index]?.app !== app || item.apps[index]?.bundle !== lib.APPS[app].bundle))) invalid();
+    for (const record of item.apps || []) {
+      if (record.status !== 'completed') continue;
+      if (definition.key === 'scrollStress') {
+        const evidence = require('./02_three_app_scroll_stress.cjs').stressEvidence(record, item.activeSecondsPerApp);
+        if (!evidence.stressValid || Object.keys(evidence).some(key => record[key] !== true)) record.status = 'completed-with-gaps';
+        Object.assign(record, evidence);
+      } else {
+        record.status = require('./03_three_app_ui_sweep.cjs').sweepStatus(record);
+      }
+      if (record.status === 'completed' && !lib.validLaunch(record.launch, lib.APPS[record.app])) record.status = 'completed-with-gaps';
+      record.status = lib.finalStatus(record);
+    }
+    if (item.summary) item.summary.appsCompleted = (item.apps || []).filter(record => record.status === 'completed').length;
+  }
+  item.status = lib.finalStatus(item);
+}
+
 async function aggregateOnly(args) {
   const outputDir = lib.resolveOutputRoot(args);
   const bundleFile = path.join(outputDir, 'audit_bundle.json');
-  if (!fs.existsSync(bundleFile)) throw new lib.AuditError('RUN_MANIFEST_REQUIRED');
+  if (!fs.existsSync(bundleFile) || !fs.lstatSync(bundleFile).isFile()) throw new lib.AuditError('RUN_MANIFEST_REQUIRED');
   const existing = JSON.parse(fs.readFileSync(bundleFile, 'utf8'));
   if (existing.schemaVersion !== 2 || !existing.runId || !existing.power || !existing.device ||
       existing.target !== lib.runtimeAlias(lib.resolveTarget(args), existing.runId) || existing.device.target !== existing.target) {
@@ -408,10 +449,10 @@ async function aggregateOnly(args) {
   const end = timestamp(existing.finishedAt);
   if (end < previousEnd || end > Date.now() || end - previousEnd > 86400000) throw new lib.AuditError('INVALID_RUN_TIME');
   const bundle = { schemaVersion: 2, runId: existing.runId, target: existing.target, startedAt: existing.startedAt,
-    finishedAt: existing.finishedAt, power: existing.power, device: existing.device, modules: {}, limitations: RUN_LIMITATIONS };
+    finishedAt: existing.finishedAt, power: existing.power, device: existing.device, errorCode: existing.errorCode, modules: {}, limitations: RUN_LIMITATIONS };
   for (const definition of MODULE_DEFINITIONS) {
     const file = path.join(outputDir, definition.output);
-    if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink()) throw new lib.AuditError('MODULE_REQUIRED');
+    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) throw new lib.AuditError('MODULE_REQUIRED');
     const item = JSON.parse(fs.readFileSync(file, 'utf8'));
     const id = definition.output.slice(0, -5);
     const original = existing.modules?.[definition.key];
@@ -422,18 +463,7 @@ async function aggregateOnly(args) {
     const finish = timestamp(item.finishedAt);
     if (start < previousEnd || finish < start || finish > end) throw new lib.AuditError('MODULE_TIME_MISMATCH');
     previousEnd = finish;
-    if (item.status === 'completed' && (!item.privacy || (definition.key === 'museSettings' ?
-        item.app !== 'muse' || item.bundle !== lib.APPS.muse.bundle : !Array.isArray(item.apps) || item.apps.length !== lib.APP_ORDER.length ||
-        lib.APP_ORDER.some((app, index) => item.apps[index]?.app !== app || item.apps[index]?.bundle !== lib.APPS[app].bundle)))) {
-      throw new lib.AuditError('MODULE_CONTENT_MISMATCH');
-    }
-    if (definition.key === 'museSettings' && item.status === 'completed') {
-      item.summary = require('./01_muse_settings_audit.cjs').summarizeResult(item);
-      if (!item.summary.visualChecks || item.summary.visualChecksMissing) item.status = 'completed-with-gaps';
-    }
-    if (definition.key === 'scrollStress' && item.status === 'completed' && item.apps.some(app =>
-      app.stressValid !== true || app.nativeCollectionValid !== true || app.businessLoadValid !== true)) item.status = 'completed-with-gaps';
-    item.status = lib.finalStatus(item);
+    reviewModule(definition, item);
     bundle.modules[definition.key] = item;
   }
   bundle.status = existing.errorCode ? 'failed' : overallStatus(bundle.modules);
@@ -484,7 +514,7 @@ async function liveRun(args) {
           };
         }
         Object.assign(moduleResult, { module: definition.output.slice(0, -5), target: bundle.target, runId, startedAt, finishedAt: new Date().toISOString() });
-        moduleResult.status = lib.finalStatus(moduleResult);
+        reviewModule(definition, moduleResult);
         bundle.modules[definition.key] = moduleResult;
         lib.writeJsonAtomic(path.join(outputDir, definition.output), lib.sanitizeDeep(moduleResult));
         if (moduleIsBlocked(moduleResult)) {
