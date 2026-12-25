@@ -49,7 +49,7 @@ async function complete(task) {
   if (failure) throw failure;
   return value;
 }
-async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6100) {
+async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6100, proofCodes = []) {
   jobs.clear();
   const m = await managerFixture();
   const nodes = Array.from({ length: count }, (_, i) => ({
@@ -84,16 +84,17 @@ async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6
       async request(url, options) {
         if (options.method === 'HEAD') {
           const duration = Array.isArray(proofMs) ? proofMs[proofs.length] : proofMs;
-          proofs.push({ timeout: options.readTimeout, selected, at: now });
+          const responseCode = proofCodes[proofs.length] ?? 204;
+          proofs.push({ timeout: options.readTimeout, selected, at: now, url });
           await wait(Math.min(duration, options.readTimeout));
-          return { responseCode: options.readTimeout >= duration ? 204 : 504 };
+          return { responseCode: options.readTimeout >= duration ? responseCode : 504 };
         }
         const parsed = new URL(url);
         const timeout = Number(parsed.searchParams.get('timeout'));
         const primary = parsed.searchParams.get('url') === PRIMARY_PROBE_URL;
         const name = decodeURIComponent(parsed.pathname.split('/')[2]);
         const duration = delays[names.indexOf(name)] ?? 6100;
-        requests.push({ timeout, readTimeout: options.readTimeout, primary });
+        requests.push({ name, timeout, readTimeout: options.readTimeout, primary });
         owned = true;
         peak = Math.max(peak, ++active);
         await wait(Math.min(duration, timeout));
@@ -390,27 +391,86 @@ process.on('beforeExit', () => {
     assert.equal(scenario.active(), 0);
   }
   console.log('PASS a budget-skipped hidden reserve remains eligible for the next primary endpoint and fresh proof');
-  {
-    const scenario = await fixture(3, false, [8500, 8500, 8500], [5000, 100]);
+  for (const primaryEnd of [1500, 1501, 1900]) {
+    const scenario = await fixture(3, false, [8500, 90, 90], [750, primaryEnd - 750, 100], [504, 504]);
     const manager = scenario.m;
     const plan = handoffPlan(scenario, { sameNetwork: true, foreground: false });
     manager.bootVerificationDeadlineAt = now + 18000;
     manager.bootPlanCache = plan;
     const probeDelay = manager.probeDelay.bind(manager);
+    const settledAt = [];
     manager.probeDelay = async (name, url, budget, cacheResult, pending, priority) => {
       if (priority === ProbePriority.HANDOFF_RESERVE) {
         await wait(budget);
+        settledAt.push(now - started);
         return -3;
       }
       return probeDelay(name, url, budget, cacheResult, pending, priority);
     };
     const started = now;
     assert.equal(await complete(manager.tryHandoffPlan(plan, scenario.names[0], manager.lifecycleGeneration)), false);
-    assert.equal(now - started, 1900);
+    await complete(wait(0));
+    assert.equal(now - started, primaryEnd);
+    assert.deepEqual(scenario.proofs.map(row => row.at - started), [0, 750]);
+    assert.notEqual(scenario.proofs[0].url, scenario.proofs[1].url);
+    assert.deepEqual(settledAt, [1500, 1500]);
     assert.equal(scenario.requests.length, 0, 'exact-expiry reserve candidates never create controller requests');
     assert.deepEqual(plan.exhaustedHandoff.names, [scenario.names[0]],
-      'reserve candidates settled as budget-exhausted remain eligible for the next wave');
+      'settled unsent reserves must be eligible at primary end ' + primaryEnd);
     assert.equal(manager.getMeasuredDelays().size, 0);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(await complete(manager.runAutoSelectInternal(true, manager.lifecycleGeneration)), true);
+    assert.deepEqual(scenario.requests.map(row => [row.name, row.primary]),
+      scenario.names.slice(1).map(name => [name, true]));
+    assert.equal(scenario.proofs.length, 3);
+    assert.ok(scenario.names.slice(1).includes(scenario.proofs[2].selected));
+    assert.equal(scenario.active(), 0);
+  }
+  for (const offline of [false, true]) {
+    const scenario = await fixture(4, true, [90, 90, 90, 8500], [750, 750, 100], [504, 504]);
+    const { m: manager, names } = scenario;
+    const plan = handoffPlan(scenario, { sameNetwork: true });
+    manager.bootVerificationDeadlineAt = now + 18000;
+    manager.bootPlanCache = plan;
+    const probeDelay = manager.probeDelay.bind(manager);
+    const outcomes = new Map();
+    manager.probeDelay = async (name, url, budget, cacheResult, pending, priority) => {
+      if (priority !== ProbePriority.HANDOFF_RESERVE) {
+        return probeDelay(name, url, budget, cacheResult, pending, priority);
+      }
+      let result;
+      if (name === names[1]) {
+        await wait(budget);
+        result = -3;
+      } else if (offline && name === names[2]) {
+        await wait(90);
+        result = -2;
+      } else {
+        result = await probeDelay(name, url, budget, cacheResult, pending, priority);
+        if (name === names[3]) await wait(1);
+      }
+      outcomes.set(name, result);
+      return result;
+    };
+    const started = now;
+    assert.equal(await complete(manager.tryHandoffPlan(plan, names[0], manager.lifecycleGeneration)), false);
+    await complete(wait(0));
+    assert.equal(now - started, 1500);
+    assert.equal(outcomes.get(names[1]), -3);
+    assert.equal(outcomes.get(names[2]), offline ? -2 : -1);
+    assert.equal(outcomes.has(names[3]), false, 'sent reserve callback is still pending');
+    assert.deepEqual(scenario.requests.map(row => row.name), offline ? [names[3]] : names.slice(2));
+    assert.ok(scenario.requests.every(row => row.primary && row.timeout === 1425));
+    assert.deepEqual(plan.exhaustedHandoff.names, [names[0], names[2], names[3]]);
+    assert.equal(manager.getMeasuredDelays().size, 0);
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(scenario.active(), 0);
+    const sent = scenario.requests.length;
+    assert.equal(await complete(manager.runAutoSelectInternal(true, manager.lifecycleGeneration)), true);
+    const next = scenario.requests.slice(sent);
+    assert.deepEqual(next.filter(row => row.primary).map(row => row.name), [names[1]]);
+    assert.deepEqual(next.filter(row => !row.primary).map(row => row.name), names);
+    assert.equal(outcomes.get(names[3]), -2);
     assert.equal(scenario.active(), 0);
   }
   console.log('PASS exact-expiry reserve settlement records unsent candidates independently of dropped rows');

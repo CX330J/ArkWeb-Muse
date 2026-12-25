@@ -8248,8 +8248,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const reserve: Array<string> = order.slice(1, 1 + HANDOFF_RESERVE_MAX_PROBES);
     const crossBearer: boolean = this.rememberedVerifiedNetworkKey.length === 0 ||
       this.rememberedVerifiedNetworkKey !== key;
-    const sampled: Set<string> = new Set<string>();
-    sampled.add(primary);
+    const sampled: Array<string> = [primary];
     const started: number = Date.now();
     const handoffProbeWindow: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS :
       HANDOFF_SHORT_PROOF_WINDOW_MS;
@@ -8277,10 +8276,13 @@ export class ProxyManagerImpl implements IProxyManager {
         comparison = compareProbeWindow(group, group.length, budget,
           crossBearer ? STARTUP_GRACE_AFTER_FIRST_MS : PIPELINED_BG_VERIFY_HEADSTART_MS, '',
           (name: string, remaining: number): Promise<number> => {
-            sampled.add(name);
+            sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
               ProbePriority.HANDOFF_RESERVE).then((delay: number): number => {
-                if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) { sampled.delete(name); }
+                if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+                  const index: number = sampled.indexOf(name);
+                  if (index >= 0) { sampled.splice(index, 1); }
+                }
                 return delay;
               });
           }, current, started + handoffProbeWindow)
@@ -8348,7 +8350,7 @@ export class ProxyManagerImpl implements IProxyManager {
           // These candidates already consumed the primary endpoint budget.
           // A different endpoint can still rescue them, or an untried route
           // may win. Do not restart the same first wave on the same bearer.
-          plan.exhaustedHandoff = { epoch: epoch, networkId: netId, startedAt: started, names: Array.from(sampled) };
+          plan.exhaustedHandoff = { epoch: epoch, networkId: netId, startedAt: started, names: sampled };
         }
         if (best === null || reserve.indexOf(best.name) < 0) { return false; }
         selected = best.name;
@@ -8408,7 +8410,7 @@ export class ProxyManagerImpl implements IProxyManager {
         'ms remembered=' + (primary === remembered ? '1' : '0') + ' reserve=' +
         (selected === primary ? '0' : '1') + ' ok=' + (success ? '1' : '0') +
         ' reserveReady=' + readyMs.toString() + 'ms expired=' + (deadline.expired ? '1' : '0') +
-        ' reserves=' + (sampled.size - 1).toString() + ' visible=' + (this.appForeground ? '1' : '0'));
+        ' reserves=' + (sampled.length - 1).toString() + ' visible=' + (this.appForeground ? '1' : '0'));
     }
   }
 
