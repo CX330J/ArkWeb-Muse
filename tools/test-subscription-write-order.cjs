@@ -1256,7 +1256,12 @@ process.on('beforeExit', () => {
   for (const { name, run } of cases) {
     disk.clear();
     writes.length = 0;
-    await run();
+    try {
+      await run();
+    } catch (error) {
+      console.error('FAIL ' + name);
+      throw error;
+    }
     console.log('PASS ' + name);
   }
   complete = true;
