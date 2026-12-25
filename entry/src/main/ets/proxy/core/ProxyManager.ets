@@ -552,7 +552,7 @@ const READY_PROBE_CAP_MS: number = 6000;
 /** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 const CHAINED_MIN_PROBE_REMAINING_MS: number = 1500;
-const SINGLE_MIN_PROBE_REMAINING_MS: number = 800;
+const MIN_PROBE_REMAINING_MS: number = 800;
 /** Screened-first chained boot: Phase 1 races at most this many ready/warm
  * candidates in parallel, then opens the gate on the first verified chain. */
 const SCREENED_FAST_WAVE_SIZE: number = 6;
@@ -6799,6 +6799,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true,
     pending?: Set<() => void>, priority: ProbePriority = ProbePriority.ACTIVE): Promise<number> {
+    const handoffReserve: boolean = priority === ProbePriority.HANDOFF_RESERVE;
+    if (handoffReserve && (cacheResult || timeoutMs === undefined || !Number.isFinite(timeoutMs) ||
+      timeoutMs < MIN_PROBE_REMAINING_MS)) { return STICKY_PROBE_BUDGET_EXHAUSTED; }
     const probeUrl: string = url !== undefined && url.length > 0 ? url : PRIMARY_PROBE_URL;
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
@@ -6808,10 +6811,10 @@ export class ProxyManagerImpl implements IProxyManager {
       (expectedGeneration: number, expectedEpoch: number): boolean =>
         expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
       (sharedPending?: Set<() => void>): Promise<number> =>
-        this.performProbeDelay(nodeName, probeUrl, timeoutMs, cacheResult, sharedPending), pending);
+        this.performProbeDelay(nodeName, probeUrl, handoffReserve, timeoutMs, cacheResult, sharedPending), pending);
   }
 
-  private async performProbeDelay(nodeName: string, probeUrl: string, timeoutMs?: number,
+  private async performProbeDelay(nodeName: string, probeUrl: string, handoffReserve: boolean, timeoutMs?: number,
     cacheResult: boolean = true, pending?: Set<() => void>): Promise<number> {
     // P0-APP-5: builtin outbounds are not probeable proxies.
     if (isBuiltinProxyName(nodeName)) {
@@ -6827,8 +6830,8 @@ export class ProxyManagerImpl implements IProxyManager {
     const probeContext: string = this.poolProbeContext();
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
       ? timeoutMs : PROBE_TIMEOUT_MS;
-    const minimumBudget: number = this.effectiveProbeMode() === ProxyMode.CHAINED
-      ? CHAINED_MIN_PROBE_REMAINING_MS : SINGLE_MIN_PROBE_REMAINING_MS;
+    const minimumBudget: number = this.effectiveProbeMode() === ProxyMode.CHAINED && !handoffReserve
+      ? CHAINED_MIN_PROBE_REMAINING_MS : MIN_PROBE_REMAINING_MS;
     if (timeout < minimumBudget) {
       // Budget exhaustion is NOT offline: no packet was sent, so callers must
       // not poison node health, abort fallback waves, or invalidate cache.
@@ -8274,7 +8277,7 @@ export class ProxyManagerImpl implements IProxyManager {
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
-              ProbePriority.RESERVE);
+              ProbePriority.HANDOFF_RESERVE);
           }, current, started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
@@ -8546,7 +8549,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // readiness. Both controller readbacks still enclose the native proof.
       const delay: number = await this.probeWebRoute(probeTimeoutMs, deadline);
       if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
-        !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+        !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id) ||
+        (deadline !== undefined && deadline.remainingMs() <= 0)) { return -1; }
       this.realProbeWallMs.set(leaf, delay);
       approved = !staged || WebEgressGate.approveColdNavigation(key);
       return approved ? delay : -1;

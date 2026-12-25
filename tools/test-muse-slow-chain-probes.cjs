@@ -16,6 +16,7 @@ const { managerFixture, ProxyMode, NetworkWatcher, root } = harness.exports;
 const { formatLandingChainName } = require(path.join(root, 'proxy/chain/ChainModel.ets'));
 const { PRIMARY_PROBE_URL } = require(path.join(root, 'proxy/core/ProxyConstants.ets'));
 const { GROUP_FALLBACK } = require(path.join(root, 'proxy/chain/ChainBuilder.ets'));
+const { ProbePriority } = require(path.join(root, 'proxy/core/ProxyProbeScheduler.ets'));
 const { DEFAULT_MOBILE_STICKY_POLICY, FAILOVER_MAX_WALL_MS } =
   require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
 const { PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, PIPELINED_SLOT0_MAX_WALL_MS } =
@@ -82,9 +83,10 @@ async function fixture(count = 1, primaryFails = false, delays = [], proofMs = 6
     return {
       async request(url, options) {
         if (options.method === 'HEAD') {
-          proofs.push({ timeout: options.readTimeout, selected });
-          await wait(Math.min(proofMs, options.readTimeout));
-          return { responseCode: options.readTimeout >= proofMs ? 204 : 504 };
+          const duration = Array.isArray(proofMs) ? proofMs[proofs.length] : proofMs;
+          proofs.push({ timeout: options.readTimeout, selected, at: now });
+          await wait(Math.min(duration, options.readTimeout));
+          return { responseCode: options.readTimeout >= duration ? 204 : 504 };
         }
         const parsed = new URL(url);
         const timeout = Number(parsed.searchParams.get('timeout'));
@@ -211,29 +213,44 @@ process.on('beforeExit', () => {
   }
   console.log('PASS a timed-out chained switch restores the incumbent with a fresh complete proof window');
   {
-    const f = await fixture(2);
-    f.m.snapshot.networkTransitionPending = true;
-    f.m.snapshot.verifiedExitReady = false;
-    f.m.networkObservationSettled = true;
-    f.m.bootVerificationDeadlineAt = now + 8500;
-    let proofs = 0;
-    const started = now;
-    f.m.probeWebRoute = async (timeout, deadline) => {
-      proofs++;
-      // Cross-bearer primary is capped at CROSS_BEARER_PRIMARY_PROOF_MS; the
-      // reserve-winner recovery proof keeps the full STARTUP budget.
-      assert.equal(timeout, proofs === 1 ? 5500 : 8500);
-      assert.ok(deadline.remainingMs() > 0);
-      await wait(proofs === 1 ? 5500 : 6100);
-      return proofs === 1 ? -1 : 6100;
-    };
-    assert.equal(await complete(f.m.tryHandoffPlan(
-      { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 12350);
-    assert.deepEqual(f.writes, f.names);
-    assert.equal(proofs, 2);
+    const scenario = await fixture(1, false, [50]);
+    const probe = (timeout, cache, priority) => scenario.m.probeDelay(
+      scenario.names[0], PRIMARY_PROBE_URL, timeout, cache, new Set(), priority);
+    const reserve = probe(800, false, ProbePriority.HANDOFF_RESERVE);
+    for (const budget of [undefined, NaN, 0, 799]) {
+      assert.equal(await probe(budget, false, ProbePriority.HANDOFF_RESERVE), -3);
+    }
+    assert.equal(await probe(800, true, ProbePriority.HANDOFF_RESERVE), -3);
+    assert.equal(await probe(800, false, ProbePriority.RESERVE), -3);
+    assert.equal(await complete(reserve), 800);
+    assert.equal(await complete(probe(1499, false, ProbePriority.ACTIVE)), -3);
+    assert.equal(await complete(probe(1500, false, ProbePriority.ACTIVE)), 800);
+    assert.deepEqual(scenario.requests.map(row => row.timeout), [800, 1500]);
+    assert.equal(scenario.m.getMeasuredDelays().size, 0);
   }
-  console.log('PASS a handoff reserve winner receives a full proof after the bounded primary window expires');
+  console.log('PASS only read-only handoff reserves admit short chain windows and never share ordinary probes');
+  for (const recoveryMs of [699, 700, 701]) {
+    const scenario = await fixture(2, false, [8500, 90], [5000, recoveryMs]);
+    const manager = scenario.m;
+    manager.snapshot.networkTransitionPending = true;
+    manager.snapshot.verifiedExitReady = false;
+    manager.networkObservationSettled = true;
+    manager.bootVerificationDeadlineAt = now + 8500;
+    assert.equal(await manager.probeDelay(scenario.names[1], PRIMARY_PROBE_URL, 1075, false), -3);
+    assert.equal(scenario.requests.length, 0, 'ordinary chain admission still needs 1500 ms');
+    const started = now;
+    const accepted = await complete(manager.tryHandoffPlan(
+      { targetGroup: GROUP_FALLBACK, candidates: scenario.names }, scenario.names[0], manager.lifecycleGeneration));
+    assert.deepEqual(scenario.requests.map(row => row.timeout), [1075], 'the reserve must actually reach the controller');
+    assert.deepEqual(scenario.proofs.map(row => [row.at - started, row.timeout]), [[0, 1800], [1100, 8500]]);
+    assert.deepEqual(scenario.proofs.map(row => row.selected), scenario.names);
+    assert.deepEqual(scenario.writes, scenario.names);
+    assert.equal(accepted, recoveryMs < 700, 'recovery latency: ' + recoveryMs);
+    assert.equal(now - started, 1100 + Math.min(recoveryMs, 700));
+    assert.equal(manager.snapshot.verifiedExitReady, false);
+    assert.equal(scenario.active(), 0);
+  }
+  console.log('PASS a chained reserve requires a separate proof before the 700 ms remainder expires');
   {
     const f = await fixture(8, false, [], 900);
     f.m.snapshot.networkTransitionPending = true;
@@ -250,7 +267,7 @@ process.on('beforeExit', () => {
 console.log('PASS a successful cross-bearer proof cancels the bounded reserve readers');
   {
     const reserveDelays = Array(8).fill(8500);
-    reserveDelays[1] = 1600;
+    reserveDelays[1] = 90;
     const f = await fixture(8, false, reserveDelays);
     f.m.snapshot.networkTransitionPending = true;
     f.m.snapshot.verifiedExitReady = false;
@@ -278,7 +295,7 @@ console.log('PASS a successful cross-bearer proof cancels the bounded reserve re
     const started = now;
     assert.equal(await complete(f.m.tryHandoffPlan(
       { targetGroup: GROUP_FALLBACK, candidates: f.names }, f.names[0], f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 2300, 'the 150 ms reserve starts promptly and beats the stalled primary');
+    assert.equal(now - started, 1600, '1100 ms soft cutoff plus an independent 500 ms proof');
     assert.equal(cancelledHead, 1);
     assert.equal(headCount, 2, 'the reserve still needs an independent website proof');
     assert.equal(f.requests.length, 3, 'cross-bearer fallback is limited to three read-only probes');
@@ -321,11 +338,9 @@ console.log('PASS one fresh paired confirmation and the independent route proof 
   }
   console.log('PASS remembered chained boot proves its route without speculative delay traffic on the first connection');
   {
-    assert.equal(PIPELINED_SLOT0_MAX_WALL_MS, 3200,
-      'the wall-clock health bar stays strict while the proof request timeout gains margin');
-    assert.ok(PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS >= 3500 && PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS <= 4000,
-      'remembered-route proof budget covers the observed ~2250 ms emulator proofs');
-    const f = await fixture(2, false, [], 2500);
+    assert.equal(PIPELINED_SLOT0_MAX_WALL_MS, 1900);
+    assert.equal(PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS, 1800);
+    const f = await fixture(2, false, [], 1799);
     f.m.snapshot.verifiedExitReady = false;
     f.m.snapshot.networkTransitionPending = false;
     f.m.networkObservationSettled = true;
@@ -334,17 +349,16 @@ console.log('PASS one fresh paired confirmation and the independent route proof 
     f.m.preferredBootChainName = () => '';
     const started = now;
     assert.equal(await complete(f.m.tryPipelinedRememberedBoot(f.m.lifecycleGeneration)), true);
-    assert.equal(now - started, 2500,
-      'a 2500 ms chained proof succeeds without waiting out the full ceiling');
+    assert.equal(now - started, 1799);
     assert.deepEqual(f.writes, [f.names[0]]);
     assert.equal(f.m.lastBootSlot0Hit, true);
     assert.equal(f.m.snapshot.activeNode, f.names[0]);
     assert.equal(f.proofs[0].timeout, PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS);
     assert.equal(f.requests.length, 0, 'a healthy remembered proof launches no speculative probes');
   }
-  console.log('PASS a 2500 ms chained remembered-route proof succeeds inside the widened timeout');
+  console.log('PASS a chained remembered-route proof succeeds 1 ms before the timeout');
   {
-    const f = await fixture(2, false, [], 6000);
+    const f = await fixture(2, false, [], 1801);
     f.m.snapshot.verifiedExitReady = false;
     f.m.snapshot.networkTransitionPending = false;
     f.m.networkObservationSettled = true;
@@ -354,7 +368,7 @@ console.log('PASS one fresh paired confirmation and the independent route proof 
     const started = now;
     assert.equal(await complete(f.m.tryPipelinedRememberedBoot(f.m.lifecycleGeneration)), false);
     assert.equal(now - started, PIPELINED_REMEMBERED_PROBE_TIMEOUT_MS,
-      'a route beyond the widened ceiling still fails closed at the configured budget');
+      'a route 1 ms beyond the ceiling fails closed at the configured budget');
     assert.deepEqual(f.writes, [f.names[0]]);
     assert.equal(f.m.lastBootSlot0Hit, false);
     assert.equal(f.m.snapshot.activeNode, '');
