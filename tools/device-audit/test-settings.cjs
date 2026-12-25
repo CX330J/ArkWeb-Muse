@@ -65,8 +65,7 @@ async function replay(context, problem = '') {
   context.mock.method(lib, 'startApp', async () => ({ ok: true }));
   context.mock.method(lib, 'getDisplaySize', async () => ({ width: 600, height: 1200 }));
   context.mock.method(lib, 'waitForPid', async () => '25');
-  context.mock.method(lib, 'snapshotFaultlogs', async () => ({}));
-  context.mock.method(lib, 'newFaultlogs', () => []);
+  context.mock.method(lib, 'snapshotFaultlogs', async () => ({ supported: true, source: 'fixture', totalEntries: 0, entries: [] }));
   context.mock.method(lib, 'safeDumpLayout', async () => ({ root: layout() }));
   context.mock.method(lib, 'captureVisualTransition', async () => ({ blankOrWhiteFlashFrames: 0, frameCount: 4,
     frameSamples: [{}, {}, {}, {}], visualSettleMs: lib.UNAVAILABLE }));
@@ -145,7 +144,7 @@ for (const scenario of ['valid', 'noop-tab', 'noop-drawer', 'stuck-nodes', 'only
     stub('getDisplaySize', async () => ({ width: 600, height: 1200 }));
     stub('startApp', async () => ({ ok: true }));
     stub('waitForPid', async () => '42');
-    stub('snapshotFaultlogs', async () => ({}));
+    stub('snapshotFaultlogs', async () => ({ supported: true, source: 'fixture', totalEntries: 0, entries: [] }));
     stub('safeDumpLayout', async () => ({ root: layout() }));
     stub('clickNode', async (hdc, entry) => {
       const { text, row } = entry.attributes;

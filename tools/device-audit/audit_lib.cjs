@@ -548,7 +548,8 @@ function finalStatus(result) {
   if (result.privacyAudit?.clean === false || result.privacy?.violations?.length) return 'blocked-privacy';
   const statuses = [{ status: result.status }, ...nested];
   if (result.power && (!result.power.setmode602 || !result.power.wakeup || result.power.errors?.length)) statuses.push({ status: 'completed-with-gaps' });
-  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length) statuses.push({ status: 'failed' });
+  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length || faultCount(result) > 0) statuses.push({ status: 'failed' });
+  if (result.faults && faultCount(result) === UNAVAILABLE) statuses.push({ status: 'completed-with-gaps' });
   if (result.gaps?.length || result.stressValid === false) statuses.push({ status: 'completed-with-gaps' });
   return combinedStatus(statuses);
 }
@@ -983,11 +984,11 @@ function parseFaultList(text) {
   const entries = [];
   for (const raw of String(text || '').split(/\r?\n/)) {
     const name = raw.trim();
-    if (!/^[a-z]+-[A-Za-z0-9_.]+-\d{5,}-\d{8,}\.log$/i.test(name)) continue;
+    if (!/^[a-z]+-[A-Za-z0-9_.]+-\d+-\d{8,}\.log$/i.test(name)) continue;
     const type = FAULT_TYPES.find(item => name.startsWith(item + '-'));
     if (!type) continue;
-    const bundle = Object.keys(APPS).map(key => APPS[key].bundle).find(item => name.includes(item)) || null;
-    entries.push({ name: name, type: type, bundle: bundle || 'other' });
+    const bundle = Object.values(APPS).find(app => app.bundle === name.split('-')[1])?.bundle;
+    entries.push({ name: 'fault-' + crypto.createHash('sha256').update(name).digest('hex').slice(0, 16), type, bundle: bundle || 'other' });
   }
   return entries;
 }
@@ -1007,14 +1008,18 @@ async function snapshotFaultlogs(targetOrHdc) {
   const direct = await hdc.tryShell('ls /data/log/faultlog/faultlogger');
   if (direct.ok && direct.text.trim()) {
     result.directPathAccess = 'available';
-    const names = direct.text.split(/\r?\n/).map(line => line.trim()).filter(name => /^[A-Za-z0-9_.-]+\.log$/.test(name));
+    const names = direct.text.trim().split(/\s+/);
     const entries = parseFaultList(names.join('\n'));
-    result.supported = true;
-    result.totalEntries = names.length;
-    result.entries = entries.filter(entry => entry.bundle !== 'other');
-    return result;
+    if (entries.length === names.length) {
+      result.source = 'faultlogger-directory';
+      result.supported = true;
+      result.totalEntries = names.length;
+      result.entries = entries.filter(entry => entry.bundle !== 'other');
+      return result;
+    }
+  } else {
+    result.directPathAccess = direct.ok ? 'empty' : 'permission-denied';
   }
-  result.directPathAccess = direct.ok ? 'empty' : 'permission-denied';
   const dump = await hdc.tryShell('hidumper -s 1201 -a "-p Faultlogger -LogSuffixWithMs"', { timeout: 30000 });
   if (!dump.ok) {
     result.reason = 'faultlogger-unavailable';
@@ -1022,15 +1027,27 @@ async function snapshotFaultlogs(targetOrHdc) {
   }
   const entries = parseFaultList(dump.text);
   const allNames = String(dump.text || '').split(/\r?\n/).filter(line => /\.log\s*$/.test(line.trim()));
-  result.supported = entries.length > 0 || allNames.length > 0;
-  result.totalEntries = allNames.length;
+  result.supported = entries.length > 0 && entries.length === allNames.length;
+  if (!result.supported) {
+    result.reason = 'faultlogger-list-unverified';
+    return result;
+  }
+  result.totalEntries = entries.length;
   result.entries = entries.filter(entry => entry.bundle !== 'other');
   return result;
 }
 
 function newFaultlogs(before, after, bundle) {
-  const known = new Set(((before && before.entries) || []).map(entry => entry.name));
-  return ((after && after.entries) || []).filter(entry => entry.bundle === bundle && !known.has(entry.name));
+  if (!before?.source || before.source !== after?.source || ![before, after].every(snapshot =>
+    snapshot.supported === true && Array.isArray(snapshot.entries) && Number.isSafeInteger(snapshot.totalEntries) &&
+    snapshot.totalEntries >= snapshot.entries.length && snapshot.entries.every(entry => entry?.name && entry.bundle))) return null;
+  const known = new Set(before.entries.map(entry => entry.name));
+  return after.entries.filter(entry => entry.bundle === bundle && !known.has(entry.name));
+}
+
+function faultCount(record) {
+  if (!record.faults || !record.bundle) return UNAVAILABLE;
+  return newFaultlogs(record.faults.before, record.faults.after, record.bundle)?.length ?? UNAVAILABLE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1656,6 +1673,7 @@ module.exports = {
   summarizeIntervals,
   snapshotFaultlogs,
   newFaultlogs,
+  faultCount,
   boundsOf,
   centerOf,
   isVisible,

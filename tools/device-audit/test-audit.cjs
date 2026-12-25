@@ -139,6 +139,24 @@ test('RSS peak and signed change stay scoped to the initial PID', () => {
   assert.equal(changed.rssEnd, lib.UNAVAILABLE);
 });
 
+test('fault snapshots require comparable readable lists, exact bundle and opaque filenames', async () => {
+  const name = `jscrash-${bundle}-12345-202612250001.log`;
+  const read = text => lib.snapshotFaultlogs({ tryShell: async () => ({ ok: text !== null, text: text || '' }) });
+  const before = await read(name.replace(bundle, bundle + '.other'));
+  const after = await read(name);
+  assert.equal(before.entries.length, 0);
+  assert.equal(lib.newFaultlogs(before, after, bundle).length, 1);
+  assert.equal(lib.newFaultlogs(after, after, bundle).length, 0);
+  assert.ok(!JSON.stringify(after).includes('12345-20261225'));
+  for (const missing of [await read(null), await read(''), await read('unexpected'), await read('broken.log'), { ...after, source: 'different' }]) {
+    assert.equal(lib.newFaultlogs(missing, after, bundle), null);
+    const record = { status: 'completed', bundle, faults: { before, after: missing }, newFaultlogs: [] };
+    assert.equal(lib.faultCount(record), lib.UNAVAILABLE);
+    assert.equal(lib.exitCodeFor(record), 2);
+  }
+  assert.equal(lib.exitCodeFor({ status: 'completed', bundle, faults: { before, after } }), 1);
+});
+
 function visiblePage() {
   return {
     attributes: { bounds: '[0,0][1200,2600]' },
@@ -207,8 +225,7 @@ function mockScroll(context, pages, pids) {
   stub('getDisplaySize', async () => ({ width: 1200, height: 2600 }));
   stub('waitForPid', async () => '42');
   stub('pidFor', async () => pids.shift() ?? '42');
-  stub('snapshotFaultlogs', async () => ({}));
-  stub('newFaultlogs', () => []);
+  stub('snapshotFaultlogs', async () => ({ supported: true, source: 'fixture', totalEntries: 0, entries: [] }));
   stub('sampleMemory', async (hdc, pid) => ({ pid, rssKb: pid === '42' ? 91 : 170 }));
   stub('sampleFrameMetrics', async () => ({ hitchCounts: lib.UNAVAILABLE }));
   stub('safeDumpLayout', async () => ({ root: pages.length > 1 ? pages.shift() : pages[0] }));
@@ -245,13 +262,14 @@ test('login and recovery controls never qualify as conversation load', async con
   assert.deepEqual(fake.commands, []);
 });
 
-for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'same-pid-new-chat', 'missing-id', 'no-trace']) {
+for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'same-pid-new-chat', 'missing-id', 'no-trace', 'faults-denied']) {
   test('native collection and mixed-load evidence are independent: ' + scenario, async context => {
     const positions = Array.from({ length: 50 }, (_, index) => scenario === 'stationary' ? 0 :
       index % 2 ? (scenario === 'partial-travel' ? 3000 : 10000) : 0);
     const pages = positions.map((position, index) => conversation(position, scenario === 'missing-id' ? '' :
       scenario === 'same-pid-new-chat' && index > 3 ? 'other' : 'private-session', scenario !== 'no-media'));
     const fake = mockScroll(context, pages, []);
+    if (scenario === 'faults-denied') lib.snapshotFaultlogs.mock.mockImplementation(async () => ({ supported: false }));
     fake.outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-test-'));
     fake.hdc.tryShell = async command => ({ ok: scenario !== 'no-trace' || command.startsWith('rm -f '), text: 'OpenRecording done' });
     fake.hdc.receive = async () => {};
@@ -259,7 +277,7 @@ for (const scenario of ['valid', 'stationary', 'partial-travel', 'no-media', 'sa
     try {
       const result = await scroll.runOneApp(lib.APPS.muse, fake);
       assert.equal(result.nativeCollectionValid, !['no-trace', 'missing-id', 'same-pid-new-chat'].includes(scenario));
-      assert.equal(result.businessLoadValid, ['valid', 'no-trace'].includes(scenario));
+      assert.equal(result.businessLoadValid, ['valid', 'no-trace', 'faults-denied'].includes(scenario));
       assert.equal(result.stressValid, scenario === 'valid');
       assert.equal(result.status === 'completed', scenario === 'valid');
       assert.ok(!JSON.stringify(result).includes('private-session'));

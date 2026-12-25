@@ -204,7 +204,7 @@ function summaryRowForApp(app) {
     String(frames.p99FrameMs !== undefined ? frames.p99FrameMs : '—'),
     String(frames.maxFrameMs !== undefined ? frames.maxFrameMs : '—'),
     String(frames.longFrameCountOver50ms !== undefined ? frames.longFrameCountOver50ms : '—'),
-    String((app.newFaultlogs || []).length)
+    lib.faultCount(app)
   ].join(' | ') + ' |';
 }
 
@@ -319,7 +319,7 @@ function buildSummaryMarkdown(bundle) {
       const expectedDestructive = ((app.destructiveButtons && app.destructiveButtons.expected) || []).length;
       const presentDestructive = ((app.destructiveButtons && app.destructiveButtons.found) || []).length;
       lines.push('| ' + [app.app, app.status, ((app.hub && app.hub.tabsVisited) || []).length, settled,
-        expectedDestructive + '/' + presentDestructive, (app.newFaultlogs || []).length].join(' | ') + ' |');
+        expectedDestructive + '/' + presentDestructive, lib.faultCount(app)].join(' | ') + ' |');
     }
     lines.push('');
     lines.push('Destructive controls are recorded as SKIPPED_DESTRUCTIVE and were never tapped.');

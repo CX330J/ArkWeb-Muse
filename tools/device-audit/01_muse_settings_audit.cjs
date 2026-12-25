@@ -74,7 +74,7 @@ function summarizeResult(result) {
     backChainPasses: (result.settings && result.settings.backChain ? result.settings.backChain.filter(item => item.returnedToPreviousLevel === true).length : 0),
     controlsExercised: (result.controls || []).filter(item => item.status === 'exercised').length,
     controlsStateChanged: (result.controls || []).filter(item => item.stateChanged === true).length,
-    newFaultlogs: (result.faults && result.faults.newFaultlogs ? result.faults.newFaultlogs.length : 0)
+    newFaultlogs: lib.faultCount(result)
   };
 }
 
@@ -506,7 +506,7 @@ async function run(context) {
   if (result.controls.length !== CONTROL_HEADERS.length + 1 || result.controls.some(item => !item.stateChanged)) gaps.push('controls');
   if (result.transitions.some(item => item.status !== 'settled')) gaps.push('unsettled');
   if (result.transitions.some(item => item.layoutOverlapDetected === true || item.blankOrWhiteFlashFrames > 0 || item.boundsJumpCount > 0)) gaps.push('visual-findings');
-  if (result.faults.newFaultlogs.length) gaps.push('faultlogs');
+  if (!result.faults.newFaultlogs || result.faults.newFaultlogs.length) gaps.push('faultlogs');
   if (summarizeResult(result).visualChecksMissing) gaps.push('visual-samples');
   result.gaps = gaps;
   result.status = result.failures.length > 0 || gaps.length > 0 ? 'completed-with-gaps' : 'completed';

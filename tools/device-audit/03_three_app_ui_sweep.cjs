@@ -367,13 +367,13 @@ async function runOneApp(app, context) {
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
   if (record.status === 'running') {
     const gaps = record.controls.filter(item => item.status !== 'settled').length +
-      (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + record.newFaultlogs.length +
+      (record.hub.hubOpened && record.hub.closed && record.hub.tabsVisited.length === 3 ? 0 : 1) + (record.newFaultlogs ? 0 : 1) +
       (record.accounts?.complete && record.controls.length === 4 && record.advanced.smartFilterOpened ? 0 : 1) +
       (record.diagnostics && record.diagnostics.zeroPii !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded !== true ? 1 : 0) +
       (record.nodeList && record.nodeList.expanded && record.nodeList.toolbarComplete === false ? 1 : 0) +
       (record.advanced && record.advanced.segmentsPresent && record.advanced.segmentsPresent.length < 2 ? 1 : 0);
-    record.status = record.diagnostics.zeroPii === false || record.newFaultlogs.length ? 'completed-with-failures' :
+    record.status = record.diagnostics.zeroPii === false || record.newFaultlogs?.length ? 'completed-with-failures' :
       gaps > 0 ? 'completed-with-gaps' : 'completed';
   } else if (record.status === 'hub-not-opened') {
     record.status = 'completed-with-gaps';
@@ -433,7 +433,8 @@ async function run(context) {
     controlsExercised: moduleResult.apps.reduce((sum, item) => sum + (item.controls || []).length, 0),
     controlsSettled: moduleResult.apps.reduce((sum, item) => sum + (item.controls || []).filter(control => control.status === 'settled').length, 0),
     destructiveButtonsSkipped: moduleResult.apps.reduce((sum, item) => sum + ((item.destructiveButtons && item.destructiveButtons.found) ? item.destructiveButtons.found.length : 0), 0),
-    newFaultlogs: moduleResult.apps.reduce((sum, item) => sum + (item.newFaultlogs || []).length, 0)
+    newFaultlogs: moduleResult.apps.every(item => lib.faultCount(item) !== lib.UNAVAILABLE)
+      ? moduleResult.apps.reduce((sum, item) => sum + item.newFaultlogs.length, 0) : lib.UNAVAILABLE
   };
   const clean = lib.sanitizeDeep(moduleResult);
   clean.privacy.violations = lib.findPrivacyViolations(JSON.stringify(clean));

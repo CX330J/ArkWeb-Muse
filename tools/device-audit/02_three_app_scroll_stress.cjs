@@ -313,8 +313,8 @@ async function runOneApp(app, context) {
   record.nativeCollectionValid = Boolean(record.processSurvived && !record.frameMetrics.traceWindowNote &&
     Number.isFinite(record.frameMetrics.medianFps) && Number.isFinite(record.memoryKb.rssDelta) &&
     record.memoryKb.rssSamples >= 2 && record.activeScrollMs >= activeSeconds * 1000);
-  record.stressValid = record.nativeCollectionValid && record.businessLoadValid && !record.newFaultlogs.length;
-  record.status = record.newFaultlogs.length > 0 || !record.processSurvived
+  record.stressValid = record.nativeCollectionValid && record.businessLoadValid && record.newFaultlogs?.length === 0;
+  record.status = record.newFaultlogs?.length > 0 || !record.processSurvived
     ? 'completed-with-failures'
     : (record.stressValid === true && !record.frameMetrics.traceWindowNote && Number.isFinite(record.frameMetrics.medianFps) && launch.timingValid === true &&
        record.backgroundForeground.roundTrips && record.backgroundForeground.relaunch.timingValid === true &&
@@ -386,7 +386,8 @@ async function run(context) {
   moduleResult.summary = {
     appsRequested: lib.APP_ORDER.length,
     appsCompleted: results.filter(item => item.status === 'completed').length,
-    appsWithNewFaultlogs: results.filter(item => (item.newFaultlogs || []).length > 0).length,
+    appsWithNewFaultlogs: results.every(item => lib.faultCount(item) !== lib.UNAVAILABLE)
+      ? results.filter(item => item.newFaultlogs.length > 0).length : lib.UNAVAILABLE,
     appsSurvived: results.filter(item => item.processSurvived === true).length,
     appsProxyGated: results.filter(item => item.status === 'blocked_proxy_gate').length,
     frameMetricsAvailable: results.filter(item => typeof item.frameMetrics.medianFps === 'number').length
