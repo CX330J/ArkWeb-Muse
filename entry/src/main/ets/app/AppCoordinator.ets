@@ -302,6 +302,7 @@ import {
   resolveAdvancedRulesOnLoad,
   resolveManualProxyRequirement,
   resolveNotificationTargetProfile,
+  projectDisplayDelays,
   reuseOrRebuildNodeList,
   runBoundedBatch,
   shouldFallbackEnableOnRetry,
@@ -1365,6 +1366,8 @@ export class AppCoordinator {
   private lastLoadedNodesRef: Array<ProxyNode> | null = null;
   /** Last measured-delay map applied to `nodes` (content guard). */
   private lastMeasuredDelays: Map<string, number> | null = null;
+  private lastDelayMode: ProxyMode | undefined = undefined;
+  private lastDelaySubscriptionId: string = '';
   /** Signature backing the last projected subscription array. */
   private lastSubscriptionsSignature: string = '';
   private purityEntries: Array<NodePurityEntry> = [];
@@ -2301,19 +2304,13 @@ export class AppCoordinator {
     // A handoff clears live probe results immediately, but the visible node
     // list can keep its last tested values until the new network settles.
     // This display-only fallback never feeds route verification or the gate.
-    const displayDelays: Map<string, number> = new Map<string, number>();
-    measured.forEach((delay: number, name: string): void => {
-      displayDelays.set(name, delay);
-    });
-    if (this.proxySnapshot.networkTransitionPending && this.lastMeasuredDelays !== null) {
-      for (let i = 0; i < loadedNodes.length; i++) {
-        const name: string = loadedNodes[i].name;
-        if (!displayDelays.has(name)) {
-          const previousDelay: number = this.lastMeasuredDelays.get(name) ?? -1;
-          if (previousDelay > 0) { displayDelays.set(name, previousDelay); }
-        }
-      }
-    }
+    const retainBadges: boolean = this.proxySnapshot.networkTransitionPending &&
+      this.lastDelayMode === this.proxySnapshot.mode &&
+      this.lastDelaySubscriptionId === this.proxySnapshot.activeSubscriptionId;
+    const displayDelays: Map<string, number> = projectDisplayDelays(loadedNodes, measured,
+      retainBadges ? this.nodes : []);
+    this.lastDelayMode = this.proxySnapshot.mode;
+    this.lastDelaySubscriptionId = this.proxySnapshot.activeSubscriptionId;
     this.nodes = reuseOrRebuildNodeList(this.nodes, this.lastLoadedNodesRef,
       this.lastMeasuredDelays, loadedNodes, displayDelays);
     this.lastLoadedNodesRef = loadedNodes;
@@ -4544,6 +4541,8 @@ export class AppCoordinator {
     // hot-admits an out-of-pool row as a real 2-hop chain with a
     // zero-disconnect config reload, then falls back to the plain 1-hop proxy;
     // a row outside the 60-slot pool is never refused unprobed.
+    const runKey: string = this.proxyManager.screeningRunKey();
+    if (this.disposed || runKey.length === 0 || this.pingingNodeNames.has(nodeName)) { return; }
     this.pingingNodeNames.add(nodeName);
     this.pingingNodeName = nodeName;
     this.publish();
@@ -4560,8 +4559,9 @@ export class AppCoordinator {
       if (this.pingingNodeName === nodeName) {
         this.pingingNodeName = '';
       }
-      this.publish();
+      if (!this.disposed) { this.publish(); }
     }
+    if (this.disposed || runKey !== this.proxyManager.screeningRunKey()) { return; }
     if (threw) {
       this.toast('测速失败，请稍后重试');
       return;
@@ -8599,6 +8599,8 @@ export class AppCoordinator {
     this.nodes = [];
     this.lastLoadedNodesRef = null;
     this.lastMeasuredDelays = null;
+    this.lastDelayMode = undefined;
+    this.lastDelaySubscriptionId = '';
     this.purityEntries = [];
     this.screeningTopNodes = [];
     this.screeningReport = null;

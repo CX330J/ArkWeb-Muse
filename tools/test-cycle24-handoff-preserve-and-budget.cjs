@@ -65,7 +65,7 @@ test('switching keeps an honest transitional gate while historical node badges r
   assert.match(ui.formatHubProxyStatusText(snapshot, false), /切网验证中/);
 
   const project = declarations(helpers, ['stringNumberMapsEqual', 'shouldRebuildNodeList',
-    'applyDelaysToNodes', 'reuseOrRebuildNodeList'], {
+    'applyDelaysToNodes', 'reuseOrRebuildNodeList', 'projectDisplayDelays'], {
     copyProxyNode: node => ({ ...node })
   });
   const loaded = [{ name: 'node-a', delayMs: -1 }, { name: 'node-b', delayMs: -1 }];
@@ -82,7 +82,7 @@ test('switching keeps an honest transitional gate while historical node badges r
   }).outputText;
   const Coordinator = vm.runInNewContext(compiled + '\nCoordinator;', {
     Map, Set, JSON, Number, Math, ProxyMode: mode,
-    reuseOrRebuildNodeList: project.reuseOrRebuildNodeList,
+    ...project,
     stabilizeNames: (_previous, next) => next
   });
   const live = new Map([['node-a', 84], ['node-b', 231]]);
@@ -97,12 +97,36 @@ test('switching keeps an honest transitional gate while historical node badges r
     nodes: shown,
     lastLoadedNodesRef: loaded,
     lastMeasuredDelays: cached,
+    lastDelayMode: snapshot.mode, lastDelaySubscriptionId: snapshot.activeSubscriptionId,
     subs: null
   });
   live.clear();
   coordinator.refreshProxyData();
   assert.deepEqual(Array.from(coordinator.nodes, node => node.delayMs), [84, 231]);
   assert.equal(coordinator.proxySnapshot.verifiedExitReady, false);
+  const previousB = coordinator.nodes[1];
+  live.set('node-a', 0);
+  coordinator.refreshProxyData();
+  assert.equal(coordinator.nodes[0].delayMs, 0, 'confirmed dead overrides previous badge');
+  assert.equal(coordinator.nodes[1], previousB, 'unaffected projection retains object identity');
+  assert.equal(live.size, 1, 'display-only hints do not enter the live map');
+  const oldNode = { name: 'shared', airport: 'origin', server: 'a', type: 'ss', port: 443, delayMs: 44 };
+  const projectBadge = (nodes, previous = [oldNode]) => project.projectDisplayDelays(nodes, new Map(), previous);
+  assert.equal(projectBadge([{ ...oldNode }]).get('shared'), 44);
+  for (const change of [{ server: 'b' }, { port: 80 }, { airport: 'other' }, { type: 'http' }]) {
+    assert.equal(projectBadge([{ ...oldNode, ...change }]).size, 0);
+  }
+  assert.equal(projectBadge([oldNode, oldNode]).size, 0, 'duplicate destination names are ambiguous');
+  assert.equal(projectBadge([oldNode], [oldNode, oldNode]).size, 0, 'duplicate sources cannot donate badges');
+  snapshot.activeSubscriptionId = 'other';
+  coordinator.refreshProxyData();
+  assert.equal(coordinator.nodes[1].delayMs, -1, 'never carry a badge to another subscription');
+  live.set('node-b', 54);
+  coordinator.refreshProxyData();
+  live.clear();
+  snapshot.networkTransitionPending = false;
+  coordinator.refreshProxyData();
+  assert.equal(coordinator.nodes[1].delayMs, -1, 'end of handoff retires unverified history');
 });
 
 test('hero delay remains a verification placeholder until verifiedExitReady is true', () => {

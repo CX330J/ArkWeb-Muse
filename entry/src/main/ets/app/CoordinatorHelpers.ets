@@ -208,7 +208,7 @@ export function copyProxyNode(source: ProxyNode): ProxyNode {
  * every other node keeps its identity. The input array is never mutated.
  */
 export function applyDelaysToNodes(nodes: Array<ProxyNode>,
-  delays: Map<string, number>, clearMissing: boolean = false): Array<ProxyNode> {
+  delays: Map<string, number>, clearMissing: boolean = false, reuseEqual: boolean = false): Array<ProxyNode> {
   const next: Array<ProxyNode> = [];
   for (let i = 0; i < nodes.length; i++) {
     const node: ProxyNode = nodes[i];
@@ -217,8 +217,12 @@ export function applyDelaysToNodes(nodes: Array<ProxyNode>,
       next.push(node);
       continue;
     }
-    const copy: ProxyNode = copyProxyNode(node);
     const delayMs: number = measured !== undefined ? measured : -1;
+    if (reuseEqual && node.delayMs === delayMs && node.alive === (delayMs > 0)) {
+      next.push(node);
+      continue;
+    }
+    const copy: ProxyNode = copyProxyNode(node);
     copy.delayMs = delayMs;
     copy.alive = delayMs > 0;
     next.push(copy);
@@ -552,6 +556,35 @@ export function shouldRebuildNodeList(previousLoaded: Array<ProxyNode> | null,
   return !stringNumberMapsEqual(previousDelays, delays);
 }
 
+export function projectDisplayDelays(loaded: Array<ProxyNode>, measured: Map<string, number>,
+  previous: Array<ProxyNode>): Map<string, number> {
+  const history: Map<string, ProxyNode | null> = new Map<string, ProxyNode | null>();
+  for (const node of previous) {
+    history.set(node.name, history.has(node.name) ? null : node);
+  }
+  const shown: Map<string, number> = new Map<string, number>();
+  const seen: Set<string> = new Set<string>();
+  for (const node of loaded) {
+    if (seen.has(node.name)) {
+      shown.delete(node.name);
+      continue;
+    }
+    seen.add(node.name);
+    const delay: number | undefined = measured.get(node.name);
+    if (delay !== undefined && Number.isFinite(delay) && delay >= 0) {
+      shown.set(node.name, delay);
+      continue;
+    }
+    const prior: ProxyNode | null | undefined = history.get(node.name);
+    if (prior !== undefined && prior !== null && prior.delayMs > 0 &&
+      prior.airport === node.airport && prior.server === node.server && prior.port === node.port &&
+      prior.type === node.type) {
+      shown.set(node.name, prior.delayMs);
+    }
+  }
+  return shown;
+}
+
 /**
  * Identity-preserving node projection: unchanged inputs return the previous
  * array untouched; a real pool/delay change produces a fresh merged array.
@@ -561,6 +594,9 @@ export function reuseOrRebuildNodeList(previousNodes: Array<ProxyNode>,
   loaded: Array<ProxyNode>, delays: Map<string, number>): Array<ProxyNode> {
   if (!shouldRebuildNodeList(previousLoaded, previousDelays, loaded, delays)) {
     return previousNodes;
+  }
+  if (previousLoaded === loaded && previousNodes.length === loaded.length) {
+    return applyDelaysToNodes(previousNodes, delays, true, true);
   }
   return applyDelaysToNodes(loaded, delays, true);
 }

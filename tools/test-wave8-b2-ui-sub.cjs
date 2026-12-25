@@ -415,5 +415,27 @@ async function testManualRefreshResults() {
   console.log('PASS explicit cache fallback, memory-only, batch and paste-only outcomes');
 }
 
-Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults()])
+async function testLateNodeProbe() {
+  const Subject = methods('app/AppCoordinator.ets', 'AppCoordinator', ['pingSingleNode'], {
+    PROBE_OFFLINE: -2, STICKY_PROBE_BUDGET_EXHAUSTED: -3
+  });
+  let current = 'initial';
+  let applied = 0;
+  let synced = 0;
+  const subject = Object.assign(new Subject(), {
+    pingingNodeNames: new Set(), pingingNodeName: '', ensureProbeAdmission: async () => true,
+    publish() {}, toast() {}, applyNodeDelay() { applied++; },
+    proxyManager: {
+      acceptsTransitNode: () => true, isAutoSelecting: () => false, screeningRunKey: () => current,
+      async pingNode() { current = 'replacement'; return 72; }, syncDelayFromExternalProbe() { synced++; }
+    }
+  });
+  await subject.pingSingleNode('same');
+  assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [0, 0, 0]);
+  await subject.pingSingleNode('same');
+  assert.deepEqual([applied, synced, subject.pingingNodeNames.size], [1, 1, 0]);
+  console.log('PASS late probe cannot paint or persist a badge after a run change');
+}
+
+Promise.all([testSubscriptionSheet(), testAutoRefreshPool(), testManualRefreshResults(), testLateNodeProbe()])
   .catch(error => { console.error(error); process.exitCode = 1; });
