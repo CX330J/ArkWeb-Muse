@@ -278,7 +278,11 @@ export struct SubscriptionSheet {
   }
 
   private onSubscriptionsChanged(): void {
-    if (this.disposed || this.refreshingId.length === 0) {
+    if (this.disposed) { return; }
+    if (!this.submitting && !this.hasImportTarget()) {
+      this.setErrorText('原粘贴订阅已不存在或来源已更改，请取消重新导入');
+    }
+    if (this.refreshingId.length === 0) {
       return;
     }
     for (let i = 0; i < this.subscriptions.length; i++) {
@@ -291,18 +295,35 @@ export struct SubscriptionSheet {
   }
 
   private async beginRefresh(record: SubscriptionRecord): Promise<void> {
-    if (this.disposed || this.submitting || this.refreshingId.length > 0) {
+    if (this.disposed || this.submitting || this.refreshTimer !== -1 || this.refreshingId.length > 0) {
       return;
     }
     if (this.refreshError !== '') { this.refreshError = ''; }
     if (requiresSubscriptionReimport(record)) {
+      if (this.reimportId === record.id) {
+        this.formScroller.scrollEdge(Edge.Bottom);
+        return;
+      }
+      if (this.inputPaste.length > 0 || this.inputUrl.length > 0) {
+        this.setErrorText('请先完成或清空当前导入内容，再重新导入其他订阅');
+        this.formScroller.scrollEdge(Edge.Bottom);
+        return;
+      }
       this.reimportId = record.id;
       this.addSource = AddSourceKind.PASTE;
       this.inputName = record.name;
       this.inputUrl = '';
       this.inputPaste = '';
       this.setErrorText('');
-      this.formScroller.scrollEdge(Edge.Bottom);
+      const formEpoch: number = this.lifecycleEpoch;
+      this.getUIContext().postFrameCallback({
+        onFrame: (): void => {},
+        onIdle: (): void => {
+          if (!this.disposed && this.lifecycleEpoch === formEpoch && this.reimportId === record.id) {
+            this.formScroller.scrollEdge(Edge.Bottom);
+          }
+        }
+      });
       return;
     }
     const epoch: number = this.lifecycleEpoch;
@@ -373,8 +394,17 @@ export struct SubscriptionSheet {
     this.setErrorText('');
   }
 
+  private hasImportTarget(): boolean {
+    return this.reimportId.length === 0 || this.subscriptions.some((record: SubscriptionRecord): boolean =>
+      record.id === this.reimportId && requiresSubscriptionReimport(record));
+  }
+
   private async validateAndSubmit(): Promise<void> {
     if (this.disposed || this.submitting) { return; }
+    if (!this.hasImportTarget()) {
+      this.setErrorText('原粘贴订阅已不存在或来源已更改，请取消重新导入');
+      return;
+    }
     const epoch: number = this.lifecycleEpoch;
     const name: string = this.inputName.trim();
     if (name.length === 0) {
@@ -396,7 +426,7 @@ export struct SubscriptionSheet {
       }
     } else {
       payload = this.inputPaste;
-      if (payload.length === 0) {
+      if (payload.trim().length === 0) {
         this.setErrorText('请粘贴 YAML 配置或节点 URI');
         return;
       }
@@ -663,7 +693,7 @@ export struct SubscriptionSheet {
       }))
       .accessibilityText('正在更新订阅 ' + record.name)
     } else {
-      Text(subscriptionRefreshActionLabel(record))
+      Text(subscriptionRefreshActionLabel(record, true))
         .fontSize(BUTTON_COMPACT)
         .minFontSize(BADGE)
         .maxFontSize(BUTTON_COMPACT)
@@ -934,11 +964,15 @@ export struct SubscriptionSheet {
             // pair of chips): solid brand blue stays reserved for the CTA.
             if (this.reimportId.length > 0) {
               Button('取消重新导入', { type: ButtonType.Normal })
+                .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .fontSize(BUTTON_COMPACT)
+                .fontWeight(WEIGHT_MEDIUM)
                 .fontColor(ProxyUiColors.primary(this.darkMode))
                 .backgroundColor(ProxyUiColors.primarySoft(this.darkMode))
                 .borderRadius(BUTTON_COMPACT_RADIUS)
                 .height(BUTTON_COMPACT_HEIGHT)
+                .padding(COMPACT_INSETS)
+                .responseRegion({ x: 0, y: -2, width: '100%', height: 36 })
                 .enabled(!this.submitting)
                 .onClick(() => this.clearImportForm())
             } else {
@@ -1046,7 +1080,7 @@ export struct SubscriptionSheet {
 
             PrimaryButton({
               label: this.submitting ? '导入中…' : (this.reimportId.length > 0 ? '替换原订阅' : '添加订阅'),
-              isEnabled: !this.submitting,
+              isEnabled: !this.submitting && this.hasImportTarget(),
               onButtonClick: () => this.validateAndSubmit()
             })
           }

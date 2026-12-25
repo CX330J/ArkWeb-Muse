@@ -283,6 +283,8 @@ async function testSubscriptionSheet() {
   const pasted = { ...urlRecord, id: 'paste', url: '', source: 'paste' };
   assert.equal(logic.subscriptionRefreshActionLabel(urlRecord), '刷新');
   assert.equal(logic.subscriptionRefreshActionLabel(pasted), '重新导入');
+  assert.equal(logic.subscriptionRefreshActionLabel(pasted, true), '导入');
+  assert.equal(logic.subscriptionRefreshActionLabel(urlRecord, true), '刷新');
   assert.equal(logic.requiresSubscriptionReimport({ ...pasted, url: ' ' }), true);
 
   let now = 0;
@@ -291,8 +293,10 @@ async function testSubscriptionSheet() {
   let requests = 0;
   const pending = [];
   let scrolls = 0;
+  const frames = [];
   const Subject = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
-    'beginRefresh', 'onSubscriptionsChanged', 'clearRefreshTimer', 'finishRefresh', 'setErrorText'
+    'beginRefresh', 'onSubscriptionsChanged', 'clearRefreshTimer', 'finishRefresh', 'setErrorText',
+    'hasImportTarget', 'clearImportForm'
   ], {
     ...logic, REFRESH_SPINNER_TIMEOUT_MS: logic.SUBSCRIPTION_REFRESH_TIMEOUT_MS,
     AddSourceKind: { PASTE: 'paste' }, Edge: { Bottom: 'bottom' }, PILL_ANIM_MS: 1,
@@ -310,7 +314,8 @@ async function testSubscriptionSheet() {
   const subject = new Subject();
   Object.assign(subject, {
     disposed: false, submitting: false, refreshingId: '', refreshEpoch: 0, lifecycleEpoch: 0,
-    refreshTimer: -1, subscriptions: [urlRecord], getUIContext() {},
+    reimportId: '', inputPaste: '', inputUrl: '', refreshError: '', refreshTimer: -1, subscriptions: [urlRecord],
+    getUIContext() { return { postFrameCallback(frame) { frames.push(frame); } }; },
     formScroller: { scrollEdge() { scrolls++; } }, onRefreshSubscription() {
       requests++;
       return new Promise((resolve, reject) => pending.push({ resolve, reject }));
@@ -360,15 +365,18 @@ async function testSubscriptionSheet() {
   await deleted;
 
   const requestsBeforePaste = requests;
+  subject.subscriptions = [pasted];
   subject.errorText = 'old error';
-  subject.beginRefresh(pasted);
+  await subject.beginRefresh(pasted);
+  assert.equal(scrolls, 0, 'wait for the new paste form to be laid out');
+  frames.shift().onIdle();
   assert.equal(requests, requestsBeforePaste, 'paste action never invokes network refresh');
   assert.equal(subject.addSource, 'paste');
   assert.equal(subject.inputName, pasted.name);
   assert.equal(subject.reimportId, pasted.id);
   const Form = methods('ui/proxy/SubscriptionSheet.ets', 'SubscriptionSheet', [
-    'validateAndSubmit', 'setErrorText', 'clearImportForm'
-  ], { AddSourceKind: { URL: 'url' }, sanitizeSubscriptionErrorText: value => value });
+    'validateAndSubmit', 'setErrorText', 'clearImportForm', 'hasImportTarget'
+  ], { ...logic, AddSourceKind: { URL: 'url' }, sanitizeSubscriptionErrorText: value => value });
   const form = Object.assign(new Form(), subject, { inputPaste: '  fixture', onAddSubscription: async (...args) => {
     assert.deepEqual(args, [pasted.name, '', '  fixture', pasted.id]);
     return 'failed';
@@ -383,9 +391,36 @@ async function testSubscriptionSheet() {
   assert.equal(subject.inputUrl, '');
   assert.equal(subject.errorText, '');
   assert.equal(scrolls, 1, 're-import brings the paste form into view');
+  subject.inputPaste = 'draft';
+  await subject.beginRefresh(pasted);
+  assert.equal(subject.inputPaste, 'draft');
+  await subject.beginRefresh({ ...pasted, id: 'other' });
+  assert.equal(subject.reimportId, pasted.id, 'another card cannot retarget a draft');
+  assert.equal(subject.inputPaste, 'draft');
+  subject.subscriptions = [];
+  subject.onSubscriptionsChanged();
+  assert.match(subject.errorText, /已不存在/);
+  let submits = 0;
+  Object.assign(form, subject, { onAddSubscription: async () => { submits++; return ''; } });
+  await form.validateAndSubmit();
+  form.subscriptions = [{ ...urlRecord, id: pasted.id }];
+  await form.validateAndSubmit();
+  assert.equal(form.inputPaste, 'draft');
+  form.subscriptions = [pasted];
+  form.inputPaste = '  \n ';
+  await form.validateAndSubmit();
+  assert.equal(submits, 0, 'deleted, converted or whitespace-only imports never reach storage');
+  subject.clearImportForm();
+  subject.subscriptions = [pasted];
+  await subject.beginRefresh(pasted);
+  subject.clearImportForm();
+  const beforeCancel = scrolls;
+  frames.shift().onIdle();
+  assert.equal(scrolls, beforeCancel, 'cancelling before layout prevents a stale scroll');
   assert.equal(timers.size, 0);
   const sheet = read('ui/proxy/SubscriptionSheet.ets');
-  assert.match(sheet, /Text\(subscriptionRefreshActionLabel\(record\)\)/);
+  assert.match(sheet, /Text\(subscriptionRefreshActionLabel\(record, true\)\)/);
+  assert.match(sheet, /\.accessibilityText\(subscriptionRefreshActionLabel\(record\) \+ '订阅 '/);
   assert.match(sheet, /\.onClick\(\(\) => this\.beginRefresh\(record\)\)/);
   assert.match(sheet, /Scroll\(this\.formScroller\)/);
   console.log('PASS B2 refresh completion, 25-second safety, stale timers and paste re-import UX');

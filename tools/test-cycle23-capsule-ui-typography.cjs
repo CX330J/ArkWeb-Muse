@@ -213,8 +213,8 @@ for (const label of ['autoSelectLabel', 'batchLabel']) {
 assert.match(sources.get('proxy/ProxyUiWidgets'), /struct PrimaryButton \{[\s\S]+?Button\(this\.label,[^}]+}\)\s*\.labelStyle\([^)]+\)\s*\.fontSize\(BUTTON_PRIMARY\)/);
 assert.match(sources.get('proxy/SubscriptionSheet'), /PrimaryButton\(\{\s*label: .*'添加订阅'/);
 const subscription = components(sources.get('proxy/SubscriptionSheet'));
-for (const label of ['普通', '链式', '更新', '删除']) {
-  const action = subscription.find(c => c.text.trimStart().startsWith(`Text('${label}')`));
+for (const label of ["'普通'", "'链式'", 'subscriptionRefreshActionLabel(record, true)', "'删除'"]) {
+  const action = subscription.find(c => c.text.trimStart().startsWith(`Text(${label})`));
   assert.ok(action, label);
   assert.match(action.attrs, /\.fontSize\(BUTTON_COMPACT\)/, label);
   assert.match(action.attrs, /\.layoutWeight\(1\)/, label);

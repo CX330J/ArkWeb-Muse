@@ -25,8 +25,9 @@ export function requiresSubscriptionReimport(record: SubscriptionRecord): boolea
   return record.url.trim().length === 0;
 }
 
-export function subscriptionRefreshActionLabel(record: SubscriptionRecord): string {
-  return requiresSubscriptionReimport(record) ? '重新导入' : '刷新';
+export function subscriptionRefreshActionLabel(record: SubscriptionRecord, compact: boolean = false): string {
+  if (!requiresSubscriptionReimport(record)) { return '刷新'; }
+  return compact ? '导入' : '重新导入';
 }
 
 /**
