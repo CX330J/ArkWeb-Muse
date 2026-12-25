@@ -181,19 +181,29 @@ def recent_history(records):
     return [deepcopy(by_sha[sha]) for sha in commits]
 
 
-def verify_recent(records):
-    revisions = {sha for item in records for sha in [item['sha'], *item['parents']]}
-    trees = {sha: tree(ROOT, sha) for sha in revisions}
+def verify_changes(item, current, parents):
     zero = '0' * len(PRODUCT)
-    for item in records:
-        current = trees[item['sha']]
-        parents = [trees[sha] for sha in item['parents']]
-        paths = set(current).union(*parents)
-        expected = {name: ([parent.get(name, zero) for parent in parents], current.get(name, zero))
-                    for name in paths if all(parent.get(name) != current.get(name) for parent in parents)}
-        actual = {change['file']: (change['before'], change['after']) for change in item['changes']}
-        if expected != actual or len(actual) != len(item['changes']):
-            raise ValueError('recent parent/blob mismatch: ' + item['sha'])
+    expected = {}
+    for name in set(current).union(*parents):
+        after = current.get(name, zero)
+        before = [parent.get(name, zero) for parent in parents]
+        if after not in before:
+            op = ''.join('A' if blob == zero else 'D' if after == zero else 'M' for blob in before)
+            expected[name] = (op, before, after)
+    actual = {change['file']: (change['op'], change['before'], change['after']) for change in item['changes']}
+    if expected != actual or len(actual) != len(item['changes']):
+        raise ValueError('parent/blob mismatch: ' + item['sha'])
+
+
+def verify_history(records):
+    rows = git(ROOT, 'rev-list', '--topo-order', '--reverse', '--parents', BASE + '..' + SOURCE)
+    commits = [line.split() for line in rows.decode().splitlines()]
+    if commits != [[item['sha'], *item['parents']] for item in records]:
+        raise ValueError('commit inventory or parent order mismatch')
+    revisions = {sha for row in commits for sha in row}
+    trees = {sha: tree(ROOT, sha) for sha in revisions}
+    for item, (sha, *parents) in zip(records, commits):
+        verify_changes(item, trees[sha], [trees[parent] for parent in parents])
 
 
 def snapshot_text(recent):
@@ -301,21 +311,17 @@ def main():
     elif args.index:
         print(index_text(records, recent, args.recent), end='')
     else:
-        verify_recent(recent)
-        expected = set(git(ROOT, 'rev-list', BASE + '..' + SOURCE).decode().splitlines())
-        if len(inventory) != len(expected) or {item['sha'] for item in inventory} != expected:
-            raise ValueError('commit inventory incomplete')
+        verify_history(inventory)
         overlay = git(ROOT, 'rev-list', PRODUCT + '..' + SOURCE).decode().splitlines()
         if len(overlay) != len(FOLLOW) or {sha[:7] for sha in overlay} != FOLLOW:
             raise ValueError('unexpected local test overlay')
         if not (P0 | LINKED | FOLLOW).issubset({item['sha'][:7] for item in inventory}):
             raise ValueError('unknown priority override')
-        for item in inventory:
-            if any(len(change['before']) != len(item['parents']) for change in item['changes']):
-                raise ValueError('incomplete parent comparison: ' + item['sha'])
         if args.recent:
             populate(inventory, repos, False, SOURCE)
         verify_docs(inventory, recent, targets)
+        print('Verified parent trees and blobs:', len(inventory), 'commits,',
+              sum(len(item['changes']) for item in inventory), 'file occurrences')
         print(snapshot_text(recent))
         print(len(records), 'commits', dict(Counter(item['priority'] for item in records)))
         for app, repo in repos.items():
