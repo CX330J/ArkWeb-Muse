@@ -18,6 +18,28 @@ const { percentile, numericValues } = audit;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const peak = values => values.length ? values.reduce((highest, value) => Math.max(highest, value)) : null;
 const errorCode = error => String(error.code || error.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
+const runtimeAlias = value => 'device-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
+const faultAlias = value => 'fault-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
+
+function structuredFault(app, fault, header) {
+  const source = String(header || '');
+  const number = pattern => {
+    const match = source.match(pattern);
+    return match ? Number(match[1]) : null;
+  };
+  return {
+    app: app.id,
+    bundle: app.bundle,
+    fault: faultAlias(fault),
+    timestampPresent: /^Timestamp:\s*\S+/m.test(source),
+    versionCode: number(/^VersionCode:\s*(\d+)/m),
+    pid: number(/^Pid:\s*(\d+)/m),
+    foreground: (source.match(/^Foreground:\s*(true|false)/mi)?.[1] || '').toLowerCase() || null,
+    processLifetimeMs: number(/^Process life time:\s*(\d+)\s*ms/m),
+    reasonPresent: /^Reason:\s*\S+/m.test(source),
+    modulePresent: /^Module name:\s*\S+/m.test(source)
+  };
+}
 
 // Windows indexers and report readers can briefly hold an open handle
 // across the atomic rename. Retain the previous checkpoint on every error.
@@ -55,7 +77,8 @@ function configuration(args) {
 function validateResume(state, config, manifestHash) {
   if (state.schema !== 2) throw Error('Unsupported checkpoint schema; use a new output directory');
   for (const key of ['device', 'minutes', 'referenceMinutes', 'rounds', 'traceEvery']) {
-    if (state[key] !== config[key]) throw Error('Resume parameter changed: ' + key);
+    const expected = key === 'device' ? runtimeAlias(config.device) : config[key];
+    if (state[key] !== expected) throw Error('Resume parameter changed: ' + key);
   }
   if (JSON.stringify(state.apps) !== JSON.stringify(config.apps) || state.manifestHash !== manifestHash) throw Error('Resume workload changed');
 }
@@ -167,8 +190,11 @@ async function main(args, dependencies = {}) {
   if (resume && !fs.existsSync(checkpoint)) throw Error('Resume checkpoint does not exist');
   if (!resume && fs.existsSync(checkpoint)) throw Error('Output already contains a checkpoint; use --resume or a new directory');
   const state = resume ? JSON.parse(fs.readFileSync(checkpoint, 'utf8')) : {
-    schema: 2, startedAt: new Date(now()).toISOString(), ...config, manifestHash, environment: {}, results: [], events: []
+    schema: 2, startedAt: new Date(now()).toISOString(), ...config, device: runtimeAlias(config.device),
+    manifestHash, environment: {}, results: [], events: [], cleanup: { failures: [], complete: false }
   };
+  if (resume) state.device = runtimeAlias(config.device);
+  state.cleanup ||= { failures: [], complete: false };
   validateResume(state, config, manifestHash);
   const event = (app, type, details = {}) => {
     const entry = { at: new Date(now()).toISOString(), app: app?.id || 'environment', type, ...details };
@@ -178,6 +204,16 @@ async function main(args, dependencies = {}) {
   const save = async () => {
     await publishCheckpoint(checkpoint, state);
     writeReports(output, state);
+  };
+  const cleanupFailure = (label, error) => {
+    const failure = { label, code: errorCode(error) };
+    state.cleanup.failures.push(failure);
+    event(null, 'required-cleanup-failed', failure);
+    return failure;
+  };
+  const requiredCleanup = async (label, command) => {
+    try { await shell(command); return true; }
+    catch (error) { cleanupFailure(label, error); return false; }
   };
   const hdc = async (command, options = {}) => {
     const result = await executeCommand('hdc', ['-t', config.device, ...command], { windowsHide: true, timeout: 30000, maxBuffer: 12 * 1024 * 1024, encoding: 'utf8', ...options });
@@ -220,7 +256,7 @@ async function main(args, dependencies = {}) {
       await receive(remote, filename);
       return filename;
     } finally {
-      await optional('screenshot-cleanup', 'rm -f ' + remote);
+      if (!await requiredCleanup('screenshot-cleanup', 'rm -f ' + remote)) throw Object.assign(Error('Required screenshot cleanup failed'), { code: 'REQUIRED_CLEANUP_FAILED' });
     }
   };
   const layoutRoot = async bundle => {
@@ -229,7 +265,7 @@ async function main(args, dependencies = {}) {
       await shell('uitest dumpLayout -b ' + bundle + ' -p ' + remote);
       return JSON.parse(await shell('cat ' + remote));
     } finally {
-      await optional('layout-cleanup', 'rm -f ' + remote);
+      if (!await requiredCleanup('layout-cleanup', 'rm -f ' + remote)) throw Object.assign(Error('Required layout cleanup failed'), { code: 'REQUIRED_CLEANUP_FAILED' });
     }
   };
   const layoutNodes = async bundle => audit.findNodes(await layoutRoot(bundle), entry => !entry.inWeb).map(entry => entry.attributes);
@@ -388,10 +424,11 @@ async function main(args, dependencies = {}) {
             const faults = (await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/)
               .filter(name => name.includes(app.bundle) && /^[A-Za-z0-9_.-]+$/.test(name) && !originalFaults.has(name));
             for (const fault of faults) if (!result.failures.includes(fault)) {
-              result.failures.push(fault); event(app, 'new-fault', { fault });
+              const faultCode = faultAlias(fault);
+              result.failures.push(faultCode); event(app, 'new-fault', { fault: faultCode });
               try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-fault'); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
               const raw = await optional('fault-header', 'head -40 /data/log/faultlog/faultlogger/' + fault);
-              fs.appendFileSync(path.join(output, 'faults.txt'), raw.split(/\r?\n/).filter(line => /^(Timestamp|Module name|VersionCode|Reason|Pid|Foreground|Process life time):/.test(line)).join('\n') + '\n');
+              fs.appendFileSync(path.join(output, 'faults.txt'), JSON.stringify(structuredFault(app, fault, raw)) + '\n');
             }
             const finalPid = await pidFor(app.bundle);
             sample.observedEndPid = finalPid;
@@ -415,28 +452,31 @@ async function main(args, dependencies = {}) {
           state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); await save(); return state;
         }
         const summary = summarize(result.samples);
-        result.status = result.failures.length ? 'completed-with-failures' :
+        result.status = state.cleanup.failures.length ? 'blocked-cleanup' : result.failures.length ? 'completed-with-failures' :
           (started.mode !== 'Cold' || !Number.isFinite(started.totalTimeMs) || !summary.hotSamples || !summary.rssSamples ||
            result.samples.some(sample => sample.pageState !== 'scrollable-web') || !summary.frameTraceSamples ||
            !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
       } catch (error) {
-        const code = errorCode(error); result.failures.push(code); result.status = 'failed';
+        const code = errorCode(error); result.failures.push(code); result.status = state.cleanup.failures.length ? 'blocked-cleanup' : 'failed';
         if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;
         event(app, 'phase-failed', { round, phase, code });
         console.log(JSON.stringify({ event: 'phase-failed', app: app.id, round, phase, code }));
         try { result.screenshot = await artifacts(app, phase + '-failure'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
       }
-      result.complete = true; result.summary = summarize(result.samples);
+      result.complete = state.cleanup.failures.length === 0; result.summary = summarize(result.samples);
       event(app, 'phase-complete', { round, phase, status: result.status, failures: result.failures.length }); await save();
+      if (state.cleanup.failures.length) { state.finishedAt = null; await save(); return state; }
     }
   }
-  state.finishedAt = new Date(now()).toISOString(); await save();
+  state.cleanup.complete = state.cleanup.failures.length === 0;
+  state.finishedAt = state.cleanup.complete ? new Date(now()).toISOString() : null;
+  await save();
   const rows = writeReports(output, state);
   console.log(JSON.stringify({ event: 'complete', output, failures: rows.reduce((sum, row) => sum + row.failures, 0) }));
   return state;
 }
 
-module.exports = { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main };
+module.exports = { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, structuredFault, runtimeAlias, main };
 if (require.main === module) {
   const controller = new AbortController();
   const interrupt = () => controller.abort();

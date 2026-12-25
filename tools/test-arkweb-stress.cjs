@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, main } = require('./arkweb-stress.cjs');
+const { publishCheckpoint, parseFrameTrace, summarize, configuration, validateResume, boundsCenter, findCapsule, writeReports, structuredFault, runtimeAlias, main } = require('./arkweb-stress.cjs');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'arkweb-stress-test-'));
 let tests = 0;
 async function test(name, run) { await run(); tests++; console.log('PASS ' + name); }
@@ -10,6 +10,17 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
   return ' render-12 ( ' + pid + ') [000] .... ' + stamp.toFixed(6) + ': tracing_mark_write: B|' + pid + '|' + name;
 }
 (async () => {
+  await test('fault records keep verified identity and numeric fields without raw free text or device identifiers', () => {
+    const record = structuredFault({ id: 'muse', bundle: 'com.example.muse' }, 'fault-name-with-private-id',
+      'Timestamp: 2026-12-25T12:00:00Z\nVersionCode: 12\nModule name: private.module\nReason: private reason\nPid: 44\nForeground: true\nProcess life time: 99 ms');
+    assert.deepEqual(record, {
+      app: 'muse', bundle: 'com.example.muse', fault: 'fault-235801d9875d0c8a', timestampPresent: true,
+      versionCode: 12, pid: 44, foreground: 'true', processLifetimeMs: 99, reasonPresent: true, modulePresent: true
+    });
+    assert.equal(JSON.stringify(record).includes('private.module'), false);
+    assert.equal(JSON.stringify(record).includes('private reason'), false);
+    assert.notEqual(runtimeAlias('127.0.0.1:5555'), '127.0.0.1:5555');
+  });
   await test('trace selects one main process and motion range without counting VSync or renderers', async () => {
     const file = path.join(directory, 'trace.txt');
     fs.writeFileSync(file, [traceLine(1, '42'), traceLine(2, '42'), traceLine(2, '42'), traceLine(2.016, '42'), traceLine(2.066, '42'),
@@ -64,7 +75,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(configuration(['--device', 'test']).referenceMinutes, 0);
     for (const args of [[], ['--device', 'test', '--minutes', 'Infinity'], ['--device', 'test', '--rounds', '1.5'],
       ['--device', 'test', '--trace-every', '0'], ['--device', 'test', '--apps', 'muse,muse']]) assert.throws(() => configuration(args));
-    const state = { schema: 2, ...config, manifestHash: 'hash' }; validateResume(state, config, 'hash');
+    const state = { schema: 2, ...config, device: runtimeAlias(config.device), manifestHash: 'hash' }; validateResume(state, config, 'hash');
     assert.throws(() => validateResume(state, { ...config, traceEvery: 2 }, 'hash'), /Resume parameter/);
     assert.throws(() => validateResume(state, { ...config, apps: ['muse', 'gemini'] }, 'hash'), /workload changed/);
     assert.throws(() => validateResume({ ...state, schema: 1 }, config, 'hash'), /schema/);
