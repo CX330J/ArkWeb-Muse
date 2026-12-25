@@ -17,7 +17,7 @@ const option = (args, name, fallback) => args.includes('--' + name) ? args[args.
 const { percentile, numericValues } = audit;
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const peak = values => values.length ? values.reduce((highest, value) => Math.max(highest, value)) : null;
-const errorCode = error => /^(HDC_COMMAND_FAILED|APP_NOT_INSTALLED|BUILD_CHANGED|LAUNCH_REJECTED|LAUNCH_PROCESS_MISSING|PROCESS_RECOVERY_FAILED|REQUIRED_CLEANUP_FAILED|EACCES|EBUSY|ENOENT|EPERM|ENOSPC|ETIMEDOUT)$/.test(error?.code) ? error.code : 'COMMAND_ERROR';
+const errorCode = error => /^(HDC_COMMAND_FAILED|APP_NOT_INSTALLED|BUILD_CHANGED|LAUNCH_REJECTED|SCREEN_LOCKED|LAUNCH_PROCESS_MISSING|PROCESS_RECOVERY_FAILED|REQUIRED_CLEANUP_FAILED|EACCES|EBUSY|ENOENT|EPERM|ENOSPC|ETIMEDOUT)$/.test(error?.code) ? error.code : 'COMMAND_ERROR';
 const { runtimeAlias } = audit;
 const faultAlias = value => 'fault-' + crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 16);
 
@@ -140,7 +140,7 @@ function boundsCenter(node) {
 }
 const nodeLabel = node => [node.description, node.text, node.accessibilityText].filter(Boolean).join(' ');
 function findCapsule(nodes) {
-  const usable = nodes.filter(node => node.visible !== 'false' && node.enabled !== 'false' && boundsCenter(node));
+  const usable = nodes.filter(node => audit.isVisible(node) && boundsCenter(node));
   return usable.find(node => /控制悬浮条/.test(nodeLabel(node))) ||
     usable.find(node => /当前账号徽标|打开控制中枢|打开控制中心/.test(nodeLabel(node))) ||
     // Some simulator accessibility trees expose only the visible account
@@ -171,9 +171,25 @@ function writeReports(output, state) {
   return rows;
 }
 
+function phaseEvidenceComplete(result, app, traceEvery) {
+  if (!result.launches?.length || !result.launches.every(receipt => audit.validLaunch(receipt, app) && receipt.mode === 'Cold') ||
+      result.samples.length < 4 || !(result.elapsedMs >= result.budgetMs)) return false;
+  return result.samples.every((sample, index) => {
+    const cycle = index + 1;
+    if (sample.cycle !== cycle || sample.error || sample.unexpectedRestart || sample.pageState !== 'scrollable-web' ||
+        !/^[1-9]\d*$/.test(sample.pid) || sample.pid !== sample.observedEndPid || sample.faultsObserved !== true ||
+        !Number.isSafeInteger(sample.rssKb) || sample.rssKb < 0) return false;
+    if ((cycle - 1) % traceEvery === 0 && (sample.frames?.available !== true || sample.frames.pid !== sample.pid ||
+        !Number.isFinite(sample.frames.fps) || sample.frames.fps <= 0 || !sample.frames.intervalsMs?.length)) return false;
+    if (cycle % 3 === 0 && sample.capsuleProxyScenario !== true) return false;
+    return cycle % 4 !== 0 || (sample.backgroundForegroundScenario === true && audit.validLaunch(sample.relaunch, app) && sample.relaunch.mode === 'Hot');
+  });
+}
+
 function stressStatus(state) {
   if (state.cleanup?.failures?.length) return 'blocked-cleanup';
-  if (state.results.some(result => result.status === 'interrupted')) return 'interrupted';
+  if (state.results.some(result => result.status === 'blocked_screen_locked')) return 'blocked_screen_locked';
+  if (state.interrupted || state.results.some(result => result.status === 'interrupted')) return 'interrupted';
   if (!state.finishedAt) return 'running';
   if (state.cleanup?.complete !== true) return 'blocked-cleanup';
   return audit.combinedStatus(state.results.map(result => ({ status: audit.finalStatus(result) })));
@@ -205,6 +221,13 @@ async function main(args, dependencies = {}) {
   };
   validateResume(state, config, manifestHash);
   if (!Array.isArray(state.cleanup?.failures) || state.cleanup.failures.length) throw Error('Unresolved cleanup; do not resume');
+  state.interrupted = false;
+  for (const result of state.results) {
+    const app = apps.find(candidate => candidate.id === result.app);
+    if (!app || app.bundle !== result.bundle) throw Error('Resume application mismatch');
+    if (result.status === 'completed' && !phaseEvidenceComplete(result, app, config.traceEvery)) result.status = 'completed-with-gaps';
+    result.summary = summarize(result.samples);
+  }
   state.cleanup.complete = false;
   state.finishedAt = null;
   const event = (app, type, details = {}) => {
@@ -267,7 +290,8 @@ async function main(args, dependencies = {}) {
   };
   const launch = async app => {
     const receipt = await audit.startApp({ shell }, app.bundle, app.ability);
-    if (!receipt.ok && !receipt.commandOk) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
+    if (receipt.status === 'blocked_screen_locked') throw Object.assign(Error(), { code: 'SCREEN_LOCKED' });
+    if (!audit.validLaunch(receipt, app)) throw Object.assign(Error('Ability launch rejected'), { code: 'LAUNCH_REJECTED' });
     return receipt;
   };
   const artifacts = async (app, suffix) => {
@@ -314,13 +338,18 @@ async function main(args, dependencies = {}) {
       proxy = nodes.find(node => node.text === '代理网络');
     }
     let success = false;
-    if (proxy && await clickNode(proxy)) {
+    const panelVisible = entries => entries.some(node => /代理开关|代理状态|网络切换|节点列表/.test(nodeLabel(node)));
+    if (proxy && !panelVisible(nodes) && await clickNode(proxy)) {
       await pause(400);
       const panel = await layoutNodes(app.bundle);
-      success = panel.some(node => /代理开关|代理状态|网络切换|节点列表/.test(nodeLabel(node)));
+      success = panelVisible(panel);
+    }
+    if (proxy) {
+      await input('keyEvent', 'Back');
+      await pause(400);
+      success &&= audit.scrollSurface(await layoutRoot(app.bundle)).state === 'scrollable-web';
     }
     event(app, success ? 'scenario-complete' : 'scenario-unavailable', { scenario: 'capsule-proxy-panel' });
-    await input('keyEvent', 'Back');
     return success;
   };
   const optional = async (label, command) => {
@@ -329,7 +358,14 @@ async function main(args, dependencies = {}) {
   state.environment.cpu = (await optional('cpu', 'uname -m')).trim().match(/^(?:aarch64|arm64|x86_64|armv7l)$/)?.[0] || null;
   state.environment.system = (await optional('system', 'param get const.ohos.fullname')).trim().match(/^(?:Open)?HarmonyOS[- ]\d+(?:\.\d+){1,4}$/)?.[0] || null;
   state.environment.refreshRate = (await optional('refresh-rate', 'hidumper -s RenderService -a fpsCount')).match(/Refresh Rate:\d+/g) || null;
-  const originalFaults = new Set((await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/));
+  const faultList = async () => {
+    const text = await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger && echo ARKWEB_LIST_OK');
+    const names = text.trim().split(/\s+/);
+    if (names.pop() !== 'ARKWEB_LIST_OK' || names.some(name => !/^[A-Za-z0-9_.-]+\.log$/.test(name))) return null;
+    return names;
+  };
+  const baseline = await faultList();
+  const originalFaults = baseline && new Set(baseline);
   await save();
   for (let round = 1; round <= config.rounds; round++) for (const app of apps) {
     const repo = path.resolve(path.dirname(manifestFile), app.repo);
@@ -339,7 +375,7 @@ async function main(args, dependencies = {}) {
       localHapSha256: fs.existsSync(localHap) ? crypto.createHash('sha256').update(fs.readFileSync(localHap)).digest('hex') : null,
       installedHapBytesVerified: false };
     for (const [phase, budget] of [['reference', config.referenceMinutes], ['acceptance', config.minutes]]) {
-      if (signal.aborted) { state.finishedAt = null; await save(); return state; }
+      if (signal.aborted) { state.interrupted = true; state.finishedAt = null; await save(); return state; }
       if (budget === 0) continue;
       let result = state.results.find(item => item.app === app.id && item.round === round && item.phase === phase);
       if (result?.complete) continue;
@@ -448,8 +484,9 @@ async function main(args, dependencies = {}) {
               ? await optional('window-hitches', 'hidumper -s RenderService -a "' + windowName + ' hitchs"') : '';
             const hitchCounts = [...hitch.matchAll(/more than ([\d.]+) ms\s+(\d+)/g)];
             sample.hitches = hitchCounts.length ? Object.fromEntries(hitchCounts.map(match => [match[1], Number(match[2])])) : null;
-            const faults = (await optional('faultlog-list', 'ls /data/log/faultlog/faultlogger')).trim().split(/\r?\n/)
-              .filter(name => name.split('-')[1] === app.bundle && /^[A-Za-z0-9_.-]+$/.test(name) && !originalFaults.has(name));
+            const currentFaults = await faultList();
+            sample.faultsObserved = Boolean(originalFaults && currentFaults);
+            const faults = sample.faultsObserved ? currentFaults.filter(name => name.split('-')[1] === app.bundle && !originalFaults.has(name)) : [];
             for (const fault of faults) if (!result.failures.includes(faultAlias(fault))) {
               const faultCode = faultAlias(fault);
               result.failures.push(faultCode); event(app, 'new-fault', { fault: faultCode });
@@ -464,6 +501,7 @@ async function main(args, dependencies = {}) {
               try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-process'); } catch (error) { event(app, 'artifact-unavailable', { code: errorCode(error) }); }
             }
           } catch (error) {
+            if (error?.code === 'SCREEN_LOCKED') throw error;
             sample.error = errorCode(error); result.failures.push('cycle-' + cycle + '-' + sample.error);
             event(app, 'cycle-failed', { cycle, code: sample.error });
             try { sample.screenshot = await artifacts(app, phase + '-' + cycle + '-error'); } catch (artifactError) { event(app, 'artifact-unavailable', { code: errorCode(artifactError) }); }
@@ -479,12 +517,16 @@ async function main(args, dependencies = {}) {
           result.status = 'interrupted'; result.complete = false; result.summary = summarize(result.samples);
           state.finishedAt = null; event(app, 'phase-interrupted', { round, phase }); await save(); return state;
         }
-        const summary = summarize(result.samples);
         result.status = state.cleanup.failures.length ? 'blocked-cleanup' : result.failures.length ? 'completed-with-failures' :
-          (started.mode !== 'Cold' || !Number.isFinite(started.totalTimeMs) || !summary.hotSamples || !summary.rssSamples ||
-           result.samples.some(sample => sample.pageState !== 'scrollable-web') || !summary.frameTraceSamples ||
-           !summary.capsuleProxyPasses || summary.capsuleProxyPasses < summary.capsuleProxyAttempts ? 'completed-with-gaps' : 'completed');
+          phaseEvidenceComplete(result, app, config.traceEvery) ? 'completed' : 'completed-with-gaps';
       } catch (error) {
+        if (error?.code === 'SCREEN_LOCKED') {
+          result.status = 'blocked_screen_locked';
+          result.complete = false;
+          state.finishedAt = null;
+          await save();
+          return state;
+        }
         const code = errorCode(error); result.failures.push(code); result.status = state.cleanup.failures.length ? 'blocked-cleanup' : 'failed';
         if (sessionStart !== null) result.elapsedMs = alreadyElapsed + now() - sessionStart;
         event(app, 'phase-failed', { round, phase, code });

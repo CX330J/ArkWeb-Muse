@@ -71,6 +71,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     const simulatorGlyph = { text: 'M2', bounds: '[1154,1467][1245,1558]' };
     assert.equal(findCapsule([simulatorGlyph]), simulatorGlyph);
     assert.equal(findCapsule([{ ...collapsed, visible: 'false' }]), undefined);
+    assert.equal(findCapsule([{ ...collapsed, visible: false }]), undefined);
     assert.equal(findCapsule([{ ...collapsed, enabled: 'false' }]), undefined);
     assert.deepEqual(boundsCenter(expanded), [980, 1465]);
     assert.equal(boundsCenter({ bounds: '[0,0][0,0]' }), null);
@@ -124,19 +125,25 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       { id: 'rejected', bundle: 'test.rejected', ability: 'EntryAbility', repo: '.', window: 'c' }
     ] }));
     let clock = 1000000, pidReads = 0, layoutReads = 0; const calls = [];
+    let activeOutput = output;
+    let scenario = '';
+    let lists = 0;
     const mock = async (program, args, options) => {
       calls.push({ program, args, options }); clock += 200;
       if (args[2] === 'file') {
-        assert.equal(args[3], 'recv'); assert.equal(path.basename(args[5]), args[5]); assert.equal(options.cwd, output);
+        assert.equal(args[3], 'recv'); assert.equal(path.basename(args[5]), args[5]); assert.equal(options.cwd, activeOutput);
         fs.writeFileSync(path.join(options.cwd, args[5]), args[5].endsWith('.trace') ?
           [traceLine((clock - 1100) / 1000, '201'), traceLine((clock - 1084) / 1000, '201')].join('\n') : 'fixture');
         return { stdout: 'FileTransfer finish' };
       }
       const command = args[3];
+      if (command.startsWith('ls ')) return { stdout: ++lists === 3 && scenario === 'missing-list' ? '' : 'ARKWEB_LIST_OK' };
       if (command.startsWith('bm dump')) return { stdout: command.includes('missing') ? 'error: bundle not found' : '{"versionCode":123}' };
       if (command.startsWith('aa start') && command.includes('rejected')) return { stdout: 'error: start ability rejected' };
       if (command.startsWith('aa start')) {
         assert.match(command, / -W$/);
+        if (scenario === 'ack') return { stdout: 'start ability successfully.' };
+        if (scenario === 'lock') return { stdout: 'Error Code: 10106102' };
         const hot = calls.at(-2)?.args[3] === 'uitest uiInput keyEvent Home';
         return { stdout: 'StartMode: ' + (hot ? 'Hot' : 'Cold') + '\nBundleName: test.healthy\nAbilityName: EntryAbility\nTotalTime: ' + (hot ? 88 : 453) + '\nWaitTime: 987' };
       }
@@ -146,7 +153,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
       if (command === 'cat /proc/uptime') return { stdout: clock / 1000 + ' 0' };
       if (command.startsWith('hitrace --trace_begin')) return { stdout: 'OpenRecording done' };
       if (command.startsWith('cat /data/local/tmp/arkweb-stress-layout')) {
-        if (calls.at(-3)?.args[3]?.endsWith('/status')) {
+        if (calls.at(-3)?.args[3]?.endsWith('/status') || calls.at(-3)?.args[3]?.endsWith('keyEvent Back')) {
           return { stdout: JSON.stringify({ attributes: { bounds: '[0,0][1200,2600]' }, children: [{
             attributes: { type: 'Web', bounds: '[0,100][1200,2500]', scrollable: true },
             children: [200, 800].map(top => ({ attributes: { text: 'fixture', bounds: '[0,' + top + '][100,1000]' } }))
@@ -155,6 +162,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
         layoutReads++;
         const nodes = layoutReads % 4 === 1 ? [{ description: '控制悬浮条，当前 M2，点击展开', bounds: '[1100,1400][1240,1530]' }] :
           layoutReads % 4 === 2 ? [{ description: '控制悬浮条已展开，再次点击打开控制中枢', bounds: '[720,1400][1240,1530]' }] :
+          layoutReads % 4 === 3 && scenario !== 'stale-panel' ? [{ text: '代理网络', bounds: '[400,500][600,600]' }] :
           [{ text: '代理网络', bounds: '[400,500][600,600]' }, { text: '代理状态 直连', bounds: '[100,100][400,200]' }];
         return { stdout: JSON.stringify({ children: nodes.map(attributes => ({ attributes })) }) };
       }
@@ -204,6 +212,29 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
     assert.equal(finished.results[1].complete, true);
     assert.ok(finished.results[1].elapsedMs >= 60000 && finished.results[1].elapsedMs < 75000);
     assert.equal(finished.results[1].samples.filter(sample => sample.cycle === 4).length, 1, 'resume must continue the sample sequence');
+    for (const [kind, expected] of [['complete', 'completed'], ['missing-list', 'completed-with-gaps'], ['stale-panel', 'completed-with-gaps'],
+      ['ack', 'completed-with-failures'], ['lock', 'blocked_screen_locked'], ['abort', 'interrupted']]) {
+      activeOutput = path.join(directory, 'serial-' + kind);
+      scenario = kind;
+      lists = 0;
+      layoutReads = 0;
+      calls.length = 0;
+      const options = ['--device', 'fake', '--minutes', '1', '--apps', 'healthy', '--manifest', manifest];
+      const dependencies = { execute: mock, now: () => clock, wait: async delay => { clock += delay; }, signal: { aborted: kind === 'abort' } };
+      const report = await main([...options, '--output', activeOutput], dependencies);
+      assert.equal(report.status, expected, kind);
+      assert.ok(fs.readFileSync(path.join(activeOutput, 'report.html'), 'utf8').includes('Status: ' + expected));
+      if (['ack', 'lock', 'abort'].includes(kind)) assert.ok(!calls.some(call => call.args[3]?.startsWith('uitest')));
+      if (kind === 'complete') {
+        const file = path.join(activeOutput, 'checkpoint.json');
+        for (const change of [sample => { sample.rssKb = null; }, sample => { sample.frames = null; }, sample => { sample.faultsObserved = false; }]) {
+          const altered = structuredClone(report);
+          change(altered.results[0].samples[0]);
+          fs.writeFileSync(file, JSON.stringify(altered));
+          assert.equal((await main([...options, '--resume', activeOutput], dependencies)).status, 'completed-with-gaps');
+        }
+      }
+    }
   });
   for (const kind of ['layout', 'trace', 'trace-session', 'screenshot', 'all', 'none']) {
     await test('required cleanup and private fault injection: ' + kind, async () => {
@@ -231,7 +262,7 @@ function traceLine(stamp, pid, name = 'H:NativeWindowFlushBuffer') {
             return { stdout: 'rm: operation not permitted' };
           }
         }
-        if (command.startsWith('ls ')) return { stdout: lists++ ? 'jscrash-test.healthy-private-marker.log' : '' };
+        if (command.startsWith('ls ')) return { stdout: lists++ ? 'jscrash-test.healthy-private-marker.log\nARKWEB_LIST_OK' : 'ARKWEB_LIST_OK' };
         if (command.startsWith('head ')) return { stdout: 'Reason: private-marker\nModule name: private-marker\nPid: 321\nVersionCode: 2private-marker' };
         if (command.startsWith('bm dump')) return { stdout: '{"versionCode":1}' };
         if (command.startsWith('aa start')) return { stdout: 'BundleName: test.healthy\nAbilityName: EntryAbility\nStartMode: Cold\nTotalTime: 200' };
