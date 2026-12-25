@@ -549,7 +549,7 @@ export function localizeKernelLoadFailure(loadError: string): string {
 const READY_PROBE_INTERVAL_MS: number = 15;
 const READY_PROBE_MAX_TRIES: number = 200;
 const READY_PROBE_CAP_MS: number = 6000;
-/** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
+/** Extra time for the full HTTP request beyond mihomo's `/delay?timeout=` budget (ms). */
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 const CHAINED_MIN_PROBE_REMAINING_MS: number = 1500;
 const MIN_PROBE_REMAINING_MS: number = 800;
@@ -6838,8 +6838,8 @@ export class ProxyManagerImpl implements IProxyManager {
       return STICKY_PROBE_BUDGET_EXHAUSTED;
     }
     const probeStartedAt: number = Date.now();
-    // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
-    // budget. The old unconditional 10 s readTimeout let one hung `/delay`
+    // P1-PERF: cap the total HTTP request time at mihomo's probe budget
+    // plus padding, up to 10 s. The old fixed 10 s limit let one hung `/delay`
     // request stall a 1.8-2.2 s startup probe by a full 10 s.
     const readTimeoutMs: number = Math.min(10000, timeout + PROBE_READ_TIMEOUT_PAD_MS);
     const result: ControlResult = await this.control(
@@ -8434,8 +8434,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // avoids accidentally reusing a previous selection's pooled TLS connection.
   // API 26 defaults reuseConnections to true. Connection: close alone does
   // not make an HTTP/2 request prove a newly selected route.
-  // `probeTimeoutMs` lets the pipelined remembered-route path use its tight
-  // budget while the verified race keeps the wider boot budget.
+  // `readTimeout` caps the whole HTTP request (DNS, connection setup and transfer).
+  // `connectTimeout` limits setup within that same budget, not in addition to it.
   private async probeWebRouteAttempt(url: string, timeoutMs: number, deadline: HandoffProofDeadline | undefined,
     port: number, started: number): Promise<number> {
     if (timeoutMs <= 0) { return -1; }
@@ -11945,7 +11945,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const delayProbe: boolean = method === http.RequestMethod.GET && path.startsWith('/proxies/') &&
         path.indexOf('/delay?') > 0;
       // Defaults preserve every non-probe caller; `readTimeoutMs` lets the
-      // `/delay` probe path bound the socket read to its own probe budget.
+      // `/delay` probe path cap total HTTP request time, including padding.
       let readTimeout: number = probe ? 2000 : 10000;
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
         readTimeout = Math.min(10000, Math.floor(readTimeoutMs));
