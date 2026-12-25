@@ -127,19 +127,30 @@ function dryRun(args) {
   checks.push(checkResult('safety:default-target', () => {
     const target = lib.assertSafeTarget(lib.DEFAULT_TARGET);
     if (target !== lib.DEFAULT_TARGET) throw new lib.AuditError('TARGET_GUARD_FAILED', 'Default target rejected');
-    return target;
+    return 'default target accepted';
   }));
 
-  checks.push(checkResult('safety:requested-target', () => lib.resolveTarget(args)));
+  checks.push(checkResult('safety:requested-target', () => {
+    lib.resolveTarget(args);
+    return 'requested target accepted';
+  }));
 
   checks.push(checkResult('safety:output-outside-repo', () => {
-    const chosen = lib.resolveOutputRoot(args);
-    const repo = path.resolve(lib.REPO_ROOT);
-    if (chosen === repo || chosen.startsWith(repo + path.sep)) {
-      throw new lib.AuditError('OUTPUT_INSIDE_REPO', 'Output root is inside the Git repository');
-    }
-    if (!fs.existsSync(chosen)) throw new lib.AuditError('OUTPUT_MISSING', 'Output root was not created');
-    return chosen;
+    lib.assertExternalOutput(lib.option(args, 'output', lib.OUTPUT_ROOT));
+    return 'external output path validated without writing';
+  }));
+
+  checks.push(checkResult('offline:raf-probe', () => {
+    const raf = require('./muse-raf.cjs');
+    new (require('node:vm').Script)(raf.probeExpression());
+    if (raf.summarizeRaf(null).p95Ms !== lib.UNAVAILABLE) throw new lib.AuditError('RAF_MISSING_DATA');
+    return 'expression compiled only; runtime unavailable';
+  }));
+
+  checks.push(checkResult('offline:stress-summary', () => {
+    const summary = require('../arkweb-stress.cjs').summarize([]);
+    if (summary.longFrameCountOver50ms !== null || summary.peakRssKb !== null) throw new lib.AuditError('EMPTY_STRESS_METRIC');
+    return 'empty trace and RSS remain unavailable';
   }));
 
   checks.push(checkResult('safety:destructive-policy', () => {
@@ -154,6 +165,12 @@ function dryRun(args) {
     startedAt: startedAt,
     finishedAt: new Date().toISOString(),
     deviceTouched: false,
+    runtime: {
+      coldTotalMs: lib.UNAVAILABLE, hotTotalMs: lib.UNAVAILABLE, settingsBackChain: lib.UNAVAILABLE,
+      mixedConversation: lib.UNAVAILABLE, rafP95Ms: lib.UNAVAILABLE, rafP99Ms: lib.UNAVAILABLE,
+      rafMaxMs: lib.UNAVAILABLE, rafLongOver50Ms: lib.UNAVAILABLE, bufferFrames: lib.UNAVAILABLE,
+      droppedFrames: lib.UNAVAILABLE, rssKb: lib.UNAVAILABLE
+    },
     checks: checks,
     passed: checks.every(check => check.status === 'PASS'),
     passedCount: checks.filter(check => check.status === 'PASS').length,
@@ -165,21 +182,11 @@ function dryRun(args) {
 }
 
 function moduleIsBlocked(moduleResult) {
-  return Boolean(moduleResult && moduleResult.status === 'blocked_screen_locked');
-}
-
-function moduleIsFailed(moduleResult) {
-  return Boolean(moduleResult && ['failed', 'launch_failed', 'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(moduleResult.status));
+  return Boolean(moduleResult && /^blocked(?:-|_screen_locked)/.test(lib.finalStatus(moduleResult)));
 }
 
 function overallStatus(modules) {
-  const values = Object.values(modules);
-  if (values.some(moduleIsBlocked)) return 'blocked_screen_locked';
-  if (values.some(moduleIsFailed)) return 'completed-with-failures';
-  if (values.some(item => item && ['completed-with-gaps', 'completed-with-findings', 'partial', 'blocked_proxy_gate'].includes(item.status))) {
-    return 'completed-with-gaps';
-  }
-  return 'completed';
+  return lib.combinedStatus(MODULE_DEFINITIONS.map(({ key }) => ({ status: lib.finalStatus(modules[key] || {}) })));
 }
 
 function summaryRowForApp(app) {
@@ -197,7 +204,7 @@ function summaryRowForApp(app) {
     String(frames.p99FrameMs !== undefined ? frames.p99FrameMs : '—'),
     String(frames.maxFrameMs !== undefined ? frames.maxFrameMs : '—'),
     String(frames.longFrameCountOver50ms !== undefined ? frames.longFrameCountOver50ms : '—'),
-    String((app.newFaultlogs || []).length)
+    lib.faultCount(app)
   ].join(' | ') + ' |';
 }
 
@@ -227,7 +234,7 @@ function buildSummaryMarkdown(bundle) {
     lines.push('`aa start` returned `Error Code: 10106102` — the device screen is locked. The suite recorded the structured block and did not bypass the lock, did not clear data and did not interact with the lock screen. Unlock the phone, keep it on the home screen, then rerun:');
     lines.push('');
     lines.push('```');
-    lines.push('node ' + path.join(__dirname, 'run_all_audits.cjs') + ' --target ' + bundle.target);
+    lines.push('node tools/device-audit/run_all_audits.cjs --target <authorized-device>');
     lines.push('```');
     lines.push('');
   }
@@ -246,7 +253,9 @@ function buildSummaryMarkdown(bundle) {
       lines.push('- Back-chain checks passed: ' + String(summary.backChainPasses !== undefined ? summary.backChainPasses : '—') + '/' + String(summary.backChainChecks !== undefined ? summary.backChainChecks : '—'));
       lines.push('- Overlap detected: ' + String(summary.transitionsWithOverlap !== undefined ? summary.transitionsWithOverlap : '—') +
         '; overlap unavailable (web surface): ' + String(summary.transitionsOverlapUnavailable !== undefined ? summary.transitionsOverlapUnavailable : '—'));
-      lines.push('- Blank/white flash frames: ' + String(summary.blankOrWhiteFlashFramesTotal !== undefined ? summary.blankOrWhiteFlashFramesTotal : '—') +
+      lines.push('- Visual coverage: ' + (summary.analyzedFrames ?? '—') + '/' + (summary.expectedFrames ?? '—') +
+        '; missing frames: ' + (summary.missingFrames ?? '—') + '; missing transitions: ' + (summary.visualChecksMissing ?? '—'));
+      lines.push('- Blank/white flash frames: ' + String(summary.missingFrames === 0 ? summary.blankOrWhiteFlashFramesTotal : lib.UNAVAILABLE) +
         '; bounds jumps: ' + String(summary.boundsJumpTotal !== undefined ? summary.boundsJumpTotal : '—'));
       lines.push('- Controls exercised: ' + String(summary.controlsExercised !== undefined ? summary.controlsExercised : '—') +
         '; state changed: ' + String(summary.controlsStateChanged !== undefined ? summary.controlsStateChanged : '—'));
@@ -268,6 +277,19 @@ function buildSummaryMarkdown(bundle) {
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const app of stress.apps) lines.push(summaryRowForApp(app));
     lines.push('');
+    for (const app of stress.apps) lines.push('- ' + app.app + ': ' + app.status + '; page=' + (app.pageState || lib.UNAVAILABLE));
+    for (const app of stress.apps) lines.push('- ' + app.app + ': native collection=' + (app.nativeCollectionValid ?? lib.UNAVAILABLE) +
+      '; business load=' + (app.businessLoadValid ?? lib.UNAVAILABLE) + '; stress valid=' + (app.stressValid ?? lib.UNAVAILABLE));
+    lines.push('', 'Mixed structure and travel require separate layout evidence. rAF requires the page probe.', '');
+    lines.push('| App | Initial mode | TotalTime ms | Home return mode | TotalTime ms | Same-PID hot return | RSS samples | RSS change kB |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const app of stress.apps) {
+      const back = app.backgroundForeground;
+      const values = [app.app, app.launch?.mode, app.launch?.totalTimeMs, back?.relaunch?.mode,
+        back?.relaunch?.totalTimeMs, back?.roundTrips, app.memoryKb?.rssSamples, app.memoryKb?.rssDelta];
+      lines.push('| ' + values.map(value => value ?? lib.UNAVAILABLE).join(' | ') + ' |');
+    }
+    lines.push('', 'aa -W TotalTime: Cold ends at first draw, Hot at foreground; neither measures Web readiness. RSS peak is sampled, not VmHWM.', '');
     const gatedApps = stress.apps.filter(app => app.pageState === 'proxy-gate');
     if (gatedApps.length > 0) {
       lines.push('Proxy gate blocked web-conversation stress for: ' + gatedApps.map(app => app.app).join(', ') + '. Those rows record memory/process state only; no scroll metrics were fabricated.');
@@ -297,7 +319,7 @@ function buildSummaryMarkdown(bundle) {
       const expectedDestructive = ((app.destructiveButtons && app.destructiveButtons.expected) || []).length;
       const presentDestructive = ((app.destructiveButtons && app.destructiveButtons.found) || []).length;
       lines.push('| ' + [app.app, app.status, ((app.hub && app.hub.tabsVisited) || []).length, settled,
-        expectedDestructive + '/' + presentDestructive, (app.newFaultlogs || []).length].join(' | ') + ' |');
+        expectedDestructive + '/' + presentDestructive, lib.faultCount(app)].join(' | ') + ' |');
     }
     lines.push('');
     lines.push('Destructive controls are recorded as SKIPPED_DESTRUCTIVE and were never tapped.');
@@ -313,7 +335,7 @@ function buildSummaryMarkdown(bundle) {
   lines.push('- Native labels: whitelisted only: ' + (privacy.nativeLabelsWhitelistedOnly === false ? 'NO' : 'yes'));
   lines.push('- Diagnostic entry text serialized: ' + (privacy.diagnosticTextSerialized ? 'YES — review required' : 'no'));
   lines.push('- Raw traces retained: ' + (privacy.rawTracesRetained ? 'yes' : 'no'));
-  lines.push('- Screenshots retained: ' + (privacy.screenshotsRetained ? 'yes (explicit --keep-frames)' : 'no'));
+  lines.push('- Screenshots retained: ' + (privacy.screenshotsRetained ? 'yes — review required' : 'no'));
   lines.push('- Privacy pattern violations found: ' + ((privacy.violations || []).length === 0 ? 'none' : (privacy.violations || []).join(', ')));
   lines.push('');
   lines.push('## Limitations');
@@ -325,67 +347,133 @@ function buildSummaryMarkdown(bundle) {
   return lines.join('\n');
 }
 
+function privacyFor(modules, outputDir) {
+  const records = Object.values(modules).map(item => item.privacy || {});
+  const any = key => records.some(record => record[key] === true);
+  const privacy = {
+    sanitizer: 'device-audit-v2', nativeLabelsWhitelistedOnly: !records.some(record => record.nativeLabelsWhitelistedOnly === false),
+    webSubtreeTextSerialized: any('webSubtreeTextSerialized') || any('webTextRecorded'),
+    diagnosticTextSerialized: any('diagnosticTextSerialized'), rawLayoutsRetained: any('rawLayoutsRetained'),
+    screenshotsRetained: any('screenshotsRetained'), rawTracesRetained: any('rawTracesRetained'), violations: []
+  };
+  const inspect = directory => {
+    if (!fs.existsSync(directory)) return;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) throw new lib.AuditError('UNVERIFIED_ARTIFACT_LINK');
+      if (entry.isDirectory()) {
+        inspect(path.join(directory, entry.name));
+      } else if (/\.(?:png|jpe?g)$/i.test(entry.name)) privacy.screenshotsRetained = true;
+      else if (/\.trace$/i.test(entry.name)) privacy.rawTracesRetained = true;
+      else if (/^(?:muse-audit-|arkweb-stress-layout-|layout|dumpLayout).*\.json$/i.test(entry.name)) privacy.rawLayoutsRetained = true;
+    }
+  };
+  inspect(outputDir);
+  if (privacy.screenshotsRetained || privacy.rawTracesRetained || privacy.rawLayoutsRetained) privacy.violations.push('retained-artifacts');
+  if (privacy.webSubtreeTextSerialized || privacy.diagnosticTextSerialized || !privacy.nativeLabelsWhitelistedOnly) privacy.violations.push('unverified-text');
+  if (records.some(record => record.violations?.length)) privacy.violations.push('module-privacy');
+  return privacy;
+}
+
+function publishBundle(bundle, outputDir, event) {
+  bundle.generatedAt = new Date().toISOString();
+  bundle.privacyAudit = privacyFor(bundle.modules, outputDir);
+  const sanitized = lib.sanitizeDeep(bundle);
+  const privacy = sanitized.privacyAudit;
+  privacy.violations = [...new Set([...privacy.violations, ...lib.findPrivacyViolations(JSON.stringify(bundle)),
+    ...lib.findPrivacyViolations(buildSummaryMarkdown(sanitized))])];
+  privacy.clean = privacy.violations.length === 0;
+  sanitized.status = lib.finalStatus(sanitized);
+  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
+  lib.writeJsonAtomic(path.join(outputDir, 'audit_bundle.json'), sanitized);
+  lib.writeTextAtomic(path.join(outputDir, 'audit_summary.md'), markdown);
+  console.log(JSON.stringify({ event, status: sanitized.status, privacyViolations: privacy.violations }));
+  return sanitized;
+}
+
+function timestamp(value) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== value) throw new lib.AuditError('INVALID_RUN_TIME');
+  return time;
+}
+
+function reviewModule(definition, item) {
+  const completed = item.status === 'completed';
+  const invalid = () => { throw new lib.AuditError('MODULE_CONTENT_MISMATCH'); };
+  if (completed && !item.privacy) invalid();
+  const privacy = item.privacy;
+  if (completed) {
+    const verified = definition.key === 'museSettings' ? privacy.webSubtreeTextSerialized === false &&
+      privacy.nativeLabelsWhitelistedOnly === true && privacy.rawLayoutsRetained === false && privacy.screenshotsRetained === false :
+      privacy.webTextRecorded === false && (definition.key === 'scrollStress' ? privacy.rawTracesRetained === false && privacy.screenshotsTaken === false :
+        privacy.diagnosticTextSerialized === false && privacy.destructiveActionsTaken === 0);
+    if (!verified) privacy.violations = [...new Set([...(privacy.violations || []), 'unverified-privacy'])];
+  }
+  if (definition.key === 'museSettings') {
+    if ((completed || item.app || item.bundle) && (item.app !== 'muse' || item.bundle !== lib.APPS.muse.bundle)) invalid();
+    const settings = require('./01_muse_settings_audit.cjs');
+    item.summary = settings.summarizeResult(item);
+    if (completed) {
+      item.gaps = [...new Set([...(item.gaps || []), ...settings.settingsGaps(item)])];
+      if (!lib.validLaunch(item.launch, lib.APPS.muse)) item.gaps.push('launch');
+    }
+  } else {
+    if ((completed || item.apps?.length) && (!Array.isArray(item.apps) || item.apps.length !== lib.APP_ORDER.length ||
+        lib.APP_ORDER.some((app, index) => item.apps[index]?.app !== app || item.apps[index]?.bundle !== lib.APPS[app].bundle))) invalid();
+    for (const record of item.apps || []) {
+      if (record.status !== 'completed') continue;
+      if (definition.key === 'scrollStress') {
+        const evidence = require('./02_three_app_scroll_stress.cjs').stressEvidence(record, item.activeSecondsPerApp);
+        if (!evidence.stressValid || Object.keys(evidence).some(key => record[key] !== true)) record.status = 'completed-with-gaps';
+        Object.assign(record, evidence);
+      } else {
+        record.status = require('./03_three_app_ui_sweep.cjs').sweepStatus(record);
+      }
+      if (record.status === 'completed' && !lib.validLaunch(record.launch, lib.APPS[record.app])) record.status = 'completed-with-gaps';
+      record.status = lib.finalStatus(record);
+    }
+    if (item.summary) item.summary.appsCompleted = (item.apps || []).filter(record => record.status === 'completed').length;
+  }
+  item.status = lib.finalStatus(item);
+}
+
 async function aggregateOnly(args) {
   const outputDir = lib.resolveOutputRoot(args);
   const bundleFile = path.join(outputDir, 'audit_bundle.json');
-  const existing = fs.existsSync(bundleFile) ? JSON.parse(fs.readFileSync(bundleFile, 'utf8')) : {};
-  const bundle = {
-    schemaVersion: 1,
-    generatedAt: null,
-    target: lib.resolveTarget(args),
-    status: 'running',
-    device: existing.device || null,
-    power: existing.power || null,
-    modules: {},
-    privacyAudit: existing.privacyAudit || {
-      sanitizer: 'device-audit-v1',
-      patternsChecked: ['url', 'ipv4', 'ipv6', 'email', 'bearer-token', 'credential-assignment', 'phone', 'hostname', 'long-hex-secret'],
-      webSubtreeTextSerialized: false,
-      nativeLabelsWhitelistedOnly: true,
-      diagnosticTextSerialized: false,
-      screenshotsRetained: false,
-      rawTracesRetained: false,
-      violations: []
-    },
-    limitations: existing.limitations || [
-      'ArkUI dumpLayout exposes a single Web surface; web DOM pane overlap cannot be proven from native layout geometry.',
-      'Frame metrics are main-app-process buffer submissions, not display FPS or renderer FPS.',
-      'droppedFrames, renderer FPS and reliable renderer process attribution are unavailable on this device.',
-      'The suite never unlocks the device, never clears app data, never sends chat messages and never changes Wi-Fi/cellular rules.',
-      'Screenshots are deleted after luma analysis by default to avoid retaining private content.'
-    ],
-    startedAt: existing.startedAt || new Date().toISOString()
-  };
+  if (!fs.existsSync(bundleFile) || !fs.lstatSync(bundleFile).isFile()) throw new lib.AuditError('RUN_MANIFEST_REQUIRED');
+  const existing = JSON.parse(fs.readFileSync(bundleFile, 'utf8'));
+  if (existing.schemaVersion !== 2 || !existing.runId || !existing.power || !existing.device ||
+      existing.target !== lib.runtimeAlias(lib.resolveTarget(args), existing.runId) || existing.device.target !== existing.target) {
+    throw new lib.AuditError('RUN_IDENTITY_MISMATCH');
+  }
+  let previousEnd = timestamp(existing.startedAt);
+  const end = timestamp(existing.finishedAt);
+  if (end < previousEnd || end > Date.now() || end - previousEnd > 86400000) throw new lib.AuditError('INVALID_RUN_TIME');
+  const bundle = { schemaVersion: 2, runId: existing.runId, target: existing.target, startedAt: existing.startedAt,
+    finishedAt: existing.finishedAt, power: existing.power, device: existing.device, errorCode: existing.errorCode, modules: {}, limitations: RUN_LIMITATIONS };
   for (const definition of MODULE_DEFINITIONS) {
     const file = path.join(outputDir, definition.output);
-    if (fs.existsSync(file)) {
-      bundle.modules[definition.key] = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } else {
-      bundle.modules[definition.key] = { module: definition.key, status: 'missing', reason: 'module-output-not-found' };
-    }
+    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) throw new lib.AuditError('MODULE_REQUIRED');
+    const item = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const id = definition.output.slice(0, -5);
+    const original = existing.modules?.[definition.key];
+    if (item.module !== id || item.runId !== bundle.runId || item.target !== bundle.target || !original ||
+        original.module !== id || original.runId !== item.runId || original.target !== item.target ||
+        original.startedAt !== item.startedAt || original.finishedAt !== item.finishedAt) throw new lib.AuditError('MODULE_IDENTITY_MISMATCH');
+    const start = timestamp(item.startedAt);
+    const finish = timestamp(item.finishedAt);
+    if (start < previousEnd || finish < start || finish > end) throw new lib.AuditError('MODULE_TIME_MISMATCH');
+    previousEnd = finish;
+    reviewModule(definition, item);
+    bundle.modules[definition.key] = item;
   }
-  bundle.status = overallStatus(bundle.modules);
-  bundle.generatedAt = new Date().toISOString();
-  const sanitized = lib.sanitizeDeep(bundle);
-  const bundleViolations = lib.findPrivacyViolations(JSON.stringify(sanitized));
-  sanitized.privacyAudit.violations = bundleViolations;
-  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
-  const markdownViolations = lib.findPrivacyViolations(markdown);
-  if (markdownViolations.length > 0 && sanitized.privacyAudit.violations.length === 0) {
-    sanitized.privacyAudit.violations = markdownViolations;
-  }
-  sanitized.privacyAudit.clean = sanitized.privacyAudit.violations.length === 0;
-  lib.writeJsonAtomic(bundleFile, sanitized);
-  lib.writeTextAtomic(path.join(outputDir, 'audit_summary.md'), markdown);
-  console.log(JSON.stringify({
-    event: 'audit-aggregated',
-    status: sanitized.status,
-    bundle: bundleFile,
-    summary: path.join(outputDir, 'audit_summary.md'),
-    privacyViolations: sanitized.privacyAudit.violations
-  }));
-  return sanitized;
+  bundle.status = existing.errorCode ? 'failed' : overallStatus(bundle.modules);
+  return publishBundle(bundle, outputDir, 'audit-aggregated');
 }
+
+const RUN_LIMITATIONS = [
+  'Native geometry does not establish Web DOM overlap or renderer FPS.',
+  'Unavailable evidence is not a pass. Inspect screenshot and trace retention before sharing.'
+];
 
 async function liveRun(args) {
   const target = lib.resolveTarget(args);
@@ -393,32 +481,10 @@ async function liveRun(args) {
   const hdc = lib.createHdc(target);
   const keepFrames = lib.hasFlag(args, 'keep-frames');
   const log = message => console.error(message);
+  const runId = require('node:crypto').randomUUID();
   const bundle = {
-    schemaVersion: 1,
-    generatedAt: null,
-    target: target,
-    status: 'running',
-    device: null,
-    power: null,
-    modules: {},
-    privacyAudit: {
-      sanitizer: 'device-audit-v1',
-      patternsChecked: ['url', 'ipv4', 'ipv6', 'email', 'bearer-token', 'credential-assignment', 'phone', 'hostname', 'long-hex-secret'],
-      webSubtreeTextSerialized: false,
-      nativeLabelsWhitelistedOnly: true,
-      diagnosticTextSerialized: false,
-      screenshotsRetained: keepFrames,
-      rawTracesRetained: false,
-      violations: []
-    },
-    limitations: [
-      'ArkUI dumpLayout exposes a single Web surface; web DOM pane overlap cannot be proven from native layout geometry.',
-      'Frame metrics are main-app-process buffer submissions, not display FPS or renderer FPS.',
-      'droppedFrames, renderer FPS and reliable renderer process attribution are unavailable on this device.',
-      'The suite never unlocks the device, never clears app data, never sends chat messages and never changes Wi-Fi/cellular rules.',
-      'Screenshots are deleted after luma analysis by default to avoid retaining private content.'
-    ],
-    startedAt: new Date().toISOString()
+    schemaVersion: 2, runId, target: lib.runtimeAlias(target, runId), status: 'running', device: null, power: null,
+    modules: {}, limitations: RUN_LIMITATIONS, startedAt: new Date().toISOString()
   };
   const power = { setmode602: false, wakeup: false, restored600: false, errors: [] };
   const moduleContext = { target: target, hdc: hdc, outputDir: outputDir, keepFrames: keepFrames, log: log };
@@ -427,12 +493,17 @@ async function liveRun(args) {
   try {
     const wrapped = await lib.withStayAwake(target, async () => {
       bundle.device = await lib.getDeviceInfo(hdc);
+      bundle.device.target = bundle.target;
       bundle.device.lockState = await lib.detectLockState(hdc);
       for (const definition of MODULE_DEFINITIONS) {
+        const startedAt = new Date().toISOString();
         let moduleResult;
         try {
           log('[run_all] starting ' + definition.file);
           moduleResult = await require('./' + definition.file).run(moduleContext);
+          if (moduleResult.module !== definition.output.slice(0, -5) || moduleResult.target !== target) {
+            throw new lib.AuditError('MODULE_IDENTITY_MISMATCH');
+          }
         } catch (error) {
           moduleResult = {
             module: definition.key,
@@ -442,6 +513,8 @@ async function liveRun(args) {
             transitions: []
           };
         }
+        Object.assign(moduleResult, { module: definition.output.slice(0, -5), target: bundle.target, runId, startedAt, finishedAt: new Date().toISOString() });
+        reviewModule(definition, moduleResult);
         bundle.modules[definition.key] = moduleResult;
         lib.writeJsonAtomic(path.join(outputDir, definition.output), lib.sanitizeDeep(moduleResult));
         if (moduleIsBlocked(moduleResult)) {
@@ -449,9 +522,10 @@ async function liveRun(args) {
           const remainingIndex = MODULE_DEFINITIONS.indexOf(definition);
           for (const rest of MODULE_DEFINITIONS.slice(remainingIndex + 1)) {
             const skipped = {
-              module: rest.key,
+              module: rest.output.slice(0, -5), runId, target: bundle.target,
+              startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
               status: 'skipped',
-              reason: 'blocked_screen_locked',
+              reason: moduleResult.status,
               apps: [],
               transitions: []
             };
@@ -471,54 +545,24 @@ async function liveRun(args) {
   }
 
   bundle.status = fatal ? 'failed' : overallStatus(bundle.modules);
-  bundle.generatedAt = new Date().toISOString();
-  if (fatal) {
-    bundle.limitations.push('Fatal orchestrator error: ' + (fatal.code || 'UNEXPECTED_ERROR') + '.');
-  }
-  const sanitized = lib.sanitizeDeep(bundle);
-  const bundleViolations = lib.findPrivacyViolations(JSON.stringify(sanitized));
-  sanitized.privacyAudit.violations = bundleViolations;
-  const markdown = lib.sanitizeText(buildSummaryMarkdown(sanitized));
-  const markdownViolations = lib.findPrivacyViolations(markdown);
-  if (markdownViolations.length > 0 && sanitized.privacyAudit.violations.length === 0) {
-    sanitized.privacyAudit.violations = markdownViolations;
-  }
-  sanitized.privacyAudit.clean = sanitized.privacyAudit.violations.length === 0;
-
-  const bundleFile = path.join(outputDir, 'audit_bundle.json');
-  const summaryFile = path.join(outputDir, 'audit_summary.md');
-  lib.writeJsonAtomic(bundleFile, sanitized);
-  lib.writeTextAtomic(summaryFile, markdown);
-  console.log(JSON.stringify({
-    event: 'audit-complete',
-    status: sanitized.status,
-    target: sanitized.target,
-    bundle: bundleFile,
-    summary: summaryFile,
-    privacyViolations: sanitized.privacyAudit.violations
-  }));
-  if (fatal && !moduleIsBlocked({ status: sanitized.status })) {
-    throw fatal;
-  }
-  return sanitized;
+  bundle.finishedAt = new Date().toISOString();
+  return publishBundle(bundle, outputDir, 'audit-complete');
 }
 
 async function main(args) {
   if (lib.hasFlag(args, 'dry-run')) {
-    dryRun(args);
-    return;
+    return dryRun(args);
   }
   if (lib.hasFlag(args, 'aggregate-only')) {
-    await aggregateOnly(args);
-    return;
+    return aggregateOnly(args);
   }
-  await liveRun(args);
+  return liveRun(args);
 }
 
 module.exports = { dryRun, aggregateOnly, liveRun, buildSummaryMarkdown, overallStatus, MODULE_DEFINITIONS };
 
 if (require.main === module) {
-  main(process.argv.slice(2)).catch(error => {
+  main(process.argv.slice(2)).then(result => { process.exitCode = lib.exitCodeFor(result); }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;
   });

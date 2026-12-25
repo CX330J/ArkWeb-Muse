@@ -25,7 +25,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_TARGET = '4VF0225729025337';
 const FORBIDDEN_TARGETS = Object.freeze(['127.0.0.1:5555']);
 const OUTPUT_ROOT = 'C:\\Users\\jxy\\.gemini\\antigravity\\brain\\6277c6ca-2a1e-4be6-8bc3-664eb3d4f2e9\\scratch\\device-audit-output';
-const REPO_ROOT = 'F:\\xiangmu\\ArkWeb-Muse';
+const REPO_ROOT = path.resolve(__dirname, '../..');
 
 const APPS = Object.freeze({
   muse: Object.freeze({ id: 'muse', bundle: 'com.muse.arkweb', ability: 'EntryAbility', windowHint: 'arkweb0', label: 'Muse' }),
@@ -33,8 +33,19 @@ const APPS = Object.freeze({
   gemini: Object.freeze({ id: 'gemini', bundle: 'com.arkweb.gemini', ability: 'EntryAbility', windowHint: 'gemini0', label: 'Gemini' })
 });
 const APP_ORDER = Object.freeze(['muse', 'chatgpt', 'gemini']);
+const MUSE_DRAWERS = Object.freeze({
+  diagnostics: { id: 'diagnostics', label: '本地诊断日志', open: /^查看本地诊断日志$/, close: /^收起本地诊断日志$/ },
+  network: { id: 'network-switch', label: '网络切换', open: /^展开网络自动切换规则$/, close: /^收起网络自动切换设置$/ },
+  schedule: { id: 'auto-schedule', label: '自动切换', open: /^自动切换，.*，调整$/, close: /^自动切换，.*，收起$/ },
+  nodes: { id: 'node-list', label: '节点列表', open: /^展开节点列表，共\d+个节点$/, close: /^收起节点列表，共\d+个节点$/ }
+});
 
 const UNAVAILABLE = 'unavailable';
+
+function runtimeAlias(target, runId) {
+  if (!target || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(runId)) throw new AuditError('INVALID_RUN_ID');
+  return 'device-' + crypto.createHmac('sha256', runId).update(String(target)).digest('hex').slice(0, 16);
+}
 
 class AuditError extends Error {
   constructor(code, message, details) {
@@ -104,12 +115,27 @@ function resolveTarget(args) {
   return assertSafeTarget(option(args, 'target', DEFAULT_TARGET));
 }
 
+function assertExternalOutput(root) {
+  let existing = path.resolve(root);
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) throw new AuditError('INVALID_OUTPUT', 'Output volume is unavailable');
+    existing = parent;
+  }
+  let current = fs.realpathSync(existing);
+  for (;;) {
+    if (path.relative(REPO_ROOT, current) === '' || fs.existsSync(path.join(current, '.git'))) {
+      throw new AuditError('OUTPUT_INSIDE_REPO', 'Runtime outputs must stay outside Git worktrees');
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 function resolveOutputRoot(args) {
   const root = path.resolve(option(args, 'output', OUTPUT_ROOT));
-  const repo = path.resolve(REPO_ROOT);
-  if (root === repo || root.startsWith(repo + path.sep)) {
-    throw new AuditError('OUTPUT_INSIDE_REPO', 'Runtime outputs must stay outside the Git repository');
-  }
+  assertExternalOutput(root);
   fs.mkdirSync(root, { recursive: true });
   return root;
 }
@@ -417,19 +443,18 @@ function createHdc(target, dependencies) {
     if (result.timedOut) {
       throw new AuditError('HDC_TIMEOUT', 'Device shell command timed out');
     }
-    if (!settings.allowFailure) {
-      if (result.failed || /\[Fail\]|error: failed to start ability|error: failed|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/i.test(text)) {
-        throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed: ' + sanitizeText(text.split(/\r?\n/)[0] || 'unknown'));
-      }
+    if (settings.allowFailure && parseLockError(text)) return text;
+    if (result.failed || (command.startsWith('rm -f ') && !/^(?:OK)?$/i.test(text.trim())) ||
+        (!settings.allowFailure && /\[Fail\]|^\s*(?:error:|fail(?:ed|ure)?\b)|Error opening file|inaccessible or not found|command not found|Permission denied|No such file or directory/im.test(text))) {
+      throw new AuditError('HDC_SHELL_FAILED', 'Device shell command failed');
     }
     return text;
   }
 
   async function tryShell(command, options) {
     try {
-      const text = await shell(command, Object.assign({ allowFailure: true }, options || {}));
-      const failed = /\[Fail\]|^error:|error: failed|Permission denied|No such file or directory|command not found/i.test(text);
-      return { ok: !failed, text: text, errorCode: failed ? 'SHELL_REPORTED_FAILURE' : null };
+      const text = await shell(command, options);
+      return { ok: true, text, errorCode: null };
     } catch (error) {
       return { ok: false, text: '', errorCode: error && error.code ? error.code : 'SHELL_ERROR' };
     }
@@ -503,6 +528,44 @@ async function getDisplaySize(hdc) {
   return { width: bounds[2] - bounds[0], height: bounds[3] - bounds[1] };
 }
 
+function combinedStatus(results) {
+  const statuses = results.map(item => item?.status);
+  for (const block of ['blocked-cleanup', 'blocked-power', 'blocked-privacy']) {
+    if (statuses.includes(block)) return block;
+  }
+  if (statuses.some(value => /^blocked[_-]/.test(value))) return statuses.find(value => /^blocked[_-]/.test(value));
+  if (statuses.some(value => ['failed', 'completed-with-failures', 'completed-with-findings', 'launch_failed', 'ambiguous_launch',
+    'launch_process_missing', 'layout_unavailable', 'hub-not-opened'].includes(value))) return 'completed-with-failures';
+  return statuses.length && statuses.every(value => value === 'completed') ? 'completed' : 'completed-with-gaps';
+}
+
+function finalStatus(result) {
+  const children = [...(result.results || result.apps || []), ...Object.values(result.modules || {})];
+  const nested = children.filter(item => item && typeof item === 'object').map(item => ({ status: finalStatus(item) }));
+  if (result.cleanup?.failures?.length || /CLEANUP_FAILED/.test(result.errorCode) ||
+      result.failures?.some(item => /CLEANUP_FAILED/.test(item?.code ?? item)) || nested.some(item => item.status === 'blocked-cleanup')) return 'blocked-cleanup';
+  if (result.power && result.power.restored600 !== true) return 'blocked-power';
+  if (result.privacyAudit?.clean === false || result.privacy?.violations?.length) return 'blocked-privacy';
+  const statuses = [{ status: result.status }, ...nested];
+  if (result.power && (!result.power.setmode602 || !result.power.wakeup || result.power.errors?.length)) statuses.push({ status: 'completed-with-gaps' });
+  const faults = faultCount(result);
+  if (result.failures?.length || result.newFaultlogs?.length || result.faults?.newFaultlogs?.length || faults > 0 ||
+      result.diagnostics?.zeroPii === false || (result.status === 'completed' && result.errorCode)) statuses.push({ status: 'failed' });
+  const incomplete = (result.apps || result.results || result.modules) && (!nested.length || nested.length !== children.length);
+  if ((result.faults && faults === UNAVAILABLE) || (result.status === 'completed' && incomplete)) statuses.push({ status: 'completed-with-gaps' });
+  if (result.gaps?.length || result.stressValid === false) statuses.push({ status: 'completed-with-gaps' });
+  return combinedStatus(statuses);
+}
+
+function exitCodeFor(result) {
+  if (result.mode === 'dry-run') return result.passed ? 0 : 1;
+  const status = finalStatus(result);
+  if (status.startsWith('blocked')) return 3;
+  if (status === 'completed-with-failures') return 1;
+  if (result.status === 'interrupted') return 130;
+  return status === 'completed' ? 0 : 2;
+}
+
 async function withStayAwake(target, fn, options) {
   const settings = options || {};
   const hdc = settings.hdc || createHdc(target);
@@ -521,8 +584,8 @@ async function withStayAwake(target, fn, options) {
     const result = await fn({ hdc: hdc, power: power });
     return { result: result, power: power };
   } finally {
-    const restore = await hdc.tryShell('power-shell setmode 600');
-    power.restored600 = restore.ok;
+    const restore = await hdc.tryShell('power-shell setmode 600').catch(() => ({ ok: false, errorCode: 'RESTORE_COMMAND_FAILED' }));
+    power.restored600 = restore.ok === true;
     if (!restore.ok) {
       power.errors.push({ step: 'restore600', errorCode: restore.errorCode });
     }
@@ -537,21 +600,53 @@ function parseLockError(text) {
   return null;
 }
 
-async function startApp(hdc, bundle, ability) {
-  const text = await hdc.shell('aa start -b ' + bundle + ' -a ' + ability, { allowFailure: true });
+function parseLaunch(text, bundle, ability) {
+  const source = String(text || '');
+  const rejected = { ok: false, commandOk: false, timingValid: false, mode: UNAVAILABLE, totalTimeMs: UNAVAILABLE, waitTimeMs: UNAVAILABLE };
   const locked = parseLockError(text);
   if (locked) {
-    return { ok: false, status: locked.status, errorCode: locked.errorCode };
+    return { ...rejected, ...locked };
   }
-  if (/error:|failed/i.test(text)) {
-    const codeMatch = String(text).match(/Error Code:\s*(\d+)/);
-    return {
-      ok: false,
-      status: 'launch_failed',
-      errorCode: codeMatch ? Number(codeMatch[1]) : null
-    };
+  const fields = new Map();
+  for (const line of source.split(/\r?\n/)) {
+    const match = line.trim().match(/^(StartMode|BundleName|AbilityName|TotalTime|WaitTime)\s*:\s*(.*)$/);
+    if (!match) continue;
+    if (fields.has(match[1])) return { ...rejected, status: 'ambiguous_launch' };
+    fields.set(match[1], match[2]);
   }
-  return { ok: true, status: 'launched' };
+  const mode = fields.get('StartMode');
+  const known = mode === 'Cold' || mode === 'Hot';
+  const acknowledged = /^\s*start ability successfully\.?\s*$/im.test(source);
+  if (/error\s*(?:code)?\s*:|\[fail\]|\bfail(?:ed|ure)?\b|does not support/i.test(source) ||
+      (!known && !acknowledged) ||
+      (fields.has('BundleName') && fields.get('BundleName') !== bundle) ||
+      (fields.has('AbilityName') && fields.get('AbilityName') !== ability)) {
+    const code = source.match(/Error Code:\s*(\d+)/i);
+    return { ...rejected, status: 'launch_failed', errorCode: code ? Number(code[1]) : null };
+  }
+  function duration(key) {
+    const match = fields.get(key)?.match(/^(\d+)\s*(?:ms)?$/i);
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : UNAVAILABLE;
+  }
+  const identified = Boolean(bundle && ability && fields.get('BundleName') === bundle && fields.get('AbilityName') === ability);
+  const totalTimeMs = duration('TotalTime');
+  if (!identified || !known || !Number.isFinite(totalTimeMs)) {
+    return { ...rejected, commandOk: acknowledged || (identified && known), status: 'launch_unverified' };
+  }
+  return { ok: true, commandOk: true, timingValid: true, status: 'launched', bundle, ability, mode, totalTimeMs, waitTimeMs: duration('WaitTime') };
+}
+
+function validLaunch(receipt, app) {
+  return Boolean(app?.bundle && app.ability && receipt?.ok === true && receipt.commandOk === true &&
+    receipt.status === 'launched' && receipt.errorCode == null && receipt.timingValid === true && receipt.bundle === app.bundle &&
+    receipt.ability === app.ability && ['Cold', 'Hot'].includes(receipt.mode) &&
+    (receipt.waitTimeMs === UNAVAILABLE || (Number.isSafeInteger(receipt.waitTimeMs) && receipt.waitTimeMs >= 0)) &&
+    Number.isSafeInteger(receipt.totalTimeMs) && receipt.totalTimeMs >= 0);
+}
+
+async function startApp(hdc, bundle, ability) {
+  const text = await hdc.shell('aa start -b ' + bundle + ' -a ' + ability + ' -W', { allowFailure: true });
+  return parseLaunch(text, bundle, ability);
 }
 
 async function pidFor(hdc, bundle) {
@@ -559,8 +654,8 @@ async function pidFor(hdc, bundle) {
   if (!text.ok) {
     return '';
   }
-  const candidates = text.text.trim().split(/\s+/);
-  return candidates.find(value => /^\d+$/.test(value)) || '';
+  const pid = text.text.trim();
+  return /^[1-9]\d*$/.test(pid) ? pid : '';
 }
 
 async function waitForPid(hdc, bundle, timeoutMs) {
@@ -600,13 +695,13 @@ function parseProcStatus(text) {
   const source = String(text || '');
   const number = pattern => {
     const match = source.match(pattern);
-    return match ? Number(match[1]) : null;
+    return match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : null;
   };
   return {
-    rssKb: number(/VmRSS:\s*(\d+)\s*kB/),
-    hwmKb: number(/VmHWM:\s*(\d+)\s*kB/),
-    vmSwapKb: number(/VmSwap:\s*(\d+)\s*kB/),
-    threads: number(/Threads:\s*(\d+)/)
+    rssKb: number(/^VmRSS:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    hwmKb: number(/^VmHWM:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    vmSwapKb: number(/^VmSwap:[ \t]*(\d+)[ \t]*kB[ \t]*$/m),
+    threads: number(/^Threads:[ \t]*(\d+)[ \t]*$/m)
   };
 }
 
@@ -632,7 +727,7 @@ async function sampleMemory(targetOrHdc, pid) {
   const hdc = typeof targetOrHdc === 'string' ? createHdc(targetOrHdc) : targetOrHdc;
   const numericPid = String(pid === undefined || pid === null ? '' : pid).trim();
   const result = {
-    pid: /^\d+$/.test(numericPid) ? Number(numericPid) : UNAVAILABLE,
+    pid: /^[1-9]\d*$/.test(numericPid) ? Number(numericPid) : UNAVAILABLE,
     sampledAt: new Date().toISOString(),
     rssKb: UNAVAILABLE,
     hwmKb: UNAVAILABLE,
@@ -641,7 +736,7 @@ async function sampleMemory(targetOrHdc, pid) {
     pssTotalKb: UNAVAILABLE,
     source: 'hidumper --mem <pid> and /proc/<pid>/status'
   };
-  if (!/^\d+$/.test(numericPid)) {
+  if (result.pid === UNAVAILABLE) {
     result.reason = 'invalid-pid';
     return result;
   }
@@ -802,14 +897,41 @@ async function sampleFrameMetrics(targetOrHdc, bundle, options) {
   return result;
 }
 
-function parseTraceTimestamp(line) {
-  const match = line.match(/\s(\d+\.\d+):\s+(?:tracing_mark_write|print):/);
-  return match ? Number(match[1]) : null;
+function traceClosed(text, remote) {
+  if (typeof text !== 'string' || /\b(?:fail(?:ed|ure)?|errors?|denied|unable|invalid)\b/i.test(text)) return false;
+  const lines = text.split(/\r?\n/).map(line => line.trim().replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d\s+/, ''));
+  const outputs = lines.filter(line => /\boutput\s*:/i.test(line));
+  return lines.filter(line => /^Trace Closed\.?$/i.test(line)).length === 1 &&
+    (!outputs.length || (outputs.length === 1 && outputs[0].replace(/^trace read done,\s*output:\s*/i, '') === remote));
+}
+
+function bufferTimestampUs(line, targetPid) {
+  if (!line.includes('H:NativeWindowFlushBuffer')) return null;
+  const match = line.match(/(?:^|\s)(\d+)\.(\d{1,6}):\s+(?:tracing_mark_write|print):\s*B\|([1-9]\d*)\|H:NativeWindowFlushBuffer[ \t]*$/);
+  if (!match || match[3] !== targetPid) return null;
+  const stamp = Number(match[1]) * 1000000 + Number(match[2].padEnd(6, '0'));
+  return Number.isSafeInteger(stamp) ? stamp : null;
+}
+
+function bufferTimestamp(line, targetPid) {
+  const stamp = bufferTimestampUs(line, targetPid);
+  return stamp === null ? null : stamp / 1000000;
+}
+
+function frameSeries(stampsUs) {
+  const unique = [...new Set(stampsUs.filter(value => Number.isSafeInteger(value) && value >= 0))].sort((left, right) => left - right);
+  const intervals = unique.slice(1).map((value, index) => (value - unique[index]) / 1000);
+  const durationUs = unique.length > 1 ? unique.at(-1) - unique[0] : 0;
+  const rate = durationUs >= 1000 ? intervals.length * 1000000 / durationUs : null;
+  return { unique, intervals, durationUs, rate };
 }
 
 function summarizeIntervals(stampsMs, sourceDescription) {
-  const unique = [...new Set(stampsMs)].sort((a, b) => a - b);
-  const intervals = unique.slice(1).map((value, index) => value - unique[index]);
+  return summarizeMicroseconds(numericValues(stampsMs).map(value => Math.round(value * 1000)), sourceDescription);
+}
+
+function summarizeMicroseconds(stampsUs, sourceDescription) {
+  const { unique, intervals, durationUs, rate } = frameSeries(stampsUs);
   if (unique.length < 2 || intervals.length === 0) {
     return {
       available: false,
@@ -824,30 +946,28 @@ function summarizeIntervals(stampsMs, sourceDescription) {
     };
   }
   const start = unique[0];
-  const end = unique[unique.length - 1];
   // One-second buckets give a genuine median FPS rather than a single average.
   const buckets = new Map();
   for (const stamp of unique) {
-    const bucket = Math.floor((stamp - start) / 1000);
+    const bucket = Math.floor((stamp - start) / 1000000);
     buckets.set(bucket, (buckets.get(bucket) || 0) + 1);
   }
-  const fullBucketCount = Math.max(0, Math.floor((end - start) / 1000) - 1);
+  const fullBucketCount = Math.floor(durationUs / 1000000);
   const bucketFps = [];
-  for (const [bucket, count] of buckets.entries()) {
-    if (bucket === 0 && fullBucketCount > 0) continue;
-    if (bucket >= fullBucketCount + 1) continue;
-    bucketFps.push(count);
+  if (fullBucketCount <= 86400) {
+    for (let index = 0; index < fullBucketCount; index++) bucketFps.push(buckets.get(index) || 0);
   }
   return {
     available: true,
     source: sourceDescription,
     frames: unique.length,
-    durationMs: Math.round(end - start),
-    medianFps: bucketFps.length > 0 ? median(bucketFps) : Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
-    overallFps: Math.round((unique.length - 1) * 1000 / Math.max(1, end - start) * 100) / 100,
+    durationMs: durationUs / 1000,
+    fullBucketCount,
+    medianFps: bucketFps.length > 0 ? median(bucketFps) : UNAVAILABLE,
+    overallFps: rate === null ? UNAVAILABLE : Math.round(rate * 100) / 100,
     p95FrameMs: Math.round(percentile(intervals, 0.95) * 100) / 100,
     p99FrameMs: Math.round(percentile(intervals, 0.99) * 100) / 100,
-    maxFrameMs: Math.round(Math.max(...intervals) * 100) / 100,
+    maxFrameMs: Math.round(intervals.reduce((peak, value) => Math.max(peak, value), 0) * 100) / 100,
     longFrameCountOver50ms: intervals.filter(value => value > 50).length,
     longFrameCountOver33ms: intervals.filter(value => value > 33.34).length,
     droppedFrames: UNAVAILABLE,
@@ -862,11 +982,10 @@ function parseFrameTraceText(text, pid, sourceDescription) {
   }
   const stamps = [];
   for (const line of String(text || '').split(/\r?\n/)) {
-    if (!line.includes('B|' + targetPid + '|') || !line.includes('H:NativeWindowFlushBuffer')) continue;
-    const stamp = parseTraceTimestamp(line);
-    if (stamp !== null) stamps.push(stamp * 1000);
+    const stamp = bufferTimestampUs(line, targetPid);
+    if (stamp !== null) stamps.push(stamp);
   }
-  return summarizeIntervals(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
+  return summarizeMicroseconds(stamps, sourceDescription || 'main app process NativeWindowFlushBuffer submissions during scripted motion; not display FPS');
 }
 
 function parseFrameTraceFile(file, pid) {
@@ -884,11 +1003,11 @@ function parseFaultList(text) {
   const entries = [];
   for (const raw of String(text || '').split(/\r?\n/)) {
     const name = raw.trim();
-    if (!/^[a-z]+-[A-Za-z0-9_.]+-\d{5,}-\d{8,}\.log$/i.test(name)) continue;
+    if (!/^[a-z]+-[A-Za-z0-9_.]+-\d+-\d{8,}\.log$/i.test(name)) continue;
     const type = FAULT_TYPES.find(item => name.startsWith(item + '-'));
     if (!type) continue;
-    const bundle = Object.keys(APPS).map(key => APPS[key].bundle).find(item => name.includes(item)) || null;
-    entries.push({ name: name, type: type, bundle: bundle || 'other' });
+    const bundle = Object.values(APPS).find(app => app.bundle === name.split('-')[1])?.bundle;
+    entries.push({ name: 'fault-' + crypto.createHash('sha256').update(name).digest('hex').slice(0, 16), type, bundle: bundle || 'other' });
   }
   return entries;
 }
@@ -908,14 +1027,18 @@ async function snapshotFaultlogs(targetOrHdc) {
   const direct = await hdc.tryShell('ls /data/log/faultlog/faultlogger');
   if (direct.ok && direct.text.trim()) {
     result.directPathAccess = 'available';
-    const names = direct.text.split(/\r?\n/).map(line => line.trim()).filter(name => /^[A-Za-z0-9_.-]+\.log$/.test(name));
+    const names = direct.text.trim().split(/\s+/);
     const entries = parseFaultList(names.join('\n'));
-    result.supported = true;
-    result.totalEntries = names.length;
-    result.entries = entries.filter(entry => entry.bundle !== 'other');
-    return result;
+    if (entries.length === names.length) {
+      result.source = 'faultlogger-directory';
+      result.supported = true;
+      result.totalEntries = names.length;
+      result.entries = entries.filter(entry => entry.bundle !== 'other');
+      return result;
+    }
+  } else {
+    result.directPathAccess = direct.ok ? 'empty' : 'permission-denied';
   }
-  result.directPathAccess = direct.ok ? 'empty' : 'permission-denied';
   const dump = await hdc.tryShell('hidumper -s 1201 -a "-p Faultlogger -LogSuffixWithMs"', { timeout: 30000 });
   if (!dump.ok) {
     result.reason = 'faultlogger-unavailable';
@@ -923,15 +1046,27 @@ async function snapshotFaultlogs(targetOrHdc) {
   }
   const entries = parseFaultList(dump.text);
   const allNames = String(dump.text || '').split(/\r?\n/).filter(line => /\.log\s*$/.test(line.trim()));
-  result.supported = entries.length > 0 || allNames.length > 0;
-  result.totalEntries = allNames.length;
+  result.supported = entries.length > 0 && entries.length === allNames.length;
+  if (!result.supported) {
+    result.reason = 'faultlogger-list-unverified';
+    return result;
+  }
+  result.totalEntries = entries.length;
   result.entries = entries.filter(entry => entry.bundle !== 'other');
   return result;
 }
 
 function newFaultlogs(before, after, bundle) {
-  const known = new Set(((before && before.entries) || []).map(entry => entry.name));
-  return ((after && after.entries) || []).filter(entry => entry.bundle === bundle && !known.has(entry.name));
+  if (!before?.source || before.source !== after?.source || ![before, after].every(snapshot =>
+    snapshot.supported === true && Array.isArray(snapshot.entries) && Number.isSafeInteger(snapshot.totalEntries) &&
+    snapshot.totalEntries >= snapshot.entries.length && snapshot.entries.every(entry => entry?.name && entry.bundle))) return null;
+  const known = new Set(before.entries.map(entry => entry.name));
+  return after.entries.filter(entry => entry.bundle === bundle && !known.has(entry.name));
+}
+
+function faultCount(record) {
+  if (!record.faults || !record.bundle) return UNAVAILABLE;
+  return newFaultlogs(record.faults.before, record.faults.after, record.bundle)?.length ?? UNAVAILABLE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -940,10 +1075,10 @@ function newFaultlogs(before, after, bundle) {
 
 function boundsOf(attributes) {
   const raw = String((attributes && attributes.bounds) || '');
-  const match = raw.match(/\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/);
+  const match = raw.match(/^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/);
   if (!match) return null;
   const values = match.slice(1).map(Number);
-  if (values[2] <= values[0] || values[3] <= values[1]) return null;
+  if (!values.every(Number.isSafeInteger) || values[2] <= values[0] || values[3] <= values[1]) return null;
   return values;
 }
 
@@ -954,8 +1089,7 @@ function centerOf(attributes) {
 }
 
 function isVisible(attributes) {
-  return String((attributes && attributes.visible) || '') !== 'false' &&
-    String((attributes && attributes.enabled) || '') !== 'false';
+  return String(attributes?.visible) !== 'false' && String(attributes?.enabled) !== 'false';
 }
 
 function textOf(attributes) {
@@ -967,30 +1101,37 @@ function textOf(attributes) {
   return values;
 }
 
+async function removeRemote(hdc, remote, code) {
+  try {
+    const response = await hdc.tryShell('rm -f ' + remote);
+    if (response?.ok === true && /^(?:OK)?$/i.test((response.text ?? '').trim())) return;
+  } catch {
+    throw new AuditError(code);
+  }
+  throw new AuditError(code);
+}
+
 async function safeDumpLayout(hdc, bundle) {
-  const remote = '/data/local/tmp/muse-audit-layout.json';
+  const remote = '/data/local/tmp/muse-audit-' + crypto.randomUUID() + '.json';
   const command = bundle && /^[A-Za-z0-9_.]+$/.test(bundle)
     ? 'uitest dumpLayout -b ' + bundle + ' -p ' + remote
     : 'uitest dumpLayout -p ' + remote;
-  const dump = await hdc.tryShell(command, { timeout: 45000 });
-  if (!dump.ok) {
-    return { root: null, errorCode: 'DUMP_LAYOUT_FAILED' };
-  }
-  const raw = await hdc.tryShell('cat ' + remote, { timeout: 30000 });
-  await hdc.tryShell('rm -f ' + remote);
-  if (!raw.ok || !raw.text.trim()) {
-    return { root: null, errorCode: 'DUMP_LAYOUT_EMPTY' };
-  }
   try {
+    const dump = await hdc.tryShell(command, { timeout: 45000 });
+    if (!dump.ok) return { root: null, errorCode: 'DUMP_LAYOUT_FAILED' };
+    const raw = await hdc.tryShell('cat ' + remote, { timeout: 30000 });
+    if (!raw.ok || !raw.text.trim()) return { root: null, errorCode: 'DUMP_LAYOUT_EMPTY' };
     return { root: JSON.parse(raw.text), errorCode: null };
   } catch (error) {
     return { root: null, errorCode: 'DUMP_LAYOUT_PARSE_FAILED' };
+  } finally {
+    await removeRemote(hdc, remote, 'REMOTE_LAYOUT_CLEANUP_FAILED');
   }
 }
 
 function walkLayout(root) {
   const entries = [];
-  function visit(node, depth, inWeb, webRootIndex) {
+  function visit(node, depth, inWeb, parentVisible) {
     if (!node || typeof node !== 'object') return;
     const attributes = node.attributes || {};
     const type = String(attributes.type || '');
@@ -1000,16 +1141,67 @@ function walkLayout(root) {
       attributes: attributes,
       depth: depth,
       inWeb: inWeb || isWebRoot,
-      isWebRoot: isWebRoot
+      isWebRoot: isWebRoot,
+      visible: parentVisible && isVisible(attributes)
     };
     entries.push(entry);
-    const nextWebRoot = isWebRoot ? entries.length - 1 : webRootIndex;
     for (const child of node.children || []) {
-      visit(child, depth + 1, entry.inWeb, nextWebRoot);
+      visit(child, depth + 1, entry.inWeb, entry.visible);
     }
   }
-  visit(root, 0, false, -1);
+  visit(root, 0, false, true);
   return entries;
+}
+
+function scrollSurface(root) {
+  if (!root) return { state: 'layout-unavailable' };
+  const visible = findNodes(root, () => true);
+  const native = visible.filter(entry => !entry.inWeb);
+  const hasLabel = pattern => native.some(entry => textOf(entry.attributes).some(label => pattern.test(label)));
+  if (hasLabel(/^(正在连接代理|代理不可用|重试连接代理|打开代理设置|代理设置)/)) return { state: 'proxy-gate' };
+  if (hasLabel(/^(正在加载网页|网页加载失败|多开账号|代理网络|高级代理|返回多开账号)/)) return { state: 'native-overlay' };
+  const surfaces = visible.filter(entry => entry.isWebRoot);
+  if (surfaces.length !== 1) return { state: 'web-surface-unconfirmed' };
+  const web = visible.filter(entry => entry.inWeb);
+  if (web.some(entry => textOf(entry.attributes).some(value => /^(登录|忘记密码[？?]?|注册|sign in|log in|forgot\s+pass(?:word)[?]?)$/i.test(value)))) {
+    return { state: 'authentication-page' };
+  }
+  if (!web.some(entry => String(entry.attributes.scrollable) === 'true') ||
+      web.filter(entry => !entry.isWebRoot && textOf(entry.attributes).length).length < 2) return { state: 'scrollability-unconfirmed' };
+  const [left, top, right, bottom] = boundsOf(surfaces[0].attributes);
+  const viewport = boundsOf(root.attributes);
+  if (!viewport || left < 0 || top < 0 || left < viewport[0] || top < viewport[1] ||
+      right > viewport[2] || bottom > viewport[3] || bottom - top < 320) return { state: 'web-bounds-invalid' };
+  return { state: 'scrollable-web', centerX: (left + right) / 2, top, height: bottom - top };
+}
+
+function conversationSurface(root) {
+  const surface = scrollSurface(root);
+  if (surface.state !== 'scrollable-web') return { surface };
+  const logs = findNodes(root, entry => entry.inWeb && entry.attributes.role === 'log');
+  const rejected = { surface: { state: 'conversation-unverified' } };
+  if (logs.length !== 1 || String(logs[0].attributes.scrollable) !== 'true') return rejected;
+  const { node, attributes } = logs[0];
+  const session = attributes.conversationId ?? attributes['data-conversation-id'];
+  if (typeof session !== 'string' || !session.trim()) return rejected;
+  const [left, top, right, bottom] = boundsOf(attributes);
+  const web = findNodes(root, entry => entry.isWebRoot)[0];
+  const webBounds = boundsOf(web.attributes);
+  if (top < surface.top || bottom > surface.top + surface.height || bottom - top < 320 || left < webBounds[0] ||
+      right > webBounds[2]) return rejected;
+  const entries = walkLayout(node).filter(entry => entry.visible && entry.node !== node);
+  const turns = entries.filter(entry => /^(user|assistant)$/.test(entry.attributes.messageRole ?? entry.attributes['data-message-role']));
+  if (!turns.length) return rejected;
+  const kinds = new Set(entries.map(entry => String(entry.attributes.tag || entry.attributes.type || '').toLowerCase()));
+  const count = pattern => entries.filter(entry => pattern.test(entry.attributes.tag || entry.attributes.type)).length;
+  const mixedContent = turns.length >= 20 && count(/^(p|pre|text)$/i) >= 20 && count(/^(image|img)$/i) >= 4 &&
+    (kinds.has('video') || kinds.has('gif')) && count(/^(li|listitem)$/i) >= 10;
+  const metric = value => /^\d+(?:\.\d+)?$/.test(String(value)) && Number.isFinite(Number(value)) ? Number(value) : NaN;
+  const position = metric(attributes.scrollTop);
+  const height = metric(attributes.clientHeight);
+  const limit = metric(attributes.scrollHeight) - height;
+  if (!(height > 0 && limit >= 5 * height && position >= 0 && position <= limit)) return rejected;
+  return { surface: { state: surface.state, centerX: (left + right) / 2, top, height: bottom - top }, session, mixedContent, position, limit };
 }
 
 function webSubtreeStats(node) {
@@ -1043,6 +1235,7 @@ function summarizeLayout(root, options) {
   const nativeEntries = [];
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
+    if (!entry.visible) continue;
     if (entry.isWebRoot) {
       webSubtrees.push(webSubtreeStats(entry.node));
     } else if (!entry.inWeb) {
@@ -1166,16 +1359,20 @@ function findNodes(rootOrSummary, predicate) {
     throw new AuditError('RAW_LAYOUT_REQUIRED', 'findNodes needs the raw layout root, not a summary');
   }
   const entries = walkLayout(rootOrSummary);
+  const viewport = boundsOf(rootOrSummary?.attributes);
   return entries.filter(entry => {
-    if (!isVisible(entry.attributes)) return false;
-    if (!boundsOf(entry.attributes)) return false;
+    if (!entry.visible) return false;
+    const center = centerOf(entry.attributes);
+    if (!center || center[0] < 0 || center[1] < 0) return false;
+    if (viewport && (center[0] < viewport[0] || center[1] < viewport[1] ||
+        center[0] >= viewport[2] || center[1] >= viewport[3])) return false;
     return predicate(entry);
   });
 }
 
 function findNodeByText(root, matcher) {
   const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
-  const entries = findNodes(root, entry => textOf(entry.attributes).some(test));
+  const entries = findNodes(root, entry => !entry.inWeb && textOf(entry.attributes).some(test));
   // Prefer the smallest visible box: the text leaf keeps the tap inside a row.
   entries.sort((a, b) => {
     const areaA = (boundsOf(a.attributes)[2] - boundsOf(a.attributes)[0]) * (boundsOf(a.attributes)[3] - boundsOf(a.attributes)[1]);
@@ -1185,9 +1382,29 @@ function findNodeByText(root, matcher) {
   return entries.length > 0 ? entries[0] : null;
 }
 
+async function checkDrawer(header, node, root, toggle) {
+  const result = { id: header.id, label: header.label, status: 'header-not-found', stateChanged: false };
+  if (!node) return result;
+  const find = matcher => findNodeByText(root(), matcher);
+  const wasOpen = Boolean(find(header.close));
+  const next = wasOpen ? header.open : header.close;
+  const original = wasOpen ? header.close : header.open;
+  result.status = 'state-not-confirmed';
+  if (find(next) || !find(original)) return result;
+  const first = await toggle(node, !wasOpen);
+  result.tapToSettleMs = first.tapToSettleMs;
+  result.initiallyExpanded = wasOpen;
+  const inverse = find(next);
+  if (!inverse || find(original)) return result;
+  const second = await toggle(inverse, wasOpen);
+  result.stateChanged = Boolean(first.status === 'settled' && second.status === 'settled' && find(original) && !find(next));
+  if (result.stateChanged) result.status = 'exercised';
+  return result;
+}
+
 function findAllNodesByText(root, matcher) {
   const test = typeof matcher === 'function' ? matcher : value => matcher instanceof RegExp ? matcher.test(value) : value === matcher;
-  return findNodes(root, entry => textOf(entry.attributes).some(test));
+  return findNodes(root, entry => !entry.inWeb && textOf(entry.attributes).some(test));
 }
 
 /** Find the floating capsule. Some builds expose only the badge glyph. */
@@ -1262,18 +1479,17 @@ async function fling(hdc, fromX, fromY, toX, toY, velocity, stepLength) {
 }
 
 async function captureSnapshot(hdc, remoteName, localFile) {
+  if (!/^[a-zA-Z0-9_-]+\.jpeg$/.test(remoteName)) throw new AuditError('INVALID_SNAPSHOT_NAME');
   const remote = '/data/local/tmp/' + remoteName;
-  const shot = await hdc.tryShell('snapshot_display -f ' + remote, { timeout: 30000 });
-  if (!shot.ok) {
-    return { ok: false, errorCode: 'SNAPSHOT_DISPLAY_FAILED' };
-  }
   try {
+    const shot = await hdc.tryShell('snapshot_display -f ' + remote, { timeout: 30000 });
+    if (!shot.ok) return { ok: false, errorCode: 'SNAPSHOT_DISPLAY_FAILED' };
     await hdc.receive(remote, localFile, { timeout: 60000 });
     return { ok: true, file: localFile };
   } catch (error) {
     return { ok: false, errorCode: error && error.code ? error.code : 'SNAPSHOT_RECV_FAILED' };
   } finally {
-    await hdc.tryShell('rm -f ' + remote);
+    await removeRemote(hdc, remote, 'REMOTE_FRAME_CLEANUP_FAILED');
   }
 }
 
@@ -1328,6 +1544,17 @@ async function analyzeImages(files) {
   }
 }
 
+function plausibleLuma(item) {
+  if (!item) return false;
+  const { nearWhiteRatio: white, nearBlackRatio: black, meanLuma: mean, lumaStd: deviation } = item;
+  if (![white, black, mean, deviation].every(Number.isFinite) || white < 0 || white > 1 || black < 0 || black > 1 ||
+      white + black > 1.0001 || mean < 0 || mean > 255 || deviation < 0 || deviation > 127.5) return false;
+  const middle = Math.max(0, 1 - white - black);
+  const roundingAllowance = 0.02;
+  return mean + roundingAllowance >= 245 * white + 11 * middle &&
+    mean - roundingAllowance <= 255 * white + 244 * middle + 10 * black;
+}
+
 function evaluateTransitionFrames(frames, analysis) {
   const output = {
     available: Boolean(analysis && analysis.available),
@@ -1337,7 +1564,10 @@ function evaluateTransitionFrames(frames, analysis) {
     visualSettleMs: UNAVAILABLE,
     frameSamples: []
   };
-  if (!analysis || !analysis.available) {
+  if (analysis?.available !== true || !frames.length || !Array.isArray(analysis.frames) || analysis.frames.length !== frames.length ||
+      frames.some((frame, index) => !Number.isSafeInteger(frame?.atMs) || frame.atMs < 0 || (index && frame.atMs <= frames[index - 1].atMs)) ||
+      !analysis.frames.every(plausibleLuma)) {
+    output.available = false;
     output.reason = (analysis && analysis.reason) || 'image-analysis-unavailable';
     return output;
   }
@@ -1385,41 +1615,43 @@ function evaluateTransitionFrames(frames, analysis) {
   return output;
 }
 
-function deleteFilesQuietly(files) {
+function cleanupFrames(files) {
+  let failed = false;
   for (const file of files || []) {
-    try { fs.unlinkSync(file); } catch (error) { /* ignore */ }
+    try { fs.rmSync(file, { force: true }); } catch { failed = true; }
   }
+  if (failed) throw new AuditError('LOCAL_FRAME_CLEANUP_FAILED');
 }
 
 /* ------------------------------------------------------------------ */
 /* Transition capture                                                  */
 /* ------------------------------------------------------------------ */
 
+const FRAME_TIMES = Object.freeze([120, 340, 700, 1300]);
+
 async function captureVisualTransition(hdc, options) {
   const settings = options || {};
-  const targetTimes = settings.sampleTimesMs || [120, 340, 700, 1300];
+  const targetTimes = settings.sampleTimesMs || FRAME_TIMES;
+  assertExternalOutput(settings.tmpDir);
   const tmpDir = ensureDir(settings.tmpDir);
+  const prefix = 'muse-audit-' + crypto.randomUUID();
   const frameRecords = [];
   const files = [];
-  for (let index = 0; index < targetTimes.length; index += 1) {
-    const at = targetTimes[index];
-    const elapsed = Date.now() - settings.tapAtMs;
-    if (elapsed < at) {
-      await wait(at - elapsed);
-    }
-    const file = path.join(tmpDir, 'frame-' + String(index).padStart(3, '0') + '.jpeg');
-    const captured = await captureSnapshot(hdc, 'muse-audit-frame-' + index + '.jpeg', file);
-    if (captured.ok) {
+  try {
+    for (let index = 0; index < targetTimes.length; index += 1) {
+      const elapsed = Date.now() - settings.tapAtMs;
+      if (elapsed < targetTimes[index]) await wait(targetTimes[index] - elapsed);
+      const name = prefix + '-' + index + '.jpeg';
+      const file = path.join(tmpDir, name);
       files.push(file);
+      const captured = await captureSnapshot(hdc, name, file);
+      if (!captured.ok) return evaluateTransitionFrames(frameRecords, { available: false, reason: captured.errorCode });
       frameRecords.push({ file: file, atMs: Date.now() - settings.tapAtMs });
     }
+    return evaluateTransitionFrames(frameRecords, await analyzeImages(files));
+  } finally {
+    if (!settings.keepFrames) cleanupFrames(files);
   }
-  const analysis = await analyzeImages(files);
-  const evaluated = evaluateTransitionFrames(frameRecords, analysis);
-  if (!settings.keepFrames) {
-    deleteFilesQuietly(files);
-  }
-  return evaluated;
 }
 
 module.exports = {
@@ -1429,7 +1661,10 @@ module.exports = {
   REPO_ROOT,
   APPS,
   APP_ORDER,
+  MUSE_DRAWERS,
+  FRAME_TIMES,
   UNAVAILABLE,
+  runtimeAlias,
   AuditError,
   wait,
   option,
@@ -1439,6 +1674,7 @@ module.exports = {
   numericValues,
   assertSafeTarget,
   resolveTarget,
+  assertExternalOutput,
   resolveOutputRoot,
   ensureDir,
   writeJsonAtomic,
@@ -1455,7 +1691,12 @@ module.exports = {
   getDeviceInfo,
   getDisplaySize,
   withStayAwake,
+  combinedStatus,
+  finalStatus,
+  exitCodeFor,
   parseLockError,
+  parseLaunch,
+  validLaunch,
   startApp,
   pidFor,
   waitForPid,
@@ -1469,15 +1710,23 @@ module.exports = {
   findWindowName,
   sampleFrameMetrics,
   parseFrameTraceText,
+  bufferTimestamp,
+  bufferTimestampUs,
+  traceClosed,
+  frameSeries,
   parseFrameTraceFile,
   summarizeIntervals,
   snapshotFaultlogs,
   newFaultlogs,
+  faultCount,
   boundsOf,
   centerOf,
   isVisible,
   textOf,
   safeDumpLayout,
+  removeRemote,
+  scrollSurface,
+  conversationSurface,
   walkLayout,
   summarizeLayout,
   layoutContainsLabel,
@@ -1487,6 +1736,7 @@ module.exports = {
   findNodes,
   findNodeByText,
   findAllNodesByText,
+  checkDrawer,
   findCapsuleNode,
   doubleTapCapsule,
   findRowAction,
@@ -1497,6 +1747,5 @@ module.exports = {
   captureSnapshot,
   analyzeImages,
   evaluateTransitionFrames,
-  deleteFilesQuietly,
   captureVisualTransition
 };
