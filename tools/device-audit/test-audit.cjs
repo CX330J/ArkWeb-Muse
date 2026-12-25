@@ -357,7 +357,8 @@ test('offline orchestrator binds run, device, times and module identity; replay 
     context.mock.method(module, 'run', async options => ({ module: module.id, target: options.target, status: 'completed',
       privacy: { screenshotsRetained: false, rawTracesRetained: false },
       ...(definition.key === 'museSettings' ? { app: 'muse', bundle, transitions: [{ visualFrameCount: 4,
-        visualFrameSamples: [{}, {}, {}, {}], blankOrWhiteFlashFrames: 0 }] } : {
+        visualFrameSamples: lib.FRAME_TIMES.map((atMs, index) => ({ atMs, index, meanLuma: 110, lumaStd: 25,
+          nearWhiteRatio: 0.2, nearBlackRatio: 0.1 })), blankOrWhiteFlashFrames: 0 }] } : {
         apps: lib.APP_ORDER.map(app => ({ app, bundle: lib.APPS[app].bundle, status: 'completed',
           stressValid: true, nativeCollectionValid: true, businessLoadValid: true })) }) }));
   }

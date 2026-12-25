@@ -49,9 +49,13 @@ function webAnchors(root) {
 function summarizeResult(result) {
   const transitions = result.transitions || [];
   const expectedFrames = transitions.length * lib.FRAME_TIMES.length;
-  const valid = transitions.filter(item => item.visualFrameCount === lib.FRAME_TIMES.length &&
-    item.visualFrameSamples?.length === item.visualFrameCount && Number.isInteger(item.blankOrWhiteFlashFrames) &&
-    item.blankOrWhiteFlashFrames >= 0 && item.blankOrWhiteFlashFrames <= item.visualFrameCount);
+  const valid = transitions.filter(item => {
+    const samples = item.visualFrameSamples;
+    if (item.visualFrameCount !== lib.FRAME_TIMES.length || !Array.isArray(samples) || samples.length !== item.visualFrameCount ||
+        !Number.isInteger(item.blankOrWhiteFlashFrames) || samples.some((sample, index) => sample?.index !== index)) return false;
+    const replay = lib.evaluateTransitionFrames(samples, { available: true, frames: samples });
+    return replay.available && replay.blankOrWhiteFlashFrames === item.blankOrWhiteFlashFrames;
+  });
   const blanks = valid.map(item => item.blankOrWhiteFlashFrames);
   const analyzedFrames = valid.length * lib.FRAME_TIMES.length;
   const jumps = lib.numericValues(transitions.map(item => item.boundsJumpCount));

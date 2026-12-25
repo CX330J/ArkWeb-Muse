@@ -23,16 +23,33 @@ test('native targets never match chat text, hidden descendants, disabled or offs
   assert.equal(lib.findNodeByText(root, '代理网络').node, action);
 });
 
+function measuredFrames() {
+  return lib.FRAME_TIMES.map((atMs, index) => ({ index, atMs, meanLuma: 100, lumaStd: 30, nearWhiteRatio: 0.1, nearBlackRatio: 0.1 }));
+}
+
 test('missing image and geometry checks are not zero incidents', () => {
   const summary = settings.summarizeResult({ transitions: [{}], controls: [{ status: 'header-not-found' }] });
   assert.equal(summary.blankOrWhiteFlashFramesTotal, lib.UNAVAILABLE);
   assert.equal(summary.boundsJumpTotal, lib.UNAVAILABLE);
   assert.equal(summary.controlsExercised, 0);
-  const measured = { visualFrameCount: 4, visualFrameSamples: [{}, {}, {}, {}], blankOrWhiteFlashFrames: 0 };
+  const measured = { visualFrameCount: 4, visualFrameSamples: measuredFrames(), blankOrWhiteFlashFrames: 0 };
   const partial = settings.summarizeResult({ transitions: [measured, { blankOrWhiteFlashFrames: 0 }] });
   assert.equal(partial.blankOrWhiteFlashFramesTotal, lib.UNAVAILABLE);
   assert.deepEqual([partial.analyzedFrames, partial.expectedFrames, partial.missingFrames, partial.visualChecksMissing], [4, 8, 4, 1]);
   assert.equal(settings.summarizeResult({ transitions: [measured] }).blankOrWhiteFlashFramesTotal, 0);
+});
+
+test('replay rejects placeholders, out-of-order samples, invalid ratios and understated white flashes', () => {
+  const frames = measuredFrames();
+  const count = (samples, blanks = 0) => settings.summarizeResult({ transitions: [{ visualFrameCount: 4,
+    visualFrameSamples: samples, blankOrWhiteFlashFrames: blanks }] }).blankOrWhiteFlashFramesTotal;
+  for (const invalid of [null, {}, frames[2], { ...frames[1], atMs: frames[0].atMs }, { ...frames[1], nearBlackRatio: -1 },
+    { ...frames[1], nearWhiteRatio: 1.2 }, { ...frames[1], lumaStd: NaN }]) {
+    assert.equal(count(frames.with(1, invalid)), lib.UNAVAILABLE);
+  }
+  const flash = frames.with(1, { ...frames[1], meanLuma: 255, lumaStd: 0, nearWhiteRatio: 1, nearBlackRatio: 0 });
+  assert.equal(count(flash), lib.UNAVAILABLE);
+  assert.equal(count(flash, 1), 1);
 });
 
 async function replay(context, problem = '') {
@@ -68,7 +85,7 @@ async function replay(context, problem = '') {
   context.mock.method(lib, 'snapshotFaultlogs', async () => ({ supported: true, source: 'fixture', totalEntries: 0, entries: [] }));
   context.mock.method(lib, 'safeDumpLayout', async () => ({ root: layout() }));
   context.mock.method(lib, 'captureVisualTransition', async () => ({ blankOrWhiteFlashFrames: 0, frameCount: 4,
-    frameSamples: [{}, {}, {}, {}], visualSettleMs: lib.UNAVAILABLE }));
+    frameSamples: measuredFrames(), visualSettleMs: lib.UNAVAILABLE }));
   context.mock.method(lib, 'doubleTapCapsule', async () => { page = 'accounts'; return { ok: true, tapAt: clock }; });
   context.mock.method(lib, 'inputKey', async () => { backs++; if (problem !== 'back') depth--; });
   context.mock.method(lib, 'clickNode', async (hdc, entry) => {

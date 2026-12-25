@@ -1522,8 +1522,11 @@ function evaluateTransitionFrames(frames, analysis) {
     visualSettleMs: UNAVAILABLE,
     frameSamples: []
   };
-  if (!analysis?.available || !frames.length || analysis.frames?.length !== frames.length ||
-      analysis.frames.some(item => ![item?.nearWhiteRatio, item?.nearBlackRatio, item?.lumaStd].every(Number.isFinite))) {
+  if (analysis?.available !== true || !frames.length || !Array.isArray(analysis.frames) || analysis.frames.length !== frames.length ||
+      frames.some((frame, index) => !Number.isSafeInteger(frame?.atMs) || frame.atMs < 0 || (index && frame.atMs <= frames[index - 1].atMs)) ||
+      analysis.frames.some(item => ![item?.nearWhiteRatio, item?.nearBlackRatio, item?.lumaStd, item?.meanLuma].every(Number.isFinite) ||
+        item.nearWhiteRatio < 0 || item.nearBlackRatio < 0 || item.nearWhiteRatio + item.nearBlackRatio > 1.0001 ||
+        item.lumaStd < 0 || item.lumaStd > 127.5 || item.meanLuma < 0 || item.meanLuma > 255)) {
     output.available = false;
     output.reason = (analysis && analysis.reason) || 'image-analysis-unavailable';
     return output;
