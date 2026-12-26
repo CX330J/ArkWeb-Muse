@@ -30,8 +30,11 @@ async function run() {
     const f = fixture({ crossBearer: true, realHead: { A: [180, 204] }, delays: { B: [700, 40], C: [800, 70] } });
     await flush();
     assert.deepEqual(f.writes, [['A', 0]], 'primary route proof starts at t=0');
-    assert.deepEqual(f.probes, [], 'a fast primary proof has no competing reserve traffic');
-    await advance(180);
+    await advance(24);
+    assert.deepEqual(f.probes, []);
+    await advance(1);
+    assert.deepEqual(f.probes, [['B', 25], ['C', 25]]);
+    await advance(155);
     await f.promise;
     console.log('PASS cross-bearer primary route proof starts before the delayed reserve');
   }
@@ -42,7 +45,7 @@ async function run() {
     await advance(180);
     await f.promise;
     assert.deepEqual(f.writes, [['A', 0]], 'primary wins without a competing reserve PUT');
-    assert.equal(f.delayReleases.length, 2, 'fast primary cancels the 150 ms parallel reserves before they compete');
+    assert.equal(f.delayReleases.length, 2, 'fast primary cancels both outstanding reserve requests');
     assert.equal(f.result(), true);
     console.log('PASS winning primary proof opens without waiting for slow reserve probes');
   }
@@ -54,8 +57,8 @@ async function run() {
     await f.promise;
     assert.equal(f.result(), true);
     assert.deepEqual(f.writes.map(row => row[0]), ['A', 'B']);
-    assert.ok(f.at() < 3200, 'winning reserve avoids the 3200 ms primary stall');
-    console.log('PASS failed primary yields to a delay-qualified reserve before 3200 ms');
+    assert.equal(f.at(), 1360, '1100 ms soft cutoff plus the 260 ms independent proof');
+    console.log('PASS failed primary yields to a verified reserve at 1360 ms');
   }
   {
     assert.match(managerSource, /standbyConfigRevision/);
@@ -78,21 +81,20 @@ async function run() {
       /!NetworkWatcher\.transitionPending/);
     assert.match(watcherSource, /resolvedWifiFastPath \? ONLINE_DEBOUNCE_MS/);
     assert.match(watcherSource, /unresolvedWifiSettlePath/);
-    assert.match(watcherSource, /WIFI_SETTLE_RECHECK_MS: number = 500/);
+    assert.match(watcherSource, /ONLINE_DEBOUNCE_MS: number = 50;/);
+    assert.match(watcherSource, /WIFI_SETTLE_RECHECK_MS: number = 300;/);
     assert.match(watcherSource, /OFFLINE_DEBOUNCE_MS: number = 1200/);
-    console.log('PASS resolved Wi-Fi, unresolved Wi-Fi, and offline use 80/500/1200 ms policies');
+    console.log('PASS resolved Wi-Fi, Wi-Fi settle recheck and offline use 50/300/1200 ms policies');
   }
   {
-    const healthy = fixture({ crossBearer: true, realHead: { A: [5000, 204] },
+    const healthy = fixture({ crossBearer: true, realHead: { A: [1799, 204] },
       delays: { B: [50, -1], C: [70, -1] } });
-    await advance(5000);
+    await advance(1799);
     await healthy.promise;
     assert.equal(healthy.result(), true, 'failed reserves cannot truncate a usable primary');
     const f = fixture({ crossBearer: true, realHead: { A: [9000, 503] },
       delays: { B: [50, -1], C: [70, -1] } });
-    // Cross-bearer handoff now budgets a 5500 ms primary proof plus one bounded
-    // 500 ms post-settle retry, so a fully failing switch settles near 11.5 s.
-    await advance(12000);
+    await advance(3800);
     await f.promise;
     assert.equal(f.result(), false);
     assert.equal(f.m.snapshot.verifiedExitReady, false);

@@ -60,7 +60,7 @@ const kit = {
   '@kit.ArkWeb': { webview: { ProxyConfig, ProxyController: {
     applyProxyOverride(config, callback) { applied++; ingressConfig = config; callback(); }
   } } },
-  '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET' } } },
+  '@kit.NetworkKit': { connection, http: { RequestMethod: { GET: 'GET', PUT: 'PUT' } } },
   '@kit.ConnectivityKit': { wifiManager: {
     getLinkedInfoSync: () => ({ ssid: environment.ssid }),
     on(name, callback) { callbacks[name] = callback; }, off() {}
@@ -91,7 +91,9 @@ async function test(name, body) {
   NetworkWatcher.stop();
   timers.clear();
   environment = { netId: 1, bearer: 1, ssid: 'fixture-wifi' };
-  await body();
+  const unfinished = () => assert.fail('unsettled handoff test: ' + name);
+  process.once('beforeExit', unfinished);
+  try { await body(); } finally { process.off('beforeExit', unfinished); }
   count++;
   console.log('PASS ' + name);
 }
@@ -112,6 +114,17 @@ async function managerFixture() {
 function cellular() {
   environment = { netId: 2, bearer: 2, ssid: '' };
   callbacks.netAvailable({ netId: 2 });
+}
+async function runHandoffRetry(manager) {
+  const id = manager.handoffRetryTimer;
+  const retry = timers.get(id);
+  assert.ok(retry, 'first transient failure schedules a retry for this manager');
+  assert.equal(retry.delay, 200, 'handoff settle budget');
+  assert.equal(manager.handoffRetryEpoch, manager.networkHandoffEpoch);
+  timers.delete(id);
+  retry.callback();
+  await manager.networkEvaluationTail;
+  assert.equal(manager.handoffRetryTimer, -1, 'the one-shot retry must release its timer');
 }
 (async () => {
   await test('page painted before page-end survives a cut and rejects old errors', () => {
@@ -250,16 +263,17 @@ function cellular() {
     flush();
     assert.deepEqual(events, ['blocked', 'settled']);
   });
-  await test('a confirmed new Wi-Fi identity uses the 80 ms path despite a pending transition', () => {
+  await test('a confirmed new Wi-Fi identity uses the 50 ms path despite a pending transition', () => {
     const events = [];
     NetworkWatcher.start(() => events.push('settled'), () => events.push('blocked'));
     environment = { netId: 2, bearer: 1, ssid: 'fixture-new-wifi' };
     callbacks.wifiConnectionChange(1);
     assert.deepEqual(events, ['blocked'], 'the fail-closed handoff barrier is synchronous');
-    const fast = [...timers.entries()].find(([, timer]) => timer.delay === 80);
-    assert.ok(fast, 'a readable new Wi-Fi handle is scheduled at ONLINE_DEBOUNCE_MS');
-    timers.delete(fast[0]);
-    fast[1].callback();
+    const fastId = NetworkWatcher.pendingTimer;
+    const fast = timers.get(fastId);
+    assert.equal(fast.delay, 50, 'a readable new Wi-Fi handle uses ONLINE_DEBOUNCE_MS');
+    timers.delete(fastId);
+    fast.callback();
     assert.deepEqual(events, ['blocked', 'settled'],
       'transitionPending cannot veto the confirmed new Wi-Fi fast path');
   });
@@ -294,8 +308,8 @@ function cellular() {
     environment.ssid = '';
     callbacks.netAvailable({});
     flush();
-    const retry = [...timers.values()][0];
-    assert.equal(retry.delay, 80);
+    const retry = timers.get(NetworkWatcher.pendingTimer);
+    assert.equal(retry.delay, 80, 'unknown SSID must use stepped confirmation, not the 50 ms path');
     NetworkWatcher.refreshNow();
     environment.ssid = 'fixture-new';
     retry.callback();
@@ -364,16 +378,12 @@ function cellular() {
     assert.equal(manager.snapshot.networkTransitionPending, true);
     assert.equal(manager.state, ProxyRuntimeState.ERROR);
     assert.equal(WebEgressGate.isOpen(), false);
-    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
-    assert.ok(retry, 'one delayed retry is armed');
-    timers.delete(retry[0]);
-    retry[1].callback();
-    await manager.networkEvaluationTail;
+    await runHandoffRetry(manager);
     assert.equal(proofs, 2);
     assert.equal(manager.snapshot.networkTransitionPending, false);
     assert.equal(manager.snapshot.verifiedExitReady, true);
     assert.equal(WebEgressGate.isOpen(), false, 'gate remains closed until the route publisher opens it');
-    assert.equal([...timers.values()].some(timer => timer.delay === 500), false,
+    assert.equal([...timers.values()].some(timer => timer.delay === 200), false,
       'a successful second proof cannot arm a retry storm');
     manager.stopNetworkWatcher();
   });
@@ -384,17 +394,13 @@ function cellular() {
     cellular();
     flush();
     await manager.networkEvaluationTail;
-    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
-    assert.ok(retry, 'first transient failure schedules one delayed proof');
-    timers.delete(retry[0]);
-    retry[1].callback();
-    await manager.networkEvaluationTail;
+    await runHandoffRetry(manager);
     assert.equal(proofs, 2, 'the initial proof and one delayed proof ran');
     assert.equal(manager.state, ProxyRuntimeState.ERROR);
     assert.equal(manager.snapshot.networkTransitionPending, true,
       'a failed retry remains eligible for a later VALIDATED recovery edge');
     assert.equal(WebEgressGate.isOpen(), false, 'terminal retry failure remains fail-closed');
-    assert.equal([...timers.values()].some(timer => timer.delay === 500), false,
+    assert.equal([...timers.values()].some(timer => timer.delay === 200), false,
       'the terminal failure cannot arm another retry');
     manager.stopNetworkWatcher();
   });
@@ -405,12 +411,8 @@ function cellular() {
     cellular();
     flush();
     await manager.networkEvaluationTail;
-    const retry = [...timers.entries()].find(([, timer]) => timer.delay === 500);
-    assert.ok(retry, 'transient first proof schedules the bounded retry');
     manager.routeWriting = true;
-    timers.delete(retry[0]);
-    retry[1].callback();
-    await manager.networkEvaluationTail;
+    await runHandoffRetry(manager);
     assert.equal(proofs, 1, 'busy lifecycle prevents overlapping verification');
     assert.equal(manager.snapshot.networkTransitionPending, true,
       'busy retry keeps the handoff barrier armed');
@@ -594,13 +596,16 @@ function cellular() {
     m.measuredDelays.set('B', 90);
     assert.equal(await m.stickySwitch('B', 'near', 'proactive'), false);
     assert.equal(m.snapshot.activeNode, 'A');
-    let finish;
-    m.probeDelay = () => new Promise(resolve => { finish = resolve; });
+    const probes = new Map();
+    m.probeDelay = name => new Promise(resolve => { probes.set(name, resolve); });
     const pending = m.stickySwitch('B', 'near', 'proactive');
+    assert.deepEqual([...probes.keys()], ['A', 'B']);
     m.lifecycleGeneration++;
     m.publish(ProxyRuntimeState.IDLE);
-    finish(25);
+    probes.get('B')(25);
+    probes.get('A')(180);
     assert.equal(await pending, false);
+    assert.equal(puts, 3, 'late paired samples cannot select a route after stop');
     assert.equal(m.state, ProxyRuntimeState.IDLE);
     m.stopNetworkWatcher();
   });
@@ -621,12 +626,12 @@ function cellular() {
   });
   await test('only a confirmed automatic stop clears the previous proxy failure', async () => {
     const { MihomoCore } = require(path.join(root, 'proxy/core/MihomoCore.ets'));
-    const stop = MihomoCore.stop;
+    const stop = MihomoCore.stopAsync;
     try {
       for (const ok of [false, true]) {
         const m = await managerFixture();
         m.fail('无法确认代理配置，请重试');
-        MihomoCore.stop = () => ({ ok });
+        MihomoCore.stopAsync = async () => ({ ok });
         let removed = false;
         m.removeWebProxy = async () => { removed = true; };
         await m.disableInternal(false);
@@ -638,7 +643,7 @@ function cellular() {
         assert.equal(m.snapshot.verifiedExitReady, false);
         m.stopNetworkWatcher();
       }
-    } finally { MihomoCore.stop = stop; }
+    } finally { MihomoCore.stopAsync = stop; }
   });
   await test('candidate files and selected route commit together or roll back under rejection, timeout and stop', async () => {
     const io = kit['@kit.CoreFileKit'].fileIo;
@@ -646,7 +651,7 @@ function cellular() {
     const sleep = ProxyManagerImpl.sleep;
     ProxyManagerImpl.sleep = async () => {};
     try {
-      for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename', 'transient', 'proofRetry', 'cancelRetry']) {
+      for (const failure of ['none', 'reassert', 'timeout', 'stop', 'rollback', 'rename', 'transient', 'proofRetry', 'cancelRetry', 'late405']) {
         const m = await managerFixture();
         let renamed = false, applied = 0, proofs = 0;
         const configDisk = new Map();
@@ -656,19 +661,24 @@ function cellular() {
           async readText(key) { if (!configDisk.has(key)) throw Error('ENOENT'); return configDisk.get(key); },
           async unlink(key) { configDisk.delete(key); },
           async rename(from, to) {
-            if (failure === 'rename') throw Error('disk');
-            renamed = true; configDisk.set(to, configDisk.get(from)); configDisk.delete(from);
+            if (from.endsWith('.candidate')) {
+              if (failure === 'rename') throw Error('disk');
+              renamed = true;
+            }
+            configDisk.set(to, configDisk.get(from)); configDisk.delete(from);
           }
         });
         m.filesDir = '/fixture';
         m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
         m.snapshot.controllerPort = 22; m.snapshot.mixedPort = 33;
+        m.control = async () => ({ ok: false, statusCode: 404 });
         m.fetchGroupMembersDetailed = async () => ({ ok: true, members: ['A'] });
         m.applyKernelConfig = async file => {
           applied++;
           assert.equal(file.endsWith('.candidate'), applied === 1);
           assert.equal(m.snapshot.verifiedExitReady, false);
           assert.equal(renamed, false);
+          if (failure === 'late405') { m.lastApplyKernelStatusCode = 405; return false; }
           if (failure === 'stop') { m.lifecycleGeneration++; m.publish(ProxyRuntimeState.IDLE); }
           if (failure === 'cancelRetry' && applied === 2) { m.lifecycleGeneration++; }
           if (['transient', 'cancelRetry'].includes(failure) && applied <= 2) return false;
@@ -680,17 +690,27 @@ function cellular() {
         const ok = await m.hotReloadConfig({ candidateSettings: { chainAdvanced: {} }, candidateNodes: [],
           candidateYaml: 'fixture', candidateRevision: m.selectionRevision, controllerPort: 22,
           mixedPort: 33, exitGroup: 'G', signature: 'new' });
-        assert.equal(ok, failure === 'none');
-        assert.equal(renamed, ok);
+        assert.equal(ok, failure === 'none', failure);
+        assert.equal(renamed, ok, failure);
+        assert.deepEqual([...configDisk.values()], ok ? ['fixture'] : [], 'no stale candidates: ' + failure);
         assert.equal(m.configRevision, ok ? 1 : 0);
         assert.equal(m.snapshot.verifiedExitReady, !['stop', 'rollback', 'cancelRetry'].includes(failure));
-        assert.equal(applied, ok || failure === 'stop' ? 1 : failure === 'rollback' ? 4 : failure === 'transient' ? 3 : 2);
+        assert.equal(applied, ok || failure === 'stop' || failure === 'late405' ? 1 :
+          failure === 'rollback' ? 4 : failure === 'transient' ? 3 : 2, failure);
+        if (failure === 'late405') {
+          assert.equal(proofs, 1, 'a rejected candidate PUT must re-prove the original route');
+          assert.equal(m.hotReloadSupported, false);
+        }
         if (failure === 'proofRetry') assert.equal(proofs, 2);
         if (failure === 'rollback') assert.equal(m.state, ProxyRuntimeState.RUNNING);
         if (failure === 'transient') assert.equal(m.state, ProxyRuntimeState.RUNNING);
         m.stopNetworkWatcher();
       }
-    } finally { ProxyManagerImpl.sleep = sleep; Object.assign(io, oldIo); }
+    } finally {
+      ProxyManagerImpl.sleep = sleep;
+      for (const key of Object.keys(io)) if (!Object.hasOwn(oldIo, key)) delete io[key];
+      Object.assign(io, oldIo);
+    }
   });
   await test('same URL retry ignores old request objects, early errors, local content and non-GET replays', () => {
     const { HandoffNavigation } = require(path.join(root, 'web/HandoffNavigation.ets'));
@@ -765,7 +785,7 @@ function cellular() {
       manager.routeWriting = true;
       manager.fetchGroupMembers = async () => ['old-node', 'node-b', 'node-c'];
       manager.probeDelay = async () => 85;
-      manager.selectVerifiedRoute = async (g, n) => (g === 'PROXY' && n === 'node-b' ? 85 : -1);
+      manager.writeRoute = async (group, node) => (group === 'PROXY' && node === 'node-b' ? 41 : -1);
       manager.persistStickyState = () => {};
       manager.schedulePendingLifecycleDrain = () => {};
       const revBefore = manager.manualSelectionRevision;
@@ -773,7 +793,14 @@ function cellular() {
       assert.equal(ok, true);
       assert.equal(manager.manualSelectionRevision, revBefore + 1);
       assert.equal(manager.snapshot.activeNode, 'node-b');
+      assert.equal(manager.snapshot.activeDelayMs, 0, 'route proof is not a latency sample');
+      const refresh = [...timers.entries()].filter(([, timer]) => timer.delay === 650);
+      assert.equal(refresh.length, 1);
+      timers.delete(refresh[0][0]);
+      refresh[0][1].callback();
+      await ticks();
       assert.equal(manager.snapshot.activeDelayMs, 85);
+      assert.equal(manager.measuredDelays.get('node-b'), 85);
       assert.equal(shouldCommitAutoSelection(false, revBefore, manager.manualSelectionRevision), false);
 
       // Network transition in progress returns concrete Chinese error instead of silent false.
@@ -859,24 +886,20 @@ function cellular() {
     assert.ok(flakyRecovered.score < flakyBefore.score, 'recovered node score should improve');
   });
   await test('HTTP 405 unsupported PUT /configs preserves live proxy without error overlay and caches fast-skip', async () => {
-    const { fileIo: io } = require('@kit.CoreFileKit');
-    const oldIo = { ...io };
     const oldBegin = WebEgressGate.beginHandoff;
     let handoffs = 0;
     WebEgressGate.beginHandoff = () => { handoffs++; return oldBegin.call(WebEgressGate); };
-    Object.assign(io, {
-      async open(key) { return { fd: key }; }, async close() {}, async write() {}, async fsync() {},
-      async readText() { throw Error('ENOENT'); }, async unlink() {}, async rename() {}
-    });
     try {
       const m = await managerFixture();
       m.filesDir = '/fixture';
       m.snapshot.activeGroup = 'G'; m.snapshot.activeNode = 'A';
       m.snapshot.controllerPort = 22; m.snapshot.mixedPort = 33;
       let controlCalls = 0, proofs = 0;
-      m.control = async (reqPath) => {
+      m.control = async (reqPath, method, body) => {
         controlCalls++;
-        assert.ok(reqPath.startsWith('/configs'));
+        assert.equal(reqPath, '/configs?force=false');
+        assert.equal(method, 'PUT');
+        assert.match(JSON.parse(body).path, /capability_probe_missing/);
         return { ok: false, body: '405 method not allowed', error: 'controller request failed (405)', statusCode: 405 };
       };
       m.writeRoute = async () => { proofs++; return 55; };
@@ -885,30 +908,28 @@ function cellular() {
         candidateYaml: 'fixture', candidateRevision: m.selectionRevision,
         controllerPort: 22, mixedPort: 33, exitGroup: 'G', signature: 'new'
       });
-      // First 405: proves existing exit directly, keeps RUNNING + verifiedExitReady, zero rollback PUT retries.
       const ok1 = await m.hotReloadConfig(cfg(), true);
       assert.equal(ok1, false);
       assert.equal(controlCalls, 1, 'must not retry PUT /configs 3 times after HTTP 405');
-      assert.equal(proofs, 1, 'must still prove original exit before resuming');
+      assert.equal(proofs, 0, 'capability rejection never submits a candidate or invalidates the route');
       assert.equal(m.state, ProxyRuntimeState.RUNNING);
       assert.equal(m.snapshot.verifiedExitReady, true);
       assert.equal(m.snapshot.lastError, '');
       assert.equal(m.hotReloadSupported, false);
-      assert.equal(handoffs, 1);
+      assert.equal(handoffs, 0);
 
       // Second call: fast-skips BEFORE WebEgressGate.beginHandoff() or any controller call.
       const ok2 = await m.hotReloadConfig(cfg(), true);
       assert.equal(ok2, false);
       assert.equal(controlCalls, 1, 'subsequent call must skip controller entirely');
-      assert.equal(handoffs, 1, 'subsequent call must not pause WebEgressGate');
+      assert.equal(handoffs, 0, 'subsequent call must not pause WebEgressGate');
       assert.equal(m.state, ProxyRuntimeState.RUNNING);
       m.stopNetworkWatcher();
     } finally {
       WebEgressGate.beginHandoff = oldBegin;
-      Object.assign(io, oldIo);
     }
   });
-  await test('dramatic latency drop fast-tracks at 60s; small gaps and fixed mode never switch', async () => {
+  await test('healthy upgrades respect dwell, configured cooldown, 30ms gain and fixed mode', async () => {
     const { StickyHealthController, PoolTier } = require(path.join(root, 'proxy/chain/StickyHealthController.ets'));
     const topology = [
       { name: 'Active-Node', frontName: 'Active-Node', frontHost: 'h-active', provider: 'p-active', tier: PoolTier.NEAR },
@@ -929,36 +950,39 @@ function cellular() {
       }
     };
 
-    // 1) 700ms active vs a clean 240ms candidate: 59s is deferred, 60s switches.
-    const dramatic = build(5000);
-    record(dramatic.clock, dramatic.ctrl, 700, 240);
-    dramatic.clock.now = 5059; // 59s after observeActive
-    const early = await dramatic.ctrl.evaluateProactiveOrPromote(async () => 240, async () => true);
-    assert.equal(early.switched, false);
-    assert.equal(early.action, 'proactive-deferred');
-    assert.ok(early.detail.includes('fast-track=1'), 'deferred decision must name the fast-track gate');
-    dramatic.clock.now = 5060; // 60s: shortened dramatic cooldown reached
-    let switchCalls = 0;
-    const fast = await dramatic.ctrl.evaluateProactiveOrPromote(async () => 240,
-      async () => { switchCalls++; return true; });
-    assert.equal(switchCalls, 1, 'dramatic upgrade must reach the verified switch callback');
-    assert.equal(fast.switched, true);
-    assert.equal(fast.switchedTo, 'Fast-Node');
-    assert.equal(fast.action, 'proactive-switched');
-
-    // 2) 320ms vs 280ms (40ms < 60ms/20% gates) must NOT switch, even past the full cooldown.
-    const small = build(6000);
-    record(small.clock, small.ctrl, 320, 280);
-    small.clock.now = 6200;
-    let smallSwitchCalls = 0;
-    const smallDecision = await small.ctrl.evaluateProactiveOrPromote(async () => 280,
-      async () => { smallSwitchCalls++; return true; });
-    assert.equal(smallSwitchCalls, 0);
-    assert.equal(smallDecision.switched, false);
-    assert.equal(smallDecision.action, 'no-candidate');
-
-    // 3) Strict fixed mode (autoSwitchEnabled === false) never switches, even on a dramatic drop.
+    for (const [configured, gate] of [[30, 60], [180, 180]]) {
+      const { ctrl, clock } = build(5000);
+      ctrl.applyAutoSchedule(60, configured, true);
+      clock.now = 5000 + gate - 60;
+      record(clock, ctrl, 700, 240);
+      clock.now = 5000 + gate - 1;
+      const early = await ctrl.evaluateProactiveOrPromote(async () => 240, async () => assert.fail('early switch'));
+      assert.equal(early.switched, false);
+      assert.equal(early.action, 'proactive-deferred');
+      assert.ok(early.detail.includes('fast-track=1'));
+      clock.now++;
+      let switchCalls = 0;
+      const fast = await ctrl.evaluateProactiveOrPromote(async () => 240,
+        async () => { switchCalls++; return true; });
+      assert.equal(switchCalls, 1);
+      assert.equal(fast.switched, true);
+      assert.equal(fast.switchedTo, 'Fast-Node');
+      assert.equal(fast.action, 'proactive-switched');
+    }
+    for (const gain of [29, 30]) {
+      const { ctrl, clock } = build(6000);
+      clock.now = 6140;
+      record(clock, ctrl, 320, 320 - gain);
+      clock.now = 6200;
+      let switches = 0;
+      const decision = await ctrl.evaluateProactiveOrPromote(async () => 320 - gain,
+        async () => { switches++; return true; });
+      assert.equal(switches, gain === 30 ? 1 : 0);
+      assert.equal(decision.switched, gain === 30);
+      assert.equal(decision.action, gain === 30 ? 'proactive-switched' : 'no-candidate');
+    }
     const fixed = build(7000);
+    fixed.clock.now = 7540;
     record(fixed.clock, fixed.ctrl, 700, 240);
     fixed.ctrl.applyAutoSchedule(60, 180, false);
     fixed.clock.now = 7600;

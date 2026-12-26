@@ -24,36 +24,62 @@ const SETTINGS_CHILD_LABELS = [
   '通用', '账户', '账号', '外观', '显示', '通知', '隐私', '安全', '关于',
   'General', 'Account', 'Appearance', 'Notifications', 'Privacy', 'About'
 ];
-const CONTROL_HEADERS = [
-  { id: 'network-switch', label: '网络切换', expandedPattern: /收起网络自动切换设置|蜂窝网络|Wi-Fi 规则/, collapsedPattern: /展开网络自动切换规则/ },
-  { id: 'auto-schedule', label: '自动优选巡检', expandedPattern: /自动切换|自动测速间隔|切换冷却时间/, collapsedPattern: /点按调整/ },
-  { id: 'diagnostics', label: '本地诊断日志', expandedPattern: /仅本地记录脱敏事件与耗时|暂无代理诊断事件/, collapsedPattern: /^查看(?: ▾)?$/ },
-  { id: 'node-list', label: '节点列表', expandedPattern: /搜索节点|仅看可用|地区筛选/, collapsedPattern: /^展开节点列表，共\d+个节点$/ }
-];
+const CONTROL_HEADERS = [lib.MUSE_DRAWERS.network, lib.MUSE_DRAWERS.schedule, lib.MUSE_DRAWERS.nodes];
+
+function webAction(root, label) {
+  const matches = lib.findNodes(root, entry => entry.inWeb && !entry.isWebRoot &&
+    String(entry.attributes.clickable) === 'true' &&
+    /^(button|menuitem|listitem)$/i.test(entry.attributes.role || entry.attributes.type) &&
+    lib.textOf(entry.attributes).includes(label));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function navigationObserved(transition) {
+  return transition.status === 'settled';
+}
+
+function webAnchors(root) {
+  const labels = [...SETTINGS_ENTRY_LABELS, ...SETTINGS_CHILD_LABELS];
+  const headings = lib.findNodes(root, entry => entry.inWeb && /^(heading|h[1-6])$/i.test(entry.attributes.role || entry.attributes.type))
+    .flatMap(entry => lib.textOf(entry.attributes).filter(label => labels.includes(label))).sort();
+  const actions = labels.filter(label => webAction(root, label));
+  return { headings, actions, signature: JSON.stringify([headings, actions]) };
+}
 
 function summarizeResult(result) {
   const transitions = result.transitions || [];
-  const blank = transitions.reduce((sum, item) => {
-    return sum + (typeof item.blankOrWhiteFlashFrames === 'number' ? item.blankOrWhiteFlashFrames : 0);
-  }, 0);
-  const jumps = transitions.reduce((sum, item) => sum + (typeof item.boundsJumpCount === 'number' ? item.boundsJumpCount : 0), 0);
+  const expectedFrames = transitions.length * lib.FRAME_TIMES.length;
+  const valid = transitions.filter(item => {
+    const samples = item.visualFrameSamples;
+    if (item.visualFrameCount !== lib.FRAME_TIMES.length || !Array.isArray(samples) || samples.length !== item.visualFrameCount ||
+        !Number.isInteger(item.blankOrWhiteFlashFrames) ||
+        samples.some((sample, index) => sample?.index !== index || sample.atMs < lib.FRAME_TIMES[index])) return false;
+    const replay = lib.evaluateTransitionFrames(samples, { available: true, frames: samples });
+    return replay.available && replay.blankOrWhiteFlashFrames === item.blankOrWhiteFlashFrames;
+  });
+  const blanks = valid.map(item => item.blankOrWhiteFlashFrames);
+  const analyzedFrames = valid.length * lib.FRAME_TIMES.length;
+  const jumps = lib.numericValues(transitions.map(item => item.boundsJumpCount));
   const overlapTrue = transitions.filter(item => item.layoutOverlapDetected === true).length;
   const overlapUnavailable = transitions.filter(item => item.layoutOverlapDetected === lib.UNAVAILABLE).length;
   return {
     transitions: transitions.length,
     transitionsWithOverlap: overlapTrue,
     transitionsOverlapUnavailable: overlapUnavailable,
-    blankOrWhiteFlashFramesTotal: blank,
-    boundsJumpTotal: jumps,
+    visualChecks: blanks.length,
+    visualChecksMissing: transitions.length - blanks.length,
+    expectedFrames, analyzedFrames, missingFrames: expectedFrames - analyzedFrames,
+    blankOrWhiteFlashFramesTotal: blanks.length && analyzedFrames === expectedFrames ? blanks.reduce((sum, count) => sum + count) : lib.UNAVAILABLE,
+    boundsJumpTotal: jumps.length ? jumps.reduce((sum, count) => sum + count) : lib.UNAVAILABLE,
     settingsLevelsReached: Math.max(
       (result.settings && result.settings.webTrack && result.settings.webTrack.levelsReached) || 0,
       (result.settings && result.settings.nativeTrack && result.settings.nativeTrack.levelsReached) || 0
     ),
     backChainChecks: (result.settings && result.settings.backChain ? result.settings.backChain.length : 0),
     backChainPasses: (result.settings && result.settings.backChain ? result.settings.backChain.filter(item => item.returnedToPreviousLevel === true).length : 0),
-    controlsExercised: (result.controls || []).length,
+    controlsExercised: (result.controls || []).filter(item => item.status === 'exercised').length,
     controlsStateChanged: (result.controls || []).filter(item => item.stateChanged === true).length,
-    newFaultlogs: (result.faults && result.faults.newFaultlogs ? result.faults.newFaultlogs.length : 0)
+    newFaultlogs: lib.faultCount(result)
   };
 }
 
@@ -106,13 +132,12 @@ async function run(context) {
 
   async function rememberState() {
     const state = await refreshState();
-    if (state.root) {
-      last = state;
-    }
+    last = state.root ? state : null;
     return state;
   }
 
   function plainFailure(stage, error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     result.failures.push({
       stage: stage,
       code: error && error.code ? error.code : 'UNEXPECTED_ERROR'
@@ -126,7 +151,9 @@ async function run(context) {
       return { id: id, status: 'no-baseline', layoutOverlapDetected: lib.UNAVAILABLE };
     }
     const tapAt = Date.now();
-    const clicked = await lib.clickNode(hdc, node);
+    const systemBack = meta?.direction === 'back' && !node;
+    if (systemBack) await lib.inputKey(hdc, 'Back');
+    const clicked = systemBack || await lib.clickNode(hdc, node);
     const entry = Object.assign({
       id: id,
       status: 'running',
@@ -168,9 +195,10 @@ async function run(context) {
       }
       await lib.wait(120);
     }
-    if (!after) {
+    if (!after || !layoutSettleAt) {
       entry.status = 'settle-timeout';
-      entry.layoutSettleMs = Date.now() - tapAt;
+      entry.layoutSettleMs = lib.UNAVAILABLE;
+      last = null;
       result.transitions.push(entry);
       return entry;
     }
@@ -184,7 +212,9 @@ async function run(context) {
       entry.tapToSettleMethod = 'layout-dump-stability-fallback';
     }
     const navigationTransition = !(meta && (meta.control || meta.track === 'proxy-drawer' || meta.track === 'pill' || meta.direction === 'collapse'));
-    if (!navigationTransition) {
+    if (entry.track === 'web') {
+      entry.layoutOverlapEvidence = { reason: 'Web DOM overlap requires frame review' };
+    } else if (!navigationTransition) {
       entry.layoutOverlapDetected = 'not-applicable';
       entry.layoutOverlapEvidence = { reason: 'expand/collapse or capsule toggle, not a level navigation' };
     } else {
@@ -198,42 +228,38 @@ async function run(context) {
       const jumps = lib.countBoundsJumps(after.summary, second.summary);
       entry.boundsJumpCount = jumps.count;
       entry.boundsJumpDetails = jumps.details;
+      if (after.summary.geometryDigest !== second.summary.geometryDigest ||
+          (entry.track === 'web' && webAnchors(after.root).signature !== webAnchors(second.root).signature)) entry.status = 'unstable-layout';
       after = second;
     } else {
       entry.boundsJumpCount = lib.UNAVAILABLE;
+      entry.status = 'layout-unavailable';
     }
     entry.geometryDigestBefore = before.summary.geometryDigest;
     entry.geometryDigestAfter = after.summary.geometryDigest;
     entry.webSurfaceBefore = before.summary.webSubtrees.length;
     entry.webSurfaceAfter = after.summary.webSubtrees.length;
-    last = after;
+    last = second.summary ? after : null;
     result.transitions.push(entry);
     return entry;
   }
 
   async function pressBackAndCapture(id, meta) {
-    const tapAt = Date.now();
-    await lib.inputKey(hdc, 'Back');
-    const entry = Object.assign({ id: id, direction: 'back', status: 'running' }, meta || {});
-    const visual = await lib.captureVisualTransition(hdc, {
-      tapAtMs: tapAt,
-      tmpDir: path.join(outputDir, '.frames', MODULE_ID + '-' + id),
-      keepFrames: keepFrames
-    });
-    entry.blankOrWhiteFlashFrames = visual.blankOrWhiteFlashFrames;
-    entry.visualFrameSamples = visual.frameSamples;
-    const state = await refreshState();
-    if (state.root) {
-      entry.status = 'settled';
-      entry.tapToSettleMs = visual.visualSettleMs !== lib.UNAVAILABLE ? visual.visualSettleMs : lib.UNAVAILABLE;
-      entry.tapToSettleMethod = visual.visualSettleMs !== lib.UNAVAILABLE ? 'snapshot-luma-frame-diff' : 'unavailable';
-      entry.geometryDigestAfter = state.summary.geometryDigest;
-      last = state;
-    } else {
-      entry.status = 'layout-unavailable';
-    }
-    result.transitions.push(entry);
-    return entry;
+    return transitionTo(id, null, { ...meta, direction: 'back' });
+  }
+
+  async function exerciseDrawer(header, parent) {
+    const located = await ensureTextVisible(value => header.open.test(value) || header.close.test(value), 6);
+    const toggle = async (node, opening) => {
+      const direction = opening ? 'expand' : 'collapse';
+      const child = parent + '+' + header.id;
+      return transitionTo('control-' + header.id + '-' + direction, node, {
+        fromLevel: opening ? parent : child, toLevel: opening ? child : parent,
+        track: 'drawer', control: header.id, direction
+      });
+    };
+    const control = await lib.checkDrawer(header, located.node, () => last?.root, toggle);
+    result.controls.push(control);
   }
 
   async function ensureTextVisible(matcher, maxSwipes) {
@@ -246,7 +272,7 @@ async function run(context) {
           return { node: node, state: state, swipes: attempt };
         }
       }
-      if (attempt === limit) break;
+      if (!state?.root || attempt === limit) break;
       const height = (screen.height !== lib.UNAVAILABLE && screen.height) || 2848;
       const width = (screen.width !== lib.UNAVAILABLE && screen.width) || 1276;
       // Scroll inside the hub sheet; stop well above the gesture bar.
@@ -292,65 +318,43 @@ async function run(context) {
   /* ---------------- Web settings track ---------------- */
 
   try {
-    let entry = null;
-    for (const label of SETTINGS_ENTRY_LABELS) {
-      entry = lib.findNodeByText(last.root, label);
-      if (entry) break;
+    const track = result.settings.webTrack;
+    const digests = [result.baselineDigest];
+    const anchors = [webAnchors(last.root).signature];
+    const used = new Set();
+    for (let depth = 1; depth <= 3; depth += 1) {
+      const labels = depth === 1 ? SETTINGS_ENTRY_LABELS : SETTINGS_CHILD_LABELS;
+      const label = labels.find(candidate => !used.has(candidate) && webAction(last.root, candidate));
+      if (!label) break;
+      const transition = await transitionTo('settings-web-level-' + depth, webAction(last.root, label), {
+        fromLevel: depth === 1 ? 'app-main' : 'settings-l' + (depth - 1), toLevel: 'settings-l' + depth, track: 'web'
+      });
+      if (!navigationObserved(transition) || transition.webSurfaceAfter !== 1 || !last) break;
+      const target = webAnchors(last.root);
+      if (target.headings.length !== 1 || target.headings[0] !== label || target.actions.includes(label) ||
+          anchors.includes(target.signature)) break;
+      anchors.push(target.signature);
+      track.levelsReached = depth;
+      used.add(label);
+      digests.push(transition.geometryDigestAfter);
     }
-    if (entry) {
-      const opened = await transitionTo('settings-web-open', entry, { fromLevel: 'app-main', toLevel: 'settings-l1', track: 'web' });
-      if (opened.status === 'settled') {
-        result.settings.webTrack.levelsReached = 1;
-        const used = [];
-        for (let level = 2; level <= 3; level += 1) {
-          let child = null;
-          for (const label of SETTINGS_CHILD_LABELS) {
-            if (used.includes(label)) continue;
-            child = lib.findNodeByText(last.root, label);
-            if (child) { used.push(label); break; }
-          }
-          if (!child) break;
-          const transition = await transitionTo('settings-web-level-' + level, child, {
-            fromLevel: 'settings-l' + (level - 1), toLevel: 'settings-l' + level, track: 'web'
-          });
-          if (transition.status !== 'settled') break;
-          result.settings.webTrack.levelsReached = level;
-        }
-        // Back chain, verify each return against recorded level digests.
-        const digestsByLevel = new Map();
-        for (const item of result.transitions) {
-          if (item.track === 'web' && item.geometryDigestAfter) {
-            digestsByLevel.set(item.toLevel, item.geometryDigestAfter);
-          }
-        }
-        for (let depth = result.settings.webTrack.levelsReached; depth >= 1; depth -= 1) {
-          const back = await pressBackAndCapture('settings-web-back-' + depth, { track: 'web' });
-          const expectedDigest = digestsByLevel.get('settings-l' + (depth - 1)) ||
-            (depth === 1 ? result.baselineDigest : null);
-          const record = {
-            depth: depth,
-            transitionId: back.id,
-            returnedToPreviousLevel: expectedDigest && back.geometryDigestAfter
-              ? back.geometryDigestAfter === expectedDigest
-              : lib.UNAVAILABLE,
-            expectedDigest: expectedDigest || lib.UNAVAILABLE,
-            actualDigest: back.geometryDigestAfter || lib.UNAVAILABLE
-          };
-          result.settings.backChain.push(record);
-          if (!expectedDigest) {
-            // Digest evidence is missing; confirm via the settings entry label still being absent.
-            record.returnedToPreviousLevel = back.status === 'settled' ? true : lib.UNAVAILABLE;
-            record.method = 'absence-of-overlap-fallback';
-          }
-        }
-        result.settings.webTrack.status = result.settings.webTrack.levelsReached >= 1 ? 'reached-' + result.settings.webTrack.levelsReached : 'entry-opened-only';
-      } else {
-        result.settings.webTrack.status = 'entry-tap-' + opened.status;
-      }
-    } else {
-      result.settings.webTrack.status = 'entry-not-found';
-      result.settings.webTrack.note = 'No whitelisted settings entry label was exposed by the current page.';
+    let verifiedReturns = 0;
+    for (let depth = track.levelsReached; depth >= 1 && last && webAnchors(last.root).signature === anchors[depth]; depth -= 1) {
+      const back = await pressBackAndCapture('settings-web-back-' + depth, {
+        track: 'web', fromLevel: 'settings-l' + depth, toLevel: depth === 1 ? 'app-main' : 'settings-l' + (depth - 1)
+      });
+      const returned = navigationObserved(back) && last && back.webSurfaceAfter === 1 ?
+        webAnchors(last.root).signature === anchors[depth - 1] : lib.UNAVAILABLE;
+      result.settings.backChain.push({
+        depth, transitionId: back.id, returnedToPreviousLevel: returned, method: 'allowlisted-heading-and-actions',
+        expectedDigest: digests[depth - 1], actualDigest: back.geometryDigestAfter || lib.UNAVAILABLE
+      });
+      if (returned !== true) break;
+      verifiedReturns++;
     }
+    track.verifiedReturns = verifiedReturns;
+    track.status = verifiedReturns !== track.levelsReached ? 'return-unconfirmed' :
+      track.levelsReached ? 'reached-' + track.levelsReached : 'entry-not-confirmed';
   } catch (error) {
     result.settings.webTrack.status = 'failed';
     plainFailure('settings-web-track', error);
@@ -372,6 +376,7 @@ async function run(context) {
     let hubVisible = Boolean(last && last.root && lib.findNodeByText(last.root, /^多开账号$|^代理网络$|^高级代理$/));
     if (!hubVisible && capsuleEntry) {
       const tap = await lib.doubleTapCapsule(hdc, capsuleEntry);
+      const visual = await lib.captureVisualTransition(hdc, { tapAtMs: tap.tapAt, tmpDir: path.join(outputDir, '.frames', MODULE_ID + '-pill'), keepFrames });
       await lib.wait(1000);
       await rememberState();
       hubVisible = Boolean(last && last.root && lib.findNodeByText(last.root, /^多开账号$|^代理网络$|^高级代理$/));
@@ -386,7 +391,9 @@ async function run(context) {
         tapToSettleMethod: 'quick-double-tap',
         layoutOverlapDetected: 'not-applicable',
         layoutOverlapEvidence: { reason: 'capsule toggle, not a level navigation' },
-        blankOrWhiteFlashFrames: lib.UNAVAILABLE,
+        blankOrWhiteFlashFrames: visual.blankOrWhiteFlashFrames,
+        visualFrameCount: visual.frameCount,
+        visualFrameSamples: visual.frameSamples,
         boundsJumpCount: lib.UNAVAILABLE
       });
     }
@@ -395,7 +402,7 @@ async function run(context) {
       // `代理设置` button. It opens the Control Hub PROXY tab directly; that
       // is a legitimate non-destructive entry and keeps the audit useful
       // while the web page is gated.
-      const gateButton = last && last.root ? lib.findNodeByText(last.root, /^代理设置$/) : null;
+      const gateButton = last && last.root ? lib.findNodeByText(last.root, /^(?:打开)?代理设置$/) : null;
       if (gateButton) {
         result.settings.nativeTrack.gateEntry = 'proxy-gate-button';
         await transitionTo('gate-proxy-settings', gateButton, { fromLevel: 'proxy-gate', toLevel: 'control-hub', track: 'gate' });
@@ -406,58 +413,32 @@ async function run(context) {
     if (!hubVisible) {
       result.settings.nativeTrack.status = 'hub-not-opened';
     } else {
-      {
-        const accountsTab = lib.findNodeByText(last.root, /^多开账号$/);
-        if (accountsTab) {
-          await transitionTo('hub-accounts-tab', accountsTab, { fromLevel: 'control-hub', toLevel: 'accounts-tab', track: 'native-settings' });
-        }
-        const general = lib.findNodeByText(last.root, /打开通用设置|^通用设置$/);
-        if (general) {
-          const opened = await transitionTo('native-settings-open', general, { fromLevel: 'accounts-tab', toLevel: 'general-settings', track: 'native-settings' });
-          if (opened.status === 'settled') {
-            result.settings.nativeTrack.levelsReached = 2;
-            const pushLocated = await ensureTextVisible(/^后台推送($| )/, 6);
-            const pushRow = pushLocated.node;
-            if (pushRow) {
-              const expanded = await transitionTo('native-settings-push-expand', pushRow, {
-                fromLevel: 'general-settings', toLevel: 'background-push', track: 'native-settings'
-              });
-              if (expanded.status === 'settled') {
-                result.settings.nativeTrack.levelsReached = 3;
-                const collapse = lib.findNodeByText(last.root, /^后台推送($| )/);
-                if (collapse) {
-                  await transitionTo('native-settings-push-collapse', collapse, {
-                    fromLevel: 'background-push', toLevel: 'general-settings', track: 'native-settings', direction: 'collapse'
-                  });
-                }
-              }
-            }
-            const backButton = lib.findNodeByText(last.root, /返回多开账号/);
-            if (backButton) {
-              const back = await transitionTo('native-settings-back', backButton, {
-                fromLevel: 'general-settings', toLevel: 'accounts-tab', track: 'native-settings', direction: 'back'
-              });
-              result.settings.backChain.push({
-                depth: 2,
-                transitionId: back.id,
-                returnedToPreviousLevel: back.status === 'settled' ? true : lib.UNAVAILABLE,
-                method: 'explicit-back-button'
-              });
-            } else {
-              const back = await pressBackAndCapture('native-settings-back', { track: 'native-settings', fromLevel: 'general-settings', toLevel: 'accounts-tab' });
-              result.settings.backChain.push({
-                depth: 2,
-                transitionId: back.id,
-                returnedToPreviousLevel: back.status === 'settled' ? true : lib.UNAVAILABLE,
-                method: 'system-back'
-              });
-            }
-            result.settings.nativeTrack.status = 'reached-' + result.settings.nativeTrack.levelsReached;
-          } else {
-            result.settings.nativeTrack.status = 'general-settings-tap-' + opened.status;
-          }
-        } else {
-          result.settings.nativeTrack.status = 'general-settings-entry-not-found';
+      const track = result.settings.nativeTrack;
+      const accountsTab = lib.findNodeByText(last.root, /^多开账号$/);
+      if (accountsTab) {
+        await transitionTo('hub-accounts-tab', accountsTab, { fromLevel: 'control-hub', toLevel: 'accounts-tab', track: 'native-settings' });
+      }
+      const general = last && lib.findNodeByText(last.root, /^打开通用设置$/);
+      track.status = 'general-settings-entry-not-found';
+      if (general && !lib.findNodeByText(last.root, /^返回多开账号$/)) {
+        track.levelsReached = 1;
+        const opened = await transitionTo('native-settings-open', general, {
+          fromLevel: 'accounts-tab', toLevel: 'general-settings', track: 'native-settings'
+        });
+        track.status = 'general-settings-not-confirmed';
+        if (navigationObserved(opened) && lib.findNodeByText(last.root, /^返回多开账号$/) &&
+            !lib.findNodeByText(last.root, /^打开通用设置$/)) {
+          track.levelsReached = 2;
+          track.status = 'reached-2';
+          await exerciseDrawer(lib.MUSE_DRAWERS.diagnostics, 'general-settings');
+          const button = last && lib.findNodeByText(last.root, /^返回多开账号$/);
+          const back = await transitionTo('native-settings-back', button, {
+            fromLevel: 'general-settings', toLevel: 'accounts-tab', track: 'native-settings', direction: 'back'
+          });
+          const returned = navigationObserved(back) ? Boolean(lib.findNodeByText(last.root, /^打开通用设置$/) &&
+            !lib.findNodeByText(last.root, /^返回多开账号$/)) : lib.UNAVAILABLE;
+          result.settings.backChain.push({ depth: 2, transitionId: back.id, returnedToPreviousLevel: returned,
+            method: button ? 'explicit-back-button' : 'system-back' });
         }
       }
     }
@@ -483,67 +464,8 @@ async function run(context) {
       result.failures.push({ stage: 'proxy-tab', code: 'PROXY_TAB_NOT_FOUND' });
     } else {
       await transitionTo('hub-proxy-tab', proxyTab, { fromLevel: 'control-hub', toLevel: 'proxy-tab', track: 'proxy' });
-      for (const header of CONTROL_HEADERS) {
-        const anchorMatcher = header.id === 'node-list' ? /^节点列表/ : new RegExp('^' + header.label + '$');
-        let located = await ensureTextVisible(anchorMatcher);
-        if (!located.node) {
-          result.controls.push({ id: header.id, label: header.label, status: 'header-not-found' });
-          continue;
-        }
-        const actionMatcher = header.id === 'network-switch' ? /^(规则(?: ▾)?|收起(?: ▴)?)$/
-          : header.id === 'auto-schedule' ? /^(调整(?: ▾)?|收起(?: ▴)?)$/
-            : header.id === 'diagnostics' ? /^(查看(?: ▾)?|收起(?: ▴)?)$/ : /^(展开(?: ▾)?|收起(?: ▴)?)$/;
-        const initialAction = lib.findRowAction(last.root, anchorMatcher, actionMatcher);
-        if (initialAction && /收起|▴/.test(lib.textOf(initialAction.attributes).join(' '))) {
-          // Normalize a drawer left expanded by a previous audit pass.
-          await transitionTo('control-' + header.id + '-normalize-collapse', initialAction, {
-            fromLevel: 'proxy-tab+' + header.id, toLevel: 'proxy-tab', track: 'proxy-drawer', control: header.id, direction: 'collapse'
-          });
-          located = await ensureTextVisible(anchorMatcher);
-          if (!located.node) {
-            result.controls.push({ id: header.id, label: header.label, status: 'header-not-found-after-normalize' });
-            continue;
-          }
-        }
-        const clickTarget = lib.findRowAction(last.root, anchorMatcher, actionMatcher) || located.node;
-        const expand = await transitionTo('control-' + header.id + '-expand', clickTarget, {
-          fromLevel: 'proxy-tab', toLevel: 'proxy-tab+' + header.id, track: 'proxy-drawer', control: header.id
-        });
-        const expandedSummary = last.summary;
-        const expanded = lib.countLabelsMatching(expandedSummary, label => header.expandedPattern.test(label)) > 0 ||
-          (expandedSummary.nativeNodeCount > (located.state.summary ? located.state.summary.nativeNodeCount : 0) + 2);
-        let collapse = null;
-        if (header.id === 'node-list') {
-          collapse = lib.findRowAction(last.root, /^节点列表/, /^(展开(?: ▾)?|收起(?: ▴)?)$/) ||
-            lib.findNodeByText(last.root, /^收起节点列表，共\d+个节点$/);
-        } else if (header.id === 'network-switch') {
-          collapse = lib.findRowAction(last.root, /^网络切换$/, /^(规则(?: ▾)?|收起(?: ▴)?)$/) ||
-            lib.findNodeByText(last.root, /收起网络自动切换设置/);
-        } else if (header.id === 'auto-schedule') {
-          collapse = lib.findRowAction(last.root, /^自动优选巡检$/, /^(调整(?: ▾)?|收起(?: ▴)?)$/) ||
-            lib.findNodeByText(last.root, /^自动优选巡检$/);
-        } else if (header.id === 'diagnostics') {
-          collapse = lib.findRowAction(last.root, /^本地诊断日志$/, /^(查看(?: ▾)?|收起(?: ▴)?)$/) ||
-            lib.findNodeByText(last.root, /^本地诊断日志$/);
-        } else {
-          collapse = lib.findNodeByText(last.root, new RegExp('^' + header.label + '$'));
-        }
-        let collapseEntry = null;
-        if (collapse) {
-          collapseEntry = await transitionTo('control-' + header.id + '-collapse', collapse, {
-            fromLevel: 'proxy-tab+' + header.id, toLevel: 'proxy-tab', track: 'proxy-drawer', control: header.id, direction: 'collapse'
-          });
-        }
-        result.controls.push({
-          id: header.id,
-          label: header.label,
-          status: expand.status === 'settled' ? 'exercised' : expand.status,
-          expanded: expanded,
-          collapseStatus: collapseEntry ? collapseEntry.status : lib.UNAVAILABLE,
-          stateChanged: Boolean(expanded && collapseEntry && collapseEntry.status === 'settled'),
-          tapToSettleMs: expand.tapToSettleMs
-        });
-      }
+      for (const header of CONTROL_HEADERS) await exerciseDrawer(header, 'proxy-tab');
+      if (!last) throw new lib.AuditError('LAYOUT_UNAVAILABLE', 'Proxy layout unavailable');
       // Status contradiction scan on the final proxy-tab summary.
       const labels = (last.summary.native.safeLabels || []).map(item => item.label);
       const connected = labels.filter(label => /已连接|运行中/.test(label));
@@ -572,6 +494,8 @@ async function run(context) {
       } else {
         await pressBackAndCapture('hub-back-close', { track: 'hub' });
       }
+      result.settings.nativeTrack.hubClosed = Boolean(last && !lib.findNodeByText(last.root, /^多开账号$|^代理网络$|^高级代理$/) &&
+        (lib.findCapsuleNode(last.root) || lib.findNodeByText(last.root, /^(?:打开)?代理设置$/)));
     }
   } catch (error) {
     plainFailure('proxy-drawer-track', error);
@@ -579,32 +503,45 @@ async function run(context) {
 
   result.faults.after = await lib.snapshotFaultlogs(hdc);
   result.faults.newFaultlogs = lib.newFaultlogs(result.faults.before, result.faults.after, APP.bundle);
-  const gaps = [];
-  if (!String(result.settings.webTrack.status).startsWith('reached-')) {
-    gaps.push('web-settings:' + result.settings.webTrack.status);
-  }
-  if (!String(result.settings.nativeTrack.status).startsWith('reached-3')) {
-    gaps.push('native-settings:' + result.settings.nativeTrack.status);
-  }
-  const unsettledControls = result.controls.filter(item => item.status !== 'exercised').length;
-  if (unsettledControls > 0) {
-    gaps.push('controls:' + unsettledControls + '-not-exercised');
-  }
-  result.gaps = gaps;
-  result.status = result.failures.length > 0 || gaps.length > 0 ? 'completed-with-gaps' : 'completed';
-  result.finishedAt = new Date().toISOString();
   result.summary = summarizeResult(result);
+  result.gaps = settingsGaps(result);
+  result.status = result.failures.length > 0 || result.gaps.length > 0 ? 'completed-with-gaps' : 'completed';
+  result.finishedAt = new Date().toISOString();
   return finalize(result);
+}
+
+function settingsGaps(result) {
+  const gaps = [];
+  const { webTrack = {}, nativeTrack = {}, backChain = [] } = result.settings || {};
+  const transitions = result.transitions || [];
+  const ids = new Set(transitions.map(item => item.id));
+  if (webTrack.levelsReached !== 3 || webTrack.verifiedReturns !== 3 ||
+      ![1, 2, 3].every(depth => ids.has('settings-web-level-' + depth))) gaps.push('web-settings');
+  if (nativeTrack.levelsReached !== 2 || !ids.has('native-settings-open')) gaps.push('native-settings');
+  if (nativeTrack.hubClosed !== true || !(ids.has('hub-close') || ids.has('hub-back-close'))) gaps.push('hub-close');
+  const returns = ['settings-web-back-3', 'settings-web-back-2', 'settings-web-back-1', 'native-settings-back'];
+  if (backChain.length !== returns.length || returns.some((id, index) => !ids.has(id) ||
+      backChain[index]?.transitionId !== id || backChain[index].returnedToPreviousLevel !== true)) gaps.push('back-chain');
+  if (result.controls?.length !== CONTROL_HEADERS.length + 1 || !Object.values(lib.MUSE_DRAWERS).every(({ id }) =>
+    result.controls.some(item => item.id === id && item.stateChanged === true) &&
+    ids.has('control-' + id + '-expand') && ids.has('control-' + id + '-collapse'))) gaps.push('controls');
+  if (ids.size !== transitions.length || transitions.some(item => item.status !== 'settled')) gaps.push('unsettled');
+  if (transitions.some(item => item.layoutOverlapDetected === true || item.blankOrWhiteFlashFrames > 0 || item.boundsJumpCount > 0)) gaps.push('visual-findings');
+  if (lib.faultCount(result) !== 0) gaps.push('faultlogs');
+  if (!result.summary.visualChecks || result.summary.visualChecksMissing) gaps.push('visual-samples');
+  return gaps;
 }
 
 function finalize(result) {
   const clean = lib.sanitizeDeep(result);
   const violations = lib.findPrivacyViolations(JSON.stringify(clean));
   clean.privacy.violations = violations;
+  clean.status = lib.finalStatus(clean);
   return clean;
 }
 
 async function main(args) {
+  if (args.includes('--dry-run')) return require('./run_all_audits.cjs').dryRun(args);
   const target = lib.resolveTarget(args);
   const outputDir = lib.resolveOutputRoot(args);
   const hdc = lib.createHdc(target);
@@ -636,18 +573,21 @@ async function main(args) {
     };
   }
   result.power = power;
+  result.runId = require('node:crypto').randomUUID();
+  result.target = lib.runtimeAlias(target, result.runId);
+  result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '01_muse_settings.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));
   console.log(JSON.stringify({ event: 'module-complete', module: MODULE_ID, status: result.status, output: file }));
-  if (thrown) throw thrown;
+  if (thrown && !result.status.startsWith('blocked')) throw thrown;
   return result;
 }
 
-module.exports = { id: MODULE_ID, run: run, summarizeResult: summarizeResult };
+module.exports = { id: MODULE_ID, run, summarizeResult, settingsGaps };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
-    if (result.status === 'failed' || result.status === 'launch_failed') process.exitCode = 1;
+    process.exitCode = lib.exitCodeFor(result);
   }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;

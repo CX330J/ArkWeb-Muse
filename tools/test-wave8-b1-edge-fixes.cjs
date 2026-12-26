@@ -216,11 +216,12 @@ async function manualFixture(mode) {
     assert.match(managerSource, /open = false;\s*closeRound\('finished'\);/);
   });
 
-  // --- Fix 3: cross-network cache is ordering-only, never live measuredDelays ---
-  await test('cross-network cache stays in crossNetworkHintDelays and clears on network change', async () => {
+  await test('handoff rebuilds warm hints without promoting cached or failed samples to live nodes', async () => {
     const m = await manualFixture();
     try {
-      m.measuredDelays.set('exact', 120);
+      m.getLoadedNodes = () => ['exact', 'hint', 'dead'].map(scanNode);
+      m.recordMeasuredDelay('exact', 120);
+      m.recordMeasuredDelay('dead', -1);
       m.crossNetworkHintDelays.set('hint', 82);
       const hints = m.orderingHintDelays();
       assert.equal(hints.get('hint'), 82, 'ordering hint is available to Wave-1 ordering');
@@ -230,8 +231,21 @@ async function manualFixture(mode) {
       assert.equal(m.measuredDelays.get('hint'), 52);
       assert.equal(m.crossNetworkHintDelays.has('hint'), false, 'fresh sample clears the stale hint');
       m.crossNetworkHintDelays.set('hint2', 99);
+      assert.equal(m.getLiveAliveNodeCount(), 2);
       m.beginNetworkChange(true);
-      assert.equal(m.crossNetworkHintDelays.size, 0, 'network change clears hints');
+      assert.deepEqual(m.crossNetworkHintDelays, new Map([['exact', 120], ['hint', 52]]));
+      assert.equal(m.orderingHintDelays().has('hint2'), false, 'obsolete hint cannot cross another handoff');
+      assert.equal(m.measuredDelays.get('dead'), 0, 'confirmed failure remains visible, not a warm hint');
+      assert.deepEqual(m.warmNetworkDelayNames, new Set(['exact', 'hint']));
+      assert.equal(m.freshDelayEpochs.size, 0);
+      assert.equal(m.getLiveAliveNodeCount(), 0);
+      assert.equal(m.snapshot.verifiedExitReady, false);
+      m.getCurrentNetwork = () => ({ networkKey: 'cellular:new' });
+      m.recordMeasuredDelay('hint', 64);
+      assert.equal(m.freshDelayEpochs.get('hint'), m.networkHandoffEpoch);
+      assert.equal(m.crossNetworkHintDelays.has('hint'), false);
+      assert.equal(m.getLiveAliveNodeCount(), 1);
+      assert.equal(m.snapshot.verifiedExitReady, false, 'a live sample is not an exit proof');
     } finally {
       m.stopNetworkWatcher();
     }
@@ -266,7 +280,7 @@ async function manualFixture(mode) {
       };
       assert.equal(await m.waitForCrossBearerCellularValidation(7, 3, 8), true);
       assert.equal(waits.length, 1);
-      assert.equal(waits[0], 2200, 'bounded validation wait uses 2200ms');
+      assert.equal(waits[0], 500, 'cross-bearer validation uses a 500ms override');
       assert.equal(abortCheck(), false, 'abort closure follows lifecycle generation');
       m.lifecycleGeneration = 8;
       assert.equal(abortCheck(), true);
@@ -284,6 +298,26 @@ async function manualFixture(mode) {
       assert.equal(await m.waitForCrossBearerCellularValidation(7, 5, 8), false,
         'Wi-Fi handoff does not wait');
       assert.equal(waits.length, 1);
+      const pending = [];
+      NetworkWatcher.waitForDefaultNetworkValidation = timeout => {
+        assert.equal(timeout, 500);
+        return new Promise(resolve => pending.push(resolve));
+      };
+      env = { online: true, transport: 'cellular', networkKey: 'cellular:new' };
+      m.networkHandoffEpoch = 6;
+      const old = m.waitForCrossBearerCellularValidation(7, 6, 8);
+      const duplicate = m.waitForCrossBearerCellularValidation(7, 6, 8);
+      assert.equal(pending.length, 1, 'same-epoch requests share an in-flight wait');
+      m.networkHandoffEpoch = 7;
+      const latest = m.waitForCrossBearerCellularValidation(7, 7, 8);
+      assert.equal(pending.length, 2);
+      pending[1](false);
+      assert.equal(await latest, false);
+      pending[0](true);
+      assert.deepEqual(await Promise.all([old, duplicate]), [true, true]);
+      assert.equal(await m.waitForCrossBearerCellularValidation(7, 7, 8), false,
+        'late success cannot replace the new epoch failure');
+      assert.equal(pending.length, 2);
     } finally {
       NetworkWatcher.currentNetId = originals.currentNetId;
       NetworkWatcher.queryCurrentEnvironment = originals.query;
@@ -291,7 +325,7 @@ async function manualFixture(mode) {
       m.stopNetworkWatcher();
     }
     assert.match(managerSource,
-      /NetworkWatcher\.waitForDefaultNetworkValidation\(2200, \(\) => generation !== this\.lifecycleGeneration\)/);
+      /NetworkWatcher\.waitForDefaultNetworkValidation\(500, \(\) => generation !== this\.lifecycleGeneration\)/);
     assert.match(managerSource,
       /await this\.waitForCrossBearerCellularValidation\(generation, networkEpochAtStart, bootNetId\);/);
     assert.match(managerSource,

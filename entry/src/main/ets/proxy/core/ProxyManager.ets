@@ -549,10 +549,10 @@ export function localizeKernelLoadFailure(loadError: string): string {
 const READY_PROBE_INTERVAL_MS: number = 15;
 const READY_PROBE_MAX_TRIES: number = 200;
 const READY_PROBE_CAP_MS: number = 6000;
-/** Extra socket-read slack over the mihomo `/delay?timeout=` budget (ms). */
+/** Extra time for the full HTTP request beyond mihomo's `/delay?timeout=` budget (ms). */
 const PROBE_READ_TIMEOUT_PAD_MS: number = 600;
 const CHAINED_MIN_PROBE_REMAINING_MS: number = 1500;
-const SINGLE_MIN_PROBE_REMAINING_MS: number = 800;
+const MIN_PROBE_REMAINING_MS: number = 800;
 /** Screened-first chained boot: Phase 1 races at most this many ready/warm
  * candidates in parallel, then opens the gate on the first verified chain. */
 const SCREENED_FAST_WAVE_SIZE: number = 6;
@@ -6802,6 +6802,9 @@ export class ProxyManagerImpl implements IProxyManager {
 
   async probeDelay(nodeName: string, url?: string, timeoutMs?: number, cacheResult: boolean = true,
     pending?: Set<() => void>, priority: ProbePriority = ProbePriority.ACTIVE): Promise<number> {
+    const handoffReserve: boolean = priority === ProbePriority.HANDOFF_RESERVE;
+    if (handoffReserve && (cacheResult || timeoutMs === undefined || !Number.isFinite(timeoutMs) ||
+      timeoutMs < MIN_PROBE_REMAINING_MS)) { return STICKY_PROBE_BUDGET_EXHAUSTED; }
     const probeUrl: string = url !== undefined && url.length > 0 ? url : PRIMARY_PROBE_URL;
     const generation: number = this.lifecycleGeneration;
     const epoch: number = this.networkHandoffEpoch;
@@ -6811,10 +6814,10 @@ export class ProxyManagerImpl implements IProxyManager {
       (expectedGeneration: number, expectedEpoch: number): boolean =>
         expectedGeneration === this.lifecycleGeneration && expectedEpoch === this.networkHandoffEpoch,
       (sharedPending?: Set<() => void>): Promise<number> =>
-        this.performProbeDelay(nodeName, probeUrl, timeoutMs, cacheResult, sharedPending), pending);
+        this.performProbeDelay(nodeName, probeUrl, handoffReserve, timeoutMs, cacheResult, sharedPending), pending);
   }
 
-  private async performProbeDelay(nodeName: string, probeUrl: string, timeoutMs?: number,
+  private async performProbeDelay(nodeName: string, probeUrl: string, handoffReserve: boolean, timeoutMs?: number,
     cacheResult: boolean = true, pending?: Set<() => void>): Promise<number> {
     // P0-APP-5: builtin outbounds are not probeable proxies.
     if (isBuiltinProxyName(nodeName)) {
@@ -6830,16 +6833,16 @@ export class ProxyManagerImpl implements IProxyManager {
     const probeContext: string = this.poolProbeContext();
     const timeout: number = timeoutMs !== undefined && timeoutMs > 0
       ? timeoutMs : PROBE_TIMEOUT_MS;
-    const minimumBudget: number = this.effectiveProbeMode() === ProxyMode.CHAINED
-      ? CHAINED_MIN_PROBE_REMAINING_MS : SINGLE_MIN_PROBE_REMAINING_MS;
+    const minimumBudget: number = this.effectiveProbeMode() === ProxyMode.CHAINED && !handoffReserve
+      ? CHAINED_MIN_PROBE_REMAINING_MS : MIN_PROBE_REMAINING_MS;
     if (timeout < minimumBudget) {
       // Budget exhaustion is NOT offline: no packet was sent, so callers must
       // not poison node health, abort fallback waves, or invalidate cache.
       return STICKY_PROBE_BUDGET_EXHAUSTED;
     }
     const probeStartedAt: number = Date.now();
-    // P1-PERF: the socket read must expire shortly AFTER mihomo's own probe
-    // budget. The old unconditional 10 s readTimeout let one hung `/delay`
+    // P1-PERF: cap the total HTTP request time at mihomo's probe budget
+    // plus padding, up to 10 s. The old fixed 10 s limit let one hung `/delay`
     // request stall a 1.8-2.2 s startup probe by a full 10 s.
     const readTimeoutMs: number = Math.min(10000, timeout + PROBE_READ_TIMEOUT_PAD_MS);
     const result: ControlResult = await this.control(
@@ -8253,6 +8256,7 @@ export class ProxyManagerImpl implements IProxyManager {
     const handoffProbeWindow: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS :
       HANDOFF_SHORT_PROOF_WINDOW_MS;
     const handoffWallLimit: number = crossBearer ? CROSS_BEARER_PRIMARY_PROOF_MS : PIPELINED_SLOT0_MAX_WALL_MS;
+    const handoffDeadlineAt: number = started + handoffWallLimit;
     const deadline: HandoffProofDeadline = new HandoffProofDeadline(started,
       crossBearer ? CROSS_BEARER_RESERVE_FAIL_FAST_MS : HANDOFF_SHORT_PROOF_WINDOW_MS, handoffWallLimit);
     // Only this handoff owns these read-only /delay calls. A successful
@@ -8277,7 +8281,13 @@ export class ProxyManagerImpl implements IProxyManager {
           (name: string, remaining: number): Promise<number> => {
             sampled.push(name);
             return this.probeDelay(name, PRIMARY_PROBE_URL, remaining, false, reservesInFlight,
-              ProbePriority.RESERVE);
+              ProbePriority.HANDOFF_RESERVE).then((delay: number): number => {
+                if (delay === STICKY_PROBE_BUDGET_EXHAUSTED) {
+                  const index: number = sampled.indexOf(name);
+                  if (index >= 0) { sampled.splice(index, 1); }
+                }
+                return delay;
+              });
           }, current, started + handoffProbeWindow)
           .then((rows: Array<RouteSample>): Array<RouteSample> => {
             releaseReserves();
@@ -8287,7 +8297,8 @@ export class ProxyManagerImpl implements IProxyManager {
             if (current() && anyValid) {
               readyMs = elapsed;
               deadline.markReserveReady();
-            } else if (current() && crossBearer && rows.length > 0 &&
+            } else if (current() && crossBearer &&
+              rows.some((row: RouteSample): boolean => row.delay !== STICKY_PROBE_BUDGET_EXHAUSTED) &&
               elapsed <= CROSS_BEARER_RESERVE_FAIL_FAST_MS &&
               rows.every((row: RouteSample): boolean => !validLatency(row.delay))) {
               // Every reserve failed fast: remember the fast failure so the
@@ -8329,10 +8340,11 @@ export class ProxyManagerImpl implements IProxyManager {
       deadline.finish();
       primaryMs = Math.max(0, Date.now() - started);
       if (!current()) { return false; }
-      const primaryHealthy: boolean = validLatency(proof) && primaryMs <= handoffWallLimit;
-      if (primaryHealthy) { measured = proof; }
-      if (primaryHealthy) { releaseReserves(); }
-      if (!primaryHealthy) {
+      if (validLatency(proof)) {
+        releaseReserves();
+        if (Date.now() >= handoffDeadlineAt) { return false; }
+        measured = proof;
+      } else {
         if (reserve.length === 0) { return false; }
         const rows: Array<RouteSample> = await startReserve();
         if (!current()) { return false; }
@@ -8348,16 +8360,17 @@ export class ProxyManagerImpl implements IProxyManager {
         measured = best.delay;
         // A candidate delay is never an exit proof. The first write has
         // finished and the gate stays closed through both controller reads.
-        const recoveryBudget: number = Math.max(200, Math.min(800,
-          handoffWallLimit - Math.max(0, Date.now() - started)));
+        const recoveryBudget: number = Math.min(800, handoffDeadlineAt - Date.now());
+        if (recoveryBudget <= 0) { return false; }
         const recoveryDeadline: HandoffProofDeadline =
-          new HandoffProofDeadline(Date.now(), recoveryBudget, recoveryBudget);
+          new HandoffProofDeadline(started, handoffWallLimit, handoffWallLimit);
         let verified: number = -1;
         try {
           verified = await this.selectVerifiedRoute(plan.targetGroup, selected, generation, epoch, netId,
-            STARTUP_PROBE_TIMEOUT_MS, recoveryDeadline);
+            recoveryBudget, recoveryDeadline);
         } finally { recoveryDeadline.finish(); }
-        if (!current() || !validLatency(verified)) { return false; }
+        if (!current() || recoveryDeadline.isExpired() || Date.now() >= handoffDeadlineAt ||
+          !validLatency(verified)) { return false; }
         measured = verified;
         // Only a successful alternative on this network distinguishes a
         // failed first route from a bearer that was not yet usable.
@@ -8429,8 +8442,8 @@ export class ProxyManagerImpl implements IProxyManager {
   // avoids accidentally reusing a previous selection's pooled TLS connection.
   // API 26 defaults reuseConnections to true. Connection: close alone does
   // not make an HTTP/2 request prove a newly selected route.
-  // `probeTimeoutMs` lets the pipelined remembered-route path use its tight
-  // budget while the verified race keeps the wider boot budget.
+  // `readTimeout` caps the whole HTTP request (DNS, connection setup and transfer).
+  // `connectTimeout` limits setup within that same budget, not in addition to it.
   private async probeWebRouteAttempt(url: string, timeoutMs: number, deadline: HandoffProofDeadline | undefined,
     port: number, started: number): Promise<number> {
     if (timeoutMs <= 0) { return -1; }
@@ -8549,7 +8562,8 @@ export class ProxyManagerImpl implements IProxyManager {
       // readiness. Both controller readbacks still enclose the native proof.
       const delay: number = await this.probeWebRoute(probeTimeoutMs, deadline);
       if (delay <= 0 || !this.routeCurrent(generation, epoch, id) ||
-        !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id)) { return -1; }
+        !await this.readRoute(group, leaf, deadline) || !this.routeCurrent(generation, epoch, id) ||
+        (deadline !== undefined && deadline.remainingMs() <= 0)) { return -1; }
       this.realProbeWallMs.set(leaf, delay);
       approved = !staged || WebEgressGate.approveColdNavigation(key);
       return approved ? delay : -1;
@@ -11939,7 +11953,7 @@ export class ProxyManagerImpl implements IProxyManager {
       const delayProbe: boolean = method === http.RequestMethod.GET && path.startsWith('/proxies/') &&
         path.indexOf('/delay?') > 0;
       // Defaults preserve every non-probe caller; `readTimeoutMs` lets the
-      // `/delay` probe path bound the socket read to its own probe budget.
+      // `/delay` probe path cap total HTTP request time, including padding.
       let readTimeout: number = probe ? 2000 : 10000;
       if (readTimeoutMs !== undefined && readTimeoutMs > 0) {
         readTimeout = Math.min(10000, Math.floor(readTimeoutMs));

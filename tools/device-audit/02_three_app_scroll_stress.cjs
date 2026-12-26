@@ -14,6 +14,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const lib = require('./audit_lib.cjs');
 
@@ -33,13 +34,58 @@ function emptyFrameMetrics(reason) {
   };
 }
 
-async function scrollBurst(hdc, screen, direction, count, velocity) {
-  const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
-  const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
-  const fromY = direction === 'down' ? height * 0.78 : height * 0.24;
-  const toY = direction === 'down' ? height * 0.22 : height * 0.76;
+function summarizeMemory(samples) {
+  const first = samples[0];
+  const last = samples.at(-1);
+  const sameProcess = samples.filter(sample => sample.pid === first.pid);
+  const rss = lib.numericValues(sameProcess.map(sample => sample.rssKb));
+  const end = last.pid === first.pid ? last : {};
+  const rssEnd = end.rssKb ?? lib.UNAVAILABLE;
+  return {
+    pid: first.pid, samples: sameProcess.length, rssSamples: rss.length,
+    rssStart: first.rssKb, rssPeak: rss.length ? Math.max(...rss) : lib.UNAVAILABLE, rssEnd,
+    rssDelta: Number.isFinite(first.rssKb) && Number.isFinite(rssEnd) ? rssEnd - first.rssKb : lib.UNAVAILABLE,
+    pssStartKb: first.pssTotalKb, pssEndKb: end.pssTotalKb ?? lib.UNAVAILABLE,
+    pssKb: end.pssTotalKb ?? lib.UNAVAILABLE, threadsEnd: end.threads ?? lib.UNAVAILABLE,
+    source: 'starting PID only; sampled /proc/<pid>/status VmRSS and hidumper --mem PSS'
+  };
+}
+
+
+function stressEvidence(record, activeSeconds) {
+  const frames = record.frameMetrics || {};
+  const memory = record.memoryKb || {};
+  const app = lib.APPS[record.app];
+  const back = record.backgroundForeground || {};
+  const durationValid = Number.isFinite(activeSeconds) && activeSeconds > 0 && Number.isFinite(record.activeScrollMs) &&
+    record.activeScrollMs >= activeSeconds * 1000;
+  const businessLoadValid = durationValid && record.pageState === 'scrollable-web' && record.scrollActions?.flings >= 2 &&
+    ['sameSession', 'mixedContent', 'downDisplacement', 'upDisplacement', 'bottomReached', 'topReached']
+      .every(key => record.businessEvidence?.[key] === true);
+  const nativeCollectionValid = durationValid && record.processSurvived === true && !record.unexpectedProcessExit &&
+    !record.unexpectedProcessChange && /^[1-9]\d*$/.test(record.pidStart) && record.pidEnd === record.pidStart &&
+    String(memory.pid) === String(record.pidStart) && Number.isSafeInteger(memory.rssSamples) && memory.rssSamples >= 2 &&
+    [memory.rssStart, memory.rssPeak, memory.rssEnd].every(value => Number.isSafeInteger(value) && value >= 0 && value <= memory.rssPeak) &&
+    memory.rssDelta === memory.rssEnd - memory.rssStart && !frames.traceWindowNote && !frames.reason &&
+    Number.isSafeInteger(frames.frames) && frames.frames >= 2 && Number.isFinite(frames.durationMs) &&
+    frames.durationMs >= Math.max(1000, record.activeScrollMs / 2) && Number.isFinite(frames.medianFps) && frames.medianFps >= 0 &&
+    [frames.p95FrameMs, frames.p99FrameMs, frames.maxFrameMs].every(value => Number.isFinite(value) && value >= 0) &&
+    frames.p95FrameMs <= frames.p99FrameMs && frames.p99FrameMs <= frames.maxFrameMs &&
+    Number.isSafeInteger(frames.longFrameCountOver50ms) && frames.longFrameCountOver50ms >= 0 && frames.longFrameCountOver50ms < frames.frames;
+  const roundTrip = back.roundTrips === 1 && back.processSurvivedBackground === true &&
+    [back.pidBefore, back.pidWhileBackground, back.pidAfter].every(pid => pid === record.pidStart) &&
+    lib.validLaunch(back.relaunch, app) && back.relaunch.mode === 'Hot';
+  const stressValid = nativeCollectionValid && businessLoadValid && lib.validLaunch(record.launch, app) && roundTrip &&
+    lib.faultCount(record) === 0 && record.newFaultlogs?.length === 0;
+  return { nativeCollectionValid, businessLoadValid, stressValid };
+}
+
+async function scrollBurst(hdc, surface, direction, count, velocity, actions) {
+  const fromY = surface.top + surface.height * (direction === 'down' ? 0.74 : 0.26);
+  const toY = surface.top + surface.height * (direction === 'down' ? 0.26 : 0.74);
   for (let index = 0; index < count; index += 1) {
-    await lib.fling(hdc, width * 0.5, fromY, width * 0.5, toY, velocity || 5200, 150);
+    await lib.fling(hdc, surface.centerX, fromY, surface.centerX, toY, velocity, 140);
+    actions.flings += 1;
     await lib.wait(90);
   }
 }
@@ -59,6 +105,11 @@ async function runOneApp(app, context) {
     processSurvived: lib.UNAVAILABLE,
     memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
     frameMetrics: emptyFrameMetrics('not-collected'),
+    rafMetrics: lib.UNAVAILABLE,
+    stressValid: false,
+    nativeCollectionValid: false,
+    businessLoadValid: false,
+    businessEvidence: { sameSession: false, mixedContent: false, downDisplacement: false, upDisplacement: false, bottomReached: false, topReached: false },
     newFaultlogs: [],
     scrollActions: { flings: 0, topCycles: 0, bottomCycles: 0, backgroundForegroundRoundTrips: 0 },
     backgroundForeground: null,
@@ -82,63 +133,55 @@ async function runOneApp(app, context) {
   }
   const screen = await lib.getDisplaySize(hdc);
   record.screen = screen;
-  const width = typeof screen.width === 'number' && Number.isFinite(screen.width) ? screen.width : 1276;
-  const height = typeof screen.height === 'number' && Number.isFinite(screen.height) ? screen.height : 2848;
   const faultsBefore = await lib.snapshotFaultlogs(hdc);
   const memorySamples = [];
   const startMemory = await lib.sampleMemory(hdc, pidStart);
   memorySamples.push(startMemory);
   const frameBefore = await lib.sampleFrameMetrics(hdc, app.bundle, { pid: pidStart, windowHint: app.windowHint });
 
-  async function proxyGatePresent() {
-    const dump = await lib.safeDumpLayout(hdc, app.bundle);
-    if (!dump.root) return false;
-    return Boolean(lib.findNodeByText(dump.root, /正在连接代理/));
+  const inspect = async () => lib.conversationSurface((await lib.safeDumpLayout(hdc, app.bundle)).root);
+  let layout = await inspect();
+  for (let attempt = 0; attempt < 4 && layout.surface.state !== 'scrollable-web'; attempt++) {
+    await lib.wait(2000);
+    layout = await inspect();
   }
-  let proxyGate = await proxyGatePresent();
-  if (proxyGate) {
-    // Allow a normal proxy handshake to finish before judging the page.
-    for (let attempt = 0; attempt < 4 && proxyGate; attempt += 1) {
-      await lib.wait(2000);
-      proxyGate = await proxyGatePresent();
-    }
-  }
-  if (proxyGate) {
-    record.pageState = 'proxy-gate';
+  const surface = layout.surface;
+  record.pageState = surface.state;
+  if (surface.state !== 'scrollable-web') {
+    record.nativeCollectionValid = false;
+    record.businessLoadValid = false;
     record.stressValid = false;
-    record.status = 'blocked_proxy_gate';
-    record.frameMetrics = emptyFrameMetrics('proxy-gate-blocks-web-conversation');
+    record.status = surface.state === 'proxy-gate' ? 'blocked_proxy_gate' : 'blocked_page_unverified';
+    record.frameMetrics = emptyFrameMetrics(surface.state);
     const endPid = await lib.pidFor(hdc, app.bundle);
     record.pidEnd = endPid || lib.UNAVAILABLE;
     record.processSurvived = Boolean(pidStart && endPid && pidStart === endPid);
-    const endMemory = await lib.sampleMemory(hdc, endPid || pidStart);
-    const rssValues = lib.numericValues(memorySamples.concat([endMemory]).map(sample => sample.rssKb));
-    const pssValues = lib.numericValues(memorySamples.concat([endMemory]).map(sample => sample.pssTotalKb));
-    record.memoryKb = {
-      rssStart: startMemory.rssKb,
-      rssPeak: rssValues.length > 0 ? Math.max(...rssValues) : lib.UNAVAILABLE,
-      rssEnd: endMemory.rssKb,
-      pssKb: endMemory.pssTotalKb !== lib.UNAVAILABLE ? endMemory.pssTotalKb : (pssValues.length > 0 ? Math.max(...pssValues) : lib.UNAVAILABLE),
-      pssStartKb: startMemory.pssTotalKb,
-      pssEndKb: endMemory.pssTotalKb,
-      samples: memorySamples.length + 1,
-      threadsEnd: endMemory.threads,
-      source: 'hidumper --mem <pid> + /proc/<pid>/status'
-    };
+    memorySamples.push(await lib.sampleMemory(hdc, endPid));
+    record.memoryKb = summarizeMemory(memorySamples);
     const faultsAfter = await lib.snapshotFaultlogs(hdc);
     record.faults = { before: faultsBefore, after: faultsAfter };
     record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
     record.finishedAt = new Date().toISOString();
-    log('[' + MODULE_ID + '] ' + app.id + ' blocked_proxy_gate (no web conversation exposed)');
+    log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ': ' + surface.state);
     return record;
   }
-  record.pageState = 'web-content';
 
   let tracing = false;
-  const traceRemote = '/data/local/tmp/muse-audit-scroll-' + app.id + '.trace';
+  const traceName = 'muse-audit-scroll-' + app.id + '-' + randomUUID() + '.trace';
+  const traceRemote = '/data/local/tmp/' + traceName;
+  async function finishTrace() {
+    tracing = false;
+    try {
+      const response = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
+      if (response?.ok === true && lib.traceClosed(response.text, traceRemote)) return;
+    } catch {
+      throw new lib.AuditError('TRACE_SESSION_CLEANUP_FAILED');
+    }
+    throw new lib.AuditError('TRACE_SESSION_CLEANUP_FAILED');
+  }
   try {
     const began = await hdc.tryShell('hitrace --trace_begin -b 8192 graphic ace app', { timeout: 30000 });
-    tracing = /OpenRecording done/i.test(began.text);
+    tracing = began.ok && /OpenRecording done/i.test(began.text);
     if (!tracing) {
       record.frameMetrics = emptyFrameMetrics('hitrace-start-failed');
     }
@@ -146,128 +189,139 @@ async function runOneApp(app, context) {
     const deadline = startedAt + activeSeconds * 1000;
     let nextMemoryAt = startedAt + 3000;
     let cycle = 0;
-    let currentPid = pidStart;
-    while (Date.now() < deadline) {
-      cycle += 1;
-      // Alternate short up/down flings; every third cycle runs a full
-      // top/bottom traversal burst.
-      if (cycle % 3 === 0) {
-        await scrollBurst(hdc, screen, 'down', 7, 6000);
-        record.scrollActions.bottomCycles += 1;
-        await lib.wait(120);
-        await scrollBurst(hdc, screen, 'up', 7, 6000);
-        record.scrollActions.topCycles += 1;
-      } else {
-        await lib.fling(hdc, width * 0.5, height * 0.74, width * 0.5, height * 0.26, 5000, 140);
-        record.scrollActions.flings += 1;
-        await lib.wait(110);
-        await lib.fling(hdc, width * 0.5, height * 0.28, width * 0.5, height * 0.72, 5000, 140);
-        record.scrollActions.flings += 1;
+    const evidence = record.businessEvidence;
+    const first = layout;
+    evidence.sameSession = true;
+    evidence.mixedContent = first.mixedContent;
+    const observe = async direction => {
+      const next = await inspect();
+      if (next.surface.state !== 'scrollable-web' || next.session !== first.session || next.limit !== first.limit ||
+          JSON.stringify(next.surface) !== JSON.stringify(first.surface)) {
+        record.pageState = next.surface.state === 'scrollable-web' ? 'conversation-changed' : next.surface.state;
+        evidence.sameSession = false;
+        return false;
       }
+      evidence.mixedContent &&= next.mixedContent;
+      const delta = next.position - layout.position;
+      if (direction === 'down' && delta > 8) {
+        evidence.downDisplacement = true;
+        evidence.bottomReached ||= next.limit - next.position <= 1;
+      }
+      if (direction === 'up' && delta < -8) {
+        evidence.upDisplacement = true;
+        evidence.topReached ||= next.position <= 1;
+      }
+      layout = next;
+      return true;
+    };
+    while (Date.now() < deadline) {
+      const traversal = ++cycle % 3 === 0;
+      for (const direction of ['down', 'up']) {
+        await scrollBurst(hdc, surface, direction, traversal ? 7 : 1, traversal ? 6000 : 5000, record.scrollActions);
+        if (traversal) record.scrollActions[direction === 'down' ? 'bottomCycles' : 'topCycles']++;
+        if (!await observe(direction)) break;
+      }
+      if (!evidence.sameSession) break;
       if (Date.now() >= nextMemoryAt) {
         const pidNow = await lib.pidFor(hdc, app.bundle);
-        if (!pidNow) {
-          record.unexpectedProcessExit = true;
-          record.status = 'process-exited-during-scroll';
+        if (pidNow !== pidStart) {
+          if (!pidNow) record.unexpectedProcessExit = true;
+          else record.unexpectedProcessChange = true;
           break;
         }
-        if (pidNow !== currentPid) {
-          record.unexpectedProcessChange = true;
-          currentPid = pidNow;
-        }
-        const sample = await lib.sampleMemory(hdc, currentPid);
-        memorySamples.push(sample);
+        memorySamples.push(await lib.sampleMemory(hdc, pidStart));
         nextMemoryAt = Date.now() + 3000;
       }
     }
     record.activeScrollMs = Date.now() - startedAt;
     if (tracing) {
-      const finished = await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote, { timeout: 60000 });
-      if (!finished.ok) {
-        record.frameMetrics = emptyFrameMetrics('hitrace-finish-failed');
-      } else {
-        const localTraceDir = lib.ensureDir(path.join(outputDir, '.traces'));
-        const localTrace = path.join(localTraceDir, app.id + '-scroll.trace');
-        try {
-          await hdc.receive(traceRemote, localTrace, { timeout: 180000 });
-          const summary = lib.parseFrameTraceFile(localTrace, pidStart);
-          record.frameMetrics = {
-            source: summary.source,
-            medianFps: summary.medianFps,
-            p95FrameMs: summary.p95FrameMs,
-            p99FrameMs: summary.p99FrameMs,
-            maxFrameMs: summary.maxFrameMs,
-            longFrameCountOver50ms: summary.longFrameCountOver50ms,
-            droppedFrames: summary.droppedFrames,
-            frames: summary.frames,
-            durationMs: summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs,
-            overallFps: summary.overallFps === undefined ? lib.UNAVAILABLE : summary.overallFps,
-            longFrameCountOver33ms: summary.longFrameCountOver33ms === undefined ? lib.UNAVAILABLE : summary.longFrameCountOver33ms,
-            rendererFps: lib.UNAVAILABLE
-          };
-          if (!summary.available) {
-            record.frameMetrics.reason = 'no NativeWindowFlushBuffer events for app pid';
-          }
-          record.frameMetrics.capturedWindowMs = summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs;
-          record.frameMetrics.activeScrollMs = record.activeScrollMs;
-          if (typeof record.frameMetrics.capturedWindowMs === 'number' && record.activeScrollMs > 0 &&
-              record.frameMetrics.capturedWindowMs < record.activeScrollMs * 0.5) {
-            record.frameMetrics.traceWindowNote = 'hitrace ring buffer retained only the tail of the active scroll window; frame statistics describe that captured window.';
-          }
-        } catch (error) {
-          record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
-        } finally {
-          try { fs.unlinkSync(localTrace); } catch (error) { /* ignore */ }
-          await hdc.tryShell('rm -f ' + traceRemote);
+      await finishTrace();
+      const localTraceDir = path.join(outputDir, '.traces');
+      lib.assertExternalOutput(localTraceDir);
+      const localTrace = path.join(lib.ensureDir(localTraceDir), traceName);
+      try {
+        await hdc.receive(traceRemote, localTrace, { timeout: 180000 });
+        const summary = lib.parseFrameTraceFile(localTrace, pidStart);
+        record.frameMetrics = {
+          source: summary.source,
+          medianFps: summary.medianFps,
+          p95FrameMs: summary.p95FrameMs,
+          p99FrameMs: summary.p99FrameMs,
+          maxFrameMs: summary.maxFrameMs,
+          longFrameCountOver50ms: summary.longFrameCountOver50ms,
+          droppedFrames: summary.droppedFrames,
+          frames: summary.frames,
+          durationMs: summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs,
+          overallFps: summary.overallFps === undefined ? lib.UNAVAILABLE : summary.overallFps,
+          longFrameCountOver33ms: summary.longFrameCountOver33ms === undefined ? lib.UNAVAILABLE : summary.longFrameCountOver33ms,
+          rendererFps: lib.UNAVAILABLE
+        };
+        if (!summary.available) {
+          record.frameMetrics.reason = 'no NativeWindowFlushBuffer events for app pid';
         }
+        record.frameMetrics.capturedWindowMs = summary.durationMs === undefined ? lib.UNAVAILABLE : summary.durationMs;
+        record.frameMetrics.activeScrollMs = record.activeScrollMs;
+        if (typeof record.frameMetrics.capturedWindowMs === 'number' && record.activeScrollMs > 0 &&
+            record.frameMetrics.capturedWindowMs < record.activeScrollMs * 0.5) {
+          record.frameMetrics.traceWindowNote = 'hitrace ring buffer retained only the tail of the active scroll window; frame statistics describe that captured window.';
+        }
+      } catch (error) {
+        record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-receive-failed');
+      } finally {
+        try { fs.rmSync(localTrace, { force: true }); } catch { throw new lib.AuditError('LOCAL_TRACE_CLEANUP_FAILED'); }
       }
     }
   } catch (error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
+    record.stressValid = false;
     record.frameMetrics = emptyFrameMetrics(error && error.code ? error.code : 'trace-stage-failed');
-    await hdc.tryShell('hitrace --trace_finish -o ' + traceRemote);
-    await hdc.tryShell('rm -f ' + traceRemote);
+  } finally {
+    try {
+      if (tracing) await finishTrace();
+    } finally {
+      await lib.removeRemote(hdc, traceRemote, 'REMOTE_TRACE_CLEANUP_FAILED');
+    }
   }
+
+  record.businessLoadValid = record.activeScrollMs >= activeSeconds * 1000 &&
+    Object.values(record.businessEvidence).every(value => value === true);
 
   // One background/foreground round-trip.
   try {
     const beforePid = await lib.pidFor(hdc, app.bundle);
+    if (beforePid !== pidStart || record.businessLoadValid !== true || record.unexpectedProcessExit || record.unexpectedProcessChange) {
+      throw new lib.AuditError('ROUND_TRIP_SKIPPED', 'No stable scroll target');
+    }
     await lib.inputKey(hdc, 'Home');
     await lib.wait(2500);
     const backgroundPid = await lib.pidFor(hdc, app.bundle);
     const relaunch = await lib.startApp(hdc, app.bundle, app.ability);
     await lib.wait(3500);
     const afterPid = await lib.pidFor(hdc, app.bundle);
+    const resumed = await inspect();
+    record.businessEvidence.sameSession &&= resumed.session === layout.session && resumed.limit === layout.limit &&
+      JSON.stringify(resumed.surface) === JSON.stringify(layout.surface);
+    record.businessEvidence.mixedContent &&= resumed.mixedContent === true;
+    const survived = Boolean(beforePid && beforePid === backgroundPid && beforePid === afterPid);
+    const roundTrips = survived && record.businessEvidence.sameSession && lib.validLaunch(relaunch, app) && relaunch.mode === 'Hot' ? 1 : 0;
     record.backgroundForeground = {
       pidBefore: beforePid || lib.UNAVAILABLE,
       pidWhileBackground: backgroundPid || lib.UNAVAILABLE,
       pidAfter: afterPid || lib.UNAVAILABLE,
       relaunchStatus: relaunch.ok ? 'launched' : relaunch.status,
-      processSurvivedBackground: Boolean(beforePid && afterPid && beforePid === afterPid),
-      roundTrips: 1
+      relaunch, processSurvivedBackground: survived, roundTrips
     };
-    record.scrollActions.backgroundForegroundRoundTrips = 1;
+    record.scrollActions.backgroundForegroundRoundTrips = roundTrips;
   } catch (error) {
+    if (/CLEANUP_FAILED/.test(error?.code)) throw error;
     record.backgroundForeground = { status: 'failed', reason: error && error.code ? error.code : 'BACKGROUND_ROUNDTRIP_FAILED' };
   }
 
   const endPid = await lib.pidFor(hdc, app.bundle);
   record.pidEnd = endPid || lib.UNAVAILABLE;
-  const endMemory = await lib.sampleMemory(hdc, endPid || pidStart);
-  memorySamples.push(endMemory);
-  const rssValues = lib.numericValues(memorySamples.map(sample => sample.rssKb));
-  const pssValues = lib.numericValues(memorySamples.map(sample => sample.pssTotalKb));
-  record.memoryKb = {
-    rssStart: startMemory.rssKb,
-    rssPeak: rssValues.length > 0 ? Math.max(...rssValues) : lib.UNAVAILABLE,
-    rssEnd: endMemory.rssKb,
-    pssKb: endMemory.pssTotalKb !== lib.UNAVAILABLE ? endMemory.pssTotalKb : (pssValues.length > 0 ? Math.max(...pssValues) : lib.UNAVAILABLE),
-    pssStartKb: startMemory.pssTotalKb,
-    pssEndKb: endMemory.pssTotalKb,
-    samples: memorySamples.length,
-    threadsEnd: endMemory.threads,
-    source: 'hidumper --mem <pid> + /proc/<pid>/status'
-  };
-  record.processSurvived = Boolean(pidStart && endPid && pidStart === endPid) && !record.unexpectedProcessExit;
+  memorySamples.push(await lib.sampleMemory(hdc, endPid));
+  record.memoryKb = summarizeMemory(memorySamples);
+  record.processSurvived = pidStart === endPid && !record.unexpectedProcessExit && !record.unexpectedProcessChange;
   const frameAfter = await lib.sampleFrameMetrics(hdc, app.bundle, {
     pid: endPid || pidStart,
     windowHint: app.windowHint,
@@ -293,9 +347,10 @@ async function runOneApp(app, context) {
   const faultsAfter = await lib.snapshotFaultlogs(hdc);
   record.faults = { before: faultsBefore, after: faultsAfter };
   record.newFaultlogs = lib.newFaultlogs(faultsBefore, faultsAfter, app.bundle);
-  record.status = record.newFaultlogs.length > 0 || record.unexpectedProcessExit || record.unexpectedProcessChange
-    ? 'completed-with-findings'
-    : (typeof record.frameMetrics.medianFps === 'number' ? 'completed' : 'completed-with-gaps');
+  Object.assign(record, stressEvidence(record, activeSeconds));
+  record.status = record.backgroundForeground.relaunch?.status === 'blocked_screen_locked' ? 'blocked_screen_locked' :
+    record.newFaultlogs?.length > 0 || !record.processSurvived ? 'completed-with-failures' :
+      record.stressValid ? 'completed' : 'completed-with-gaps';
   record.finishedAt = new Date().toISOString();
   log('[' + MODULE_ID + '] ' + app.id + ' ' + record.status + ' pid=' + record.pidStart + '->' + record.pidEnd + ' rssPeak=' + record.memoryKb.rssPeak);
   return record;
@@ -317,6 +372,7 @@ async function run(context) {
     limitations: [
       'medianFps/p95/p99/max are main-app-process buffer submission intervals during scripted scroll; they are not display or renderer FPS.',
       'droppedFrames is unavailable because the device does not expose a reliable vsync-to-app-buffer drop mapping.',
+      'A scrollable Web surface does not prove mixed content or movement. Top/bottom cycles are attempts. rAF requires a separate authorized page probe.',
       'Screenshots are intentionally not captured in this module; the loaded conversation may contain private content.'
     ]
   };
@@ -329,22 +385,7 @@ async function run(context) {
         log: settings.log
       });
       results.push(appResult);
-      if (appResult.status === 'blocked_screen_locked') {
-        // No later app can launch while the screen stays locked.
-        for (const remaining of lib.APP_ORDER.slice(lib.APP_ORDER.indexOf(appId) + 1)) {
-          results.push({
-            app: remaining,
-            bundle: lib.APPS[remaining].bundle,
-            status: 'skipped',
-            reason: 'blocked_screen_locked',
-            frameMetrics: emptyFrameMetrics('blocked-screen-locked'),
-            memoryKb: { rssStart: lib.UNAVAILABLE, rssPeak: lib.UNAVAILABLE, rssEnd: lib.UNAVAILABLE, pssKb: lib.UNAVAILABLE },
-            newFaultlogs: []
-          });
-        }
-        moduleResult.status = 'blocked_screen_locked';
-        break;
-      }    } catch (error) {
+    } catch (error) {
       results.push({
         app: appId,
         bundle: lib.APPS[appId].bundle,
@@ -355,34 +396,36 @@ async function run(context) {
         newFaultlogs: []
       });
     }
-  }
-  if (moduleResult.status === 'running') {
-    const finished = results.filter(item => ['completed', 'completed-with-findings', 'completed-with-gaps'].includes(item.status)).length;
-    const gated = results.filter(item => item.status === 'blocked_proxy_gate').length;
-    const withGaps = results.filter(item => item.status === 'completed-with-gaps' || item.status === 'completed-with-findings').length;
-    if (gated === results.length) {
-      moduleResult.status = 'blocked_proxy_gate';
-    } else if (finished + gated === results.length) {
-      moduleResult.status = (gated > 0 || withGaps > 0) ? 'completed-with-gaps' : 'completed';
-    } else {
-      moduleResult.status = finished > 0 ? 'partial' : 'failed';
+    const current = results.at(-1);
+    const reason = lib.finalStatus(current);
+    if (reason === 'blocked_screen_locked' || reason === 'blocked-cleanup') {
+      current.status = reason;
+      for (const remaining of lib.APP_ORDER.slice(results.length)) {
+        results.push({ app: remaining, bundle: lib.APPS[remaining].bundle, status: 'skipped', reason,
+          frameMetrics: emptyFrameMetrics(reason) });
+      }
+      break;
     }
   }
+  moduleResult.status = lib.combinedStatus(results);
   moduleResult.finishedAt = new Date().toISOString();
   moduleResult.summary = {
     appsRequested: lib.APP_ORDER.length,
-    appsCompleted: results.filter(item => ['completed', 'completed-with-findings', 'completed-with-gaps'].includes(item.status)).length,
-    appsWithNewFaultlogs: results.filter(item => (item.newFaultlogs || []).length > 0).length,
+    appsCompleted: results.filter(item => item.status === 'completed').length,
+    appsWithNewFaultlogs: results.every(item => lib.faultCount(item) !== lib.UNAVAILABLE)
+      ? results.filter(item => item.newFaultlogs.length > 0).length : lib.UNAVAILABLE,
     appsSurvived: results.filter(item => item.processSurvived === true).length,
     appsProxyGated: results.filter(item => item.status === 'blocked_proxy_gate').length,
     frameMetricsAvailable: results.filter(item => typeof item.frameMetrics.medianFps === 'number').length
   };
   const clean = lib.sanitizeDeep(moduleResult);
   clean.privacy.violations = lib.findPrivacyViolations(JSON.stringify(clean));
+  clean.status = lib.finalStatus(clean);
   return clean;
 }
 
 async function main(args) {
+  if (args.includes('--dry-run')) return require('./run_all_audits.cjs').dryRun(args);
   const target = lib.resolveTarget(args);
   const outputDir = lib.resolveOutputRoot(args);
   const hdc = lib.createHdc(target);
@@ -404,18 +447,21 @@ async function main(args) {
     result = { module: MODULE_ID, target: target, status: 'failed', errorCode: error && error.code ? error.code : 'UNEXPECTED_ERROR', apps: [] };
   }
   result.power = power;
+  result.runId = randomUUID();
+  result.target = lib.runtimeAlias(target, result.runId);
+  result.status = lib.finalStatus(result);
   const file = path.join(outputDir, '02_scroll_stress.json');
   lib.writeJsonAtomic(file, lib.sanitizeDeep(result));
   console.log(JSON.stringify({ event: 'module-complete', module: MODULE_ID, status: result.status, output: file }));
-  if (thrown) throw thrown;
+  if (thrown && !result.status.startsWith('blocked')) throw thrown;
   return result;
 }
 
-module.exports = { id: MODULE_ID, run: run };
+module.exports = { id: MODULE_ID, run, runOneApp, summarizeMemory, stressEvidence };
 
 if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
-    if (result.status === 'failed') process.exitCode = 1;
+    process.exitCode = lib.exitCodeFor(result);
   }).catch(error => {
     console.error(error && error.code ? error.code : (error && error.message ? error.message : 'UNEXPECTED_ERROR'));
     process.exitCode = 1;

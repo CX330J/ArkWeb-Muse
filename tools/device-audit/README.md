@@ -5,7 +5,7 @@ Reusable, non-destructive audit/telemetry scripts for the three ArkWeb apps
 
 ## Safety
 
-- Target defaults to the USB phone `4VF0225729025337`; `--target <id>` overrides it.
+- For authorized runs, select the USB phone explicitly with `--target <id>` rather than relying on the configured default.
 - `127.0.0.1:5555` (the emulator) is rejected before any HDC command runs.
 - `withStayAwake()` sets `power-shell setmode 602` + `power-shell wakeup` and always restores
   `power-shell setmode 600` in `finally`.
@@ -25,32 +25,37 @@ Reusable, non-destructive audit/telemetry scripts for the three ArkWeb apps
 - All JSON/Markdown payloads pass a deny-list sanitizer (URL, IPv4/IPv6, email, bearer/token,
   hostname, phone, long-hex secret) before write.
 
-## Run
+## Offline checks (no device, build or installation)
+
+See [Muse 离线审计与放行清单](MUSE-OFFLINE-AUDIT.md) for metric definitions, official sources,
+offline test results, and the separate page-side rAF replay. From the worktree root:
 
 ```powershell
-# Offline validation: syntax + exports + sanitizer + safety guards, no device touched
 node tools/device-audit/run_all_audits.cjs --dry-run
-
-# Live collection on the connected phone
-node tools/device-audit/run_all_audits.cjs --target 4VF0225729025337
-
-# Rebuild audit_bundle.json + audit_summary.md from existing module JSONs
-node tools/device-audit/run_all_audits.cjs --target 4VF0225729025337 --aggregate-only
+node --test --test-concurrency=1 tools/device-audit/test-audit.cjs tools/device-audit/test-settings.cjs tools/device-audit/test-muse-raf.cjs
+node tools/test-arkweb-stress.cjs
 ```
 
-Individual modules (each wraps itself in stay-awake when run directly):
+All three numbered modules and `tools/arkweb-stress.cjs` also honor `--dry-run` before live setup.
+This invokes the same suite preflight, not a validation of a particular device or workload.
+
+## Live collection (requires separate authorization)
+
+Use an explicitly selected phone and a new, private directory outside Git for each run.
+The numbered modules run independently or serially via the orchestrator. Only module 02
+accepts `--active-seconds` directly. Never run multiple UI drivers concurrently.
 
 ```powershell
-node tools/device-audit/01_muse_settings_audit.cjs --target 4VF0225729025337
-node tools/device-audit/02_three_app_scroll_stress.cjs --target 4VF0225729025337 --active-seconds 30
-node tools/device-audit/03_three_app_ui_sweep.cjs --target 4VF0225729025337
+node tools/device-audit/run_all_audits.cjs --target <phone-id> --output <external-dir>
+node tools/device-audit/01_muse_settings_audit.cjs --target <phone-id> --output <external-dir>
+node tools/device-audit/02_three_app_scroll_stress.cjs --target <phone-id> --output <external-dir> --active-seconds 30
+node tools/device-audit/03_three_app_ui_sweep.cjs --target <phone-id> --output <external-dir>
 ```
 
 ## Output
 
-All runtime output is written only under:
-
-`C:\Users\jxy\.gemini\antigravity\brain\6277c6ca-2a1e-4be6-8bc3-664eb3d4f2e9\scratch\device-audit-output\`
+Use `--aggregate-only` with the orchestrator and a single existing run directory to rebuild reports
+without contacting a device. This writes the summary files; missing modules count as gaps.
 
 - `audit_bundle.json` — aggregated structured result
 - `audit_summary.md` — human-readable evidence summary
@@ -67,4 +72,5 @@ Nothing is written into the Git repository.
   drop mapping.
 - `sampleFrameMetrics()` additionally records RenderService per-window hitch counters and the
   system display refresh distribution, labelled separately.
-- Any field the device does not expose is the string `"unavailable"`; no numbers are fabricated.
+- Unmeasured values in this suite are `"unavailable"`. The separate serial stress runner also uses
+  `null` in its existing checkpoint schema. Neither is zero. A short trace has no full-second median.

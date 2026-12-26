@@ -2,7 +2,8 @@ export enum ProbePriority {
   RESERVE = 0,
   MANUAL_BATCH = 1,
   ACTIVE = 2,
-  AUTO_SELECT = 3
+  AUTO_SELECT = 3,
+  HANDOFF_RESERVE = 4
 }
 
 export interface ProbeRoundOptions {

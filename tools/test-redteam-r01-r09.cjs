@@ -42,7 +42,8 @@ test('R-01 heartbeat terminates on stopped runtime, fail stops it, foreground pr
   const cycle = managerSource.slice(managerSource.indexOf('private runStickyHeartbeatCycle()'),
     managerSource.indexOf('private rescheduleStickyHeartbeat()'));
   assert.match(cycle, /shouldStopStickyHeartbeat\(\)[\s\S]*?stopStickyHeartbeat\(\)/);
-  assert.match(managerSource, /private fail\(message: string\): void \{\s*this\.stopStickyHeartbeat\(\);/);
+  const failure = managerSource.match(/private fail\(message: string\): void \{([\s\S]*?)\n  \}/)[1];
+  assert.match(failure, /this\.stopStickyHeartbeat\(\);\s*this\.blockEgress\(\);\s*this\.clearNetworkTransition\(\);/);
   const foreground = managerSource.slice(managerSource.indexOf('setAppForeground(foreground: boolean)'),
     managerSource.indexOf('setAppForeground(foreground: boolean)') + 2600);
   assert.match(foreground, /foreground && this\.shouldStopStickyHeartbeat\(\)\) \{ return; \}/);
