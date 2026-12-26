@@ -21,7 +21,7 @@
 | 打回项 | 代码与复核结果 |
 | --- | --- |
 | 交叉失败的持久化与请求计数 | `f1e267c`、`2d00c52`，`Subscriptions.ets:1417`、`:1485`、`:1780`。请求代次决定谁计入成功，`yaml` 和 `pool` 各自记录仍有效的发布。批量 A 已写入两节点，随后手动 A 失败回退、B 失败：批量成功 0/2、失败名单 A/B；仍提交 1 次快照，通知和发布各 1 次，预热 0 次。注册表首次 `flush` 失败时显示保存失败，仅重试本地快照；移除解析缓存再读原 YAML 仍得两节点。 |
-| 跳过、会话生效、持久生效 | `ec753e3`，`Subscriptions.ets:1001`、`AppCoordinator.ets:5335`、`CoordinatorHelpers.ets:424`。目标缺失或排队期间已删除返回 `SKIPPED`，不读活动缓存、不应用、不发成功提示；真正异常有失败提示。`SESSION_ONLY` 明示仅本次和保存失败，`DURABLE` 使用“已切换当前订阅”。内核忙或失败另示未完成；补存不重复应用。 |
+| 跳过、会话生效、持久生效 | `ec753e3`，`Subscriptions.ets:1001`、`AppCoordinator.ets:5335`、`CoordinatorHelpers.ets:424`。目标缺失或排队期间已删除返回 `SKIPPED`，不读活动缓存、不应用、不发成功提示；真正异常有失败提示。`SubscriptionActivation.SESSION_ONLY` 明示仅本次和保存失败；只有底层 `RegistryWrite.DURABLE` 才能让 `setActive` 返回 `SubscriptionActivation.DURABLE`，并使用“已切换当前订阅”。内核忙或失败另示未完成；补存不重复应用。 |
 | Cycle 26 确定性时序 | `7972fc9`，`test-cycle26-r4-p0-wifi-and-proxy-core.cjs:127`、`:159`。等待派发信号和实际 `writeRawYaml` 返回；`:167` 断言原文件已存在，再删除并释放后续逻辑，最终内存和磁盘均空。 |
 | 无持久化能力时保守拒绝 | `7028a1d`，`Subscriptions.ets:1539`、`:2038`。无存储或只有 `putString` 时，删除在暂存任一键之前拒绝。重复删除合流，保留两份缓存、原活动 ID 和既有重试时间。部分写入用当前有效快照补偿，补偿失败再重试。普通刷新和切换可保留会话内结果，但不能宣称已持久化。 |
 | 清理旧完成判据 | `aa1ec12`、`9af3520`，`ShellPanels.ets:667`、`SubscriptionSheet.ets:224`、`:296`。主机返回真实 Promise，按操作和生命周期代次收尾；删除行与 25 秒保护超时可释放等待，超时不代表请求成功或被取消。旧 `didSubscriptionRefreshComplete` 及其起始计数字段已无引用。 |
@@ -42,7 +42,7 @@
 
 8 个变异依次为漏批量保存、丢池发布、预热过期请求、清掉待保存标志、绕过跳过守卫、虚报持久切换、允许缓冲删除、接受分裂写。6 个悬挂入口为 `testSubscriptionSheet`、`testAutoRefreshPool`、`testManualRefreshResults`、`testSubscriptionDeletion`、`testQuietPrewarmLifecycle`、`testLateNodeProbe`。另对 `3194efb` 的离线脚本在内存中模拟少注册、用例不结算、用例抛错、入口丢失，四次均退出 1 并命中各自诊断。
 
-**本次发现并修补的漏检。** 只把 `setActive` 返回 `DURABLE` 的条件扩成 `DURABLE` 或 `PARTIAL`，不改变真实存储结果。旧脚本仍通过 48/48。`af7bce0` 的 `checkRegistryInterleavings` 从故障位独立推导删除成败、补偿占用的写位、刷新保存标志、激活返回值、待重试及写次数。同一变异在第 28 例的 `remove → refresh → activate`、掩码 16 失败（期望 `SESSION_ONLY`，实际 `DURABLE`）；撤去变异恢复 48/48。该探针单列，不算入固定 8 项。
+**本次发现并修补的漏检。** 本次补正严格区分两层状态：`RegistryWrite.PARTIAL` 是注册表和活动 ID 两键一成一败的底层写入结果，不是 `setActive` 的返回值；只有 `RegistryWrite.DURABLE` 才允许 `setActive` 返回上层的 `SubscriptionActivation.DURABLE`，`RegistryWrite.PARTIAL` 必须落入 `SubscriptionActivation.SESSION_ONLY`，并保留保存失败与重试语义。旧脚本仍通过 48/48。`af7bce0` 的 `checkRegistryInterleavings` 从故障位独立推导删除成败、补偿占用的写位、刷新保存标志、激活返回值、待重试及写次数。同一变异在第 28 例的 `remove → refresh → activate`、掩码 16 失败（期望 `SubscriptionActivation.SESSION_ONLY`，实际 `SubscriptionActivation.DURABLE`）；撤去变异恢复 48/48。该探针单列，不算入固定 8 项。
 
 | 矩阵 | 组成及实测 |
 | --- | --- |
